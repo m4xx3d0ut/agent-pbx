@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## v2.7.0rc3 - 2026-11-21
+
+### Added
+
+- Add an opt-in managed WorkerBee edge with pinned local mTLS peers and
+  generation-bound selection, workspace staging, and exact rollback.
+- Expose capabilities and project status through the managed lease gateway.
+  The effective read surface follows the reviewed profile and verified peer
+  catalog while retaining the requested profile.
+
+### Qualification
+
+- Qualify the managed edge with disposable peers. The legacy adapter remains
+  the default. Production peer and effect qualification remain separate.
+
 ## v2.7.0rc2 - 2026-11-19
 
 ### Fixed
