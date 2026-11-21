@@ -20,7 +20,12 @@ def workerbee_admission(application):
             async def run(*args, **kwargs):
                 registry = kwargs["request"].app.state.workerbee_runtime
                 if discover and registry.selected() is None:
-                    await wait_workerbee_thread(application.refresh_runtime_selection)
+                    posture = await wait_workerbee_thread(application.refresh_runtime_selection)
+                    active = posture.get("selector", {}).get("active", {})
+                    if registry.selected() is None and active.get("code") == "WORKERBEE_EDGE_DRIFT":
+                        raise WorkerBeeCutoverError(
+                            "WORKERBEE_EDGE_DRIFT", "Managed WorkerBee peer or upstream verification failed."
+                        )
                 with registry.admission(kind, require_runtime=discover):
                     return await func(*args, **kwargs)
             return run
@@ -149,6 +154,8 @@ def register_workerbee_switch_routes(app: FastAPI, application) -> None:
             )
             return switch_record(result, include_preview=True) or {}
         except (OSError, RuntimeError, ValueError) as exc:
+            if isinstance(exc, WorkerBeeCutoverError) and exc.code.startswith("WORKERBEE_EDGE_"):
+                raise
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post(
@@ -172,6 +179,8 @@ def register_workerbee_switch_routes(app: FastAPI, application) -> None:
             )
             return switch_record(result) or {}
         except (OSError, RuntimeError, ValueError) as exc:
+            if isinstance(exc, WorkerBeeCutoverError) and exc.code.startswith("WORKERBEE_EDGE_"):
+                raise
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post(
@@ -193,4 +202,6 @@ def register_workerbee_switch_routes(app: FastAPI, application) -> None:
             )
             return switch_record(result) or {}
         except (OSError, RuntimeError, ValueError) as exc:
+            if isinstance(exc, WorkerBeeCutoverError) and exc.code.startswith("WORKERBEE_EDGE_"):
+                raise
             raise HTTPException(status_code=409, detail=str(exc)) from exc

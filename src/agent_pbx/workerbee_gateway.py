@@ -26,6 +26,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .security import constant_time_equal, generate_token, hash_secret
 from .workerbee_cutover import WorkerBeeCutoverError, wait_workerbee_thread
+from .workerbee_edge_composition import ManagedEdgeWorkspaceService
+from .workerbee_managed_edge import CAPABILITIES, PROJECT_STATUS, EdgeReadResult, ReadOperation
 from .workerbee_runtime import (
     WORKERBEE_WORKSPACE_DIRECT_HOST,
     WorkerBeeRuntimeRegistry,
@@ -204,6 +206,9 @@ def _gated(kind: str):
         @wraps(method)
         def guarded(self, *args, **kwargs):
             with self.runtime_registry.admission(kind):
+                if isinstance(self.workspace_service, ManagedEdgeWorkspaceService):
+                    with self._lease_lock:
+                        return method(self, *args, **kwargs)
                 return method(self, *args, **kwargs)
         return guarded
     return decorate
@@ -283,6 +288,14 @@ class WorkerBeeGatewayService:
         binding = self.workspace_service.load(workspace_binding_id)
         try:
             self.workspace_service.verify_runtime(binding, runtime)
+            if isinstance(self.workspace_service, ManagedEdgeWorkspaceService):
+                observed = self.workspace_service.edge.read(runtime, operation="catalog")
+                allowed_tools = tuple(tool for tool in allowed_tools if tool in observed.tools)
+                if not allowed_tools:
+                    raise WorkerBeeGatewayError(
+                        "WORKERBEE_EDGE_TOOL_UNAVAILABLE",
+                        "The verified edge has no reviewed read tools for this profile.",
+                    )
         except Exception as exc:
             code = str(getattr(exc, "code", "WORKERBEE_WORKSPACE_BINDING_INVALID"))
             raise WorkerBeeGatewayError(code, str(exc)) from exc
@@ -665,11 +678,35 @@ class WorkerBeeGatewayService:
             supplied.setdefault("project", lease.project)
         return supplied
 
-    def resolve_tool_surface(
+    def read_managed_tool(
+        self, lease: WorkerBeeGatewayLease, runtime: WorkerBeeRuntimeSelection,
+        operation: ReadOperation, *, project: str | None = None,
+    ) -> EdgeReadResult:
+        workspace = self.workspace_service
+        if not isinstance(workspace, ManagedEdgeWorkspaceService):
+            raise WorkerBeeGatewayError("WORKERBEE_EDGE_OPERATION_UNSUPPORTED", "Managed edge is not selected.")
+        with self._lease_lock:
+            current, binding = self.current_binding(lease.lease_id, reconcile_metadata=False)
+            if current != lease:
+                raise WorkerBeeGatewayError("WORKERBEE_CUTOVER_PIN_MISMATCH", "Lease changed before read dispatch.")
+            if project is not None and project != lease.project:
+                raise WorkerBeeGatewayError("WORKERBEE_PROJECT_SCOPE_MISMATCH", "Lease project differs.")
+
+            def validate_dispatch():
+                if lease.expires_at is not None and self.clock() >= lease.expires_at:
+                    raise WorkerBeeCutoverError("WORKERBEE_GATEWAY_LEASE_EXPIRED", "WorkerBee gateway lease expired.")
+                self._validate_current_path_policy(lease, binding)
+
+            return workspace.edge.read(
+                runtime, operation=operation, project=project, lease_id=lease.lease_id,
+                binding_id=lease.workspace_binding_id, before_dispatch=validate_dispatch,
+            )
+
+    def _profile_surface(
         self,
         lease: WorkerBeeGatewayLease,
         backend_tools: tuple[str, ...] | list[str],
-    ) -> tuple[str, ...]:
+    ):
         surface = resolve_workerbee_tool_surface(
             lease.profile,
             backend_tools,
@@ -685,6 +722,12 @@ class WorkerBeeGatewayService:
                 "WORKERBEE_TOOL_REGISTRY_DRIFT",
                 "Gateway lease tool registry drifted from the reviewed profile registry.",
             )
+        return surface
+
+    def resolve_tool_surface(
+        self, lease: WorkerBeeGatewayLease, backend_tools: tuple[str, ...] | list[str],
+    ) -> tuple[str, ...]:
+        surface = self._profile_surface(lease, backend_tools)
         if not surface.compatible:
             detail = surface.public_dict()
             raise WorkerBeeGatewayError(
@@ -1345,10 +1388,86 @@ class WorkerBeeGatewayProxy:
                 )
             yield current, runtime, ticket
 
+    def _managed_catalog(self, lease: WorkerBeeGatewayLease, tools: list[str]) -> tuple[str, ...]:
+        # The full requested profile remains visible. Managed edge publishes
+        # only its intentional narrow intersection, even for a broader lease.
+        surface = self.service._profile_surface(lease, tools)
+        return tuple(
+            tool for tool in (CAPABILITIES, PROJECT_STATUS)
+            if tool in lease.allowed_tools and tool in surface.effective_tools
+        )
+
+    async def _managed_read(self, lease, runtime, operation, *, project=None):
+        try:
+            return await wait_workerbee_thread(
+                self.service.read_managed_tool, lease, runtime, operation, project=project,
+            )
+        except WorkerBeeCutoverError as exc:
+            raise WorkerBeeGatewayError(exc.code, str(exc)) from None
+
+    async def _managed_call(self, current, runtime, name, arguments):
+        supplied = dict(arguments or {})
+        if name not in (CAPABILITIES, PROJECT_STATUS) or name not in current.allowed_tools:
+            raise WorkerBeeGatewayError(
+                "WORKERBEE_EDGE_TOOL_UNAVAILABLE", "This tool is outside the reviewed managed read surface.",
+            )
+        project = None
+        if name == PROJECT_STATUS:
+            if "project" in supplied and supplied["project"] != current.project:
+                raise WorkerBeeGatewayError(
+                    "WORKERBEE_PROJECT_SCOPE_MISMATCH", "Managed WorkerBee status is limited to the lease project.",
+                )
+            project = current.project
+            supplied.pop("project", None)
+        if supplied:
+            raise WorkerBeeGatewayError(
+                "WORKERBEE_EDGE_ARGUMENT_INVALID", "Managed WorkerBee read received unsupported arguments.",
+            )
+        # Check stored profile integrity before dispatch, not only when projecting results.
+        allowed = self._managed_catalog(current, [CAPABILITIES, PROJECT_STATUS])
+        if name not in allowed:
+            raise WorkerBeeGatewayError(
+                "WORKERBEE_EDGE_TOOL_UNAVAILABLE", "This tool is unavailable under the current WorkerBee profile.",
+            )
+        result = await self._managed_read(current, runtime, name, project=project)
+        effective = self._managed_catalog(current, result.tools)
+        if name not in effective:
+            raise WorkerBeeGatewayError(
+                "WORKERBEE_EDGE_TOOL_UNAVAILABLE", "The verified peer does not advertise this read tool.",
+            )
+        if name == CAPABILITIES:
+            data = {
+                "mcp_tools": list(effective),
+                "surface": "managed-edge-read-only",
+                "access_profile": current.profile,
+                "profile_complete": set(current.requested_tools).issubset(effective),
+            }
+        else:
+            assert result.status is not None
+            data = result.status.model_dump()
+        return types.CallToolResult(content=[], structuredContent={"ok": True, "data": data})
+
     async def list_tools(self, lease: WorkerBeeGatewayLease) -> list[types.Tool]:
         lock = self._lease_locks.setdefault(lease.lease_id, asyncio.Lock())
         async with lock:
             async with self._pin(lease, "gateway_catalog") as (current, runtime, ticket):
+                workspace = self.service.workspace_service
+                if isinstance(workspace, ManagedEdgeWorkspaceService):
+                    self.service._profile_surface(current, [CAPABILITIES, PROJECT_STATUS])
+                    observed = await self._managed_read(current, runtime, "catalog")
+                    return [
+                        types.Tool(
+                            name=name, inputSchema={
+                                "type": "object",
+                                "properties": (
+                                    {"project": {"type": "string", "enum": [current.project]}}
+                                    if name == PROJECT_STATUS else {}
+                                ),
+                                "additionalProperties": False,
+                            },
+                        )
+                        for name in self._managed_catalog(current, observed.tools)
+                    ]
                 transport = {"httpx_client_factory": pinned_workerbee_http_client} if ticket else {}
                 async with streamablehttp_client(runtime.endpoint, **transport) as (read, write, _):
                     async with ClientSession(read, write) as session:
@@ -1373,6 +1492,9 @@ class WorkerBeeGatewayProxy:
         lock = self._lease_locks.setdefault(lease.lease_id, asyncio.Lock())
         async with lock:
             async with self._pin(lease, "gateway_call") as (current, runtime, ticket):
+                workspace = self.service.workspace_service
+                if isinstance(workspace, ManagedEdgeWorkspaceService):
+                    return await self._managed_call(current, runtime, tool_name, arguments)
                 self.service.prepare_arguments(current, tool_name, arguments)
                 async with self.service.mutation(current, tool_name):
                     if tool_name == "workerbee_v1_session_start":
@@ -1424,7 +1546,7 @@ class WorkerBeeGatewayAuthMiddleware:
                 lease = await wait_workerbee_thread(self.service.validate, lease_id, token or "")
         except (WorkerBeeGatewayError, WorkerBeeCutoverError) as exc:
             status = 409 if isinstance(exc, WorkerBeeCutoverError) or (
-                exc.code == "WORKERBEE_BACKEND_REBIND_REQUIRED"
+                exc.code in {"WORKERBEE_BACKEND_REBIND_REQUIRED", "WORKERBEE_EDGE_DRIFT"}
             ) else 403
             await JSONResponse(exc.public_dict(), status_code=status)(scope, receive, send)
             return

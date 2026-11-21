@@ -20,6 +20,7 @@ from urllib.request import urlopen
 
 from . import __version__
 from .compat import POLLING_ENV
+from .workerbee_edge_config import EDGE_CONFIG_ERROR, load_managed_edge_manifest
 from .config import (
     WORKERBEE_TRUSTED_DIRECT_ADMIN_CEILING_ENV,
     WORKERBEE_TRUSTED_DIRECT_APPROVED_ROOTS_ENV,
@@ -169,6 +170,7 @@ class MCPDaemonConfig:
     durable_helper_measurements_enabled: bool = False
     dynamic_resources_enabled: bool = False
     workerbee_development_resources_enabled: bool = False
+    workerbee_managed_edge_config: Path | None = None
     workerbee_bin: Path | None = None
     workerbee_timeout_seconds: float = 20.0
     workerbee_cache_seconds: float = 10.0
@@ -452,6 +454,7 @@ def config_from_args(
     durable_helper_measurements_enabled: bool = False,
     dynamic_resources_enabled: bool = False,
     workerbee_development_resources_enabled: bool = False,
+    workerbee_managed_edge_config: Path | None = None,
     workerbee_bin: Path | None = None,
     workerbee_timeout_seconds: float = 20.0,
     workerbee_cache_seconds: float = 10.0,
@@ -523,6 +526,7 @@ def config_from_args(
         workerbee_development_resources_enabled=bool(
             workerbee_development_resources_enabled
         ),
+        workerbee_managed_edge_config=workerbee_managed_edge_config,
         workerbee_bin=workerbee_bin.expanduser() if workerbee_bin else None,
         workerbee_timeout_seconds=workerbee_timeout_seconds,
         workerbee_cache_seconds=workerbee_cache_seconds,
@@ -570,6 +574,9 @@ def config_from_args(
 
 
 def start_mcp_daemon(config: MCPDaemonConfig, *, timeout: float = 30.0) -> dict[str, Any]:
+    edge_error = _managed_edge_preflight(config)
+    if edge_error is not None:
+        return {**_base_status(config), "ok": False, "started": False, "error": edge_error}
     auth_guard = lan_auth_guard(config)
     if auth_guard is not None:
         return {**_base_status(config), "ok": False, "started": False, "error": auth_guard}
@@ -892,7 +899,21 @@ def stop_mcp_daemon(config: MCPDaemonConfig, *, timeout: float = 10.0) -> dict[s
     }
 
 
+def _managed_edge_preflight(config: MCPDaemonConfig) -> dict[str, str] | None:
+    try:
+        edge = load_managed_edge_manifest(config.workerbee_managed_edge_config)
+        if edge is not None and config.workerbee_development_resources_enabled:
+            raise ValueError
+    except ValueError:
+        return {"code": "WORKERBEE_EDGE_CONFIG_INVALID", "message": EDGE_CONFIG_ERROR}
+    return None
+
+
 def restart_mcp_daemon(config: MCPDaemonConfig, *, timeout: float = 30.0) -> dict[str, Any]:
+    edge_error = _managed_edge_preflight(config)
+    if edge_error is not None:
+        start = {**_base_status(config), "ok": False, "started": False, "error": edge_error}
+        return {"ok": False, "stop": None, "start": start, "port_release": None}
     auth_guard = lan_auth_guard(config)
     if auth_guard is not None:
         start = {**_base_status(config), "ok": False, "started": False, "error": auth_guard}
@@ -1183,6 +1204,8 @@ def _serve_argv(config: MCPDaemonConfig) -> list[str]:
         argv.extend(("--tls-certfile", str(config.tls_certfile)))
     if config.tls_keyfile:
         argv.extend(("--tls-keyfile", str(config.tls_keyfile)))
+    if config.workerbee_managed_edge_config is not None:
+        argv.extend(("--workerbee-managed-edge-config", str(config.workerbee_managed_edge_config)))
     argv.extend(("--remote-audience", config.remote_audience))
     for origin in config.remote_allowed_origins:
         argv.extend(("--remote-allowed-origin", origin))

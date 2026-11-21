@@ -12,6 +12,7 @@ from .workerbee_access import (
     WorkerBeeAccessPolicyService,
 )
 from .workerbee_cutover import wait_workerbee_thread
+from .workerbee_edge_composition import ManagedEdgeAdapter
 from .workerbee_gateway import (
     WorkerBeeGatewayError,
     WorkerBeeGatewayService,
@@ -181,6 +182,14 @@ class WorkerBeeApplicationService:
     async def _selected_status(
         self, agent: dict[str, Any], selected: dict[str, Any] | None,
     ) -> dict[str, Any]:
+        if isinstance(getattr(self._switcher(), "adapter", None), ManagedEdgeAdapter):
+            return {
+                "agent_id": agent["agent_id"], "configured": True, "available": False,
+                "checked_at": time.time(), "status_source": "local_selector",
+                "selected_runtime": selected,
+                "error": {"code": "WORKERBEE_EDGE_OPERATION_UNSUPPORTED",
+                          "message": "Managed WorkerBee runtime is available through local selector readback."},
+            }
         if selected is None or selected.get("backend") == "oss":
             result = await wait_workerbee_thread(
                 self._status_service().status_for_agent,

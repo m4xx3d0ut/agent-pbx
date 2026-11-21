@@ -1,0 +1,108 @@
+"""Strict, local configuration for the daemon-managed edge opt-in."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import stat
+import ssl
+from typing import Annotated, Literal
+
+from pydantic import Field
+
+from .workerbee_edge_composition import ManagedEdgeConfig, ManagedEdgePeer
+from .workerbee_managed_edge import Digest, EdgeIdentity, EdgeRecord
+
+
+EDGE_CONFIG_ERROR = "invalid managed WorkerBee edge configuration"
+PathString = Annotated[str, Field(min_length=1, max_length=4096)]
+MAX_MANIFEST_BYTES = 16_384
+
+
+class _PeerFile(EdgeRecord):
+    endpoint: Annotated[str, Field(min_length=1, max_length=128)]
+    identity: EdgeIdentity
+    server_sha256: Digest
+    server_cert_file: PathString
+    ca_file: PathString
+    cert_file: PathString
+    key_file: PathString
+
+    def resolve(self) -> ManagedEdgePeer:
+        ca, cert, key = (
+            _operator_file(Path(name), private=private)
+            for name, private in ((self.ca_file, False), (self.cert_file, False), (self.key_file, True))
+        )
+        server_cert = Path(self.server_cert_file)
+        if len({ca, cert, key, server_cert}) != 4:
+            raise ValueError
+        raw_certificate = _read_operator_file(server_cert, private=False)
+        certificate = ssl.PEM_cert_to_DER_cert(raw_certificate.decode("ascii"))
+        if sha256(certificate).hexdigest() != self.server_sha256:
+            raise ValueError
+        return ManagedEdgePeer(self.endpoint, self.identity, self.server_sha256, ca, cert, key)
+
+
+class _Manifest(EdgeRecord):
+    schema_version: Literal["agent-pbx.workerbee-managed-edge-config/v1"]
+    oss: _PeerFile
+    platform_debug: _PeerFile
+    initial_backend: Literal["oss", "platform_debug"] = "oss"
+
+
+def _operator_file(path: Path, *, private: bool) -> Path:
+    if (
+        not path.is_absolute() or ".." in path.parts
+        or any(part == ".env" or part == ".envrc" or part.startswith(".env.") for part in path.parts)
+        or path.resolve(strict=True) != path
+    ):
+        raise ValueError
+    info = path.lstat()
+    mode = stat.S_IMODE(info.st_mode)
+    if (
+        not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+        or info.st_nlink != 1 or mode & (0o077 if private else 0o022)
+    ):
+        raise ValueError
+    return path
+
+
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
+def _read_operator_file(path: Path, *, private: bool) -> bytes:
+    path = _operator_file(path, private=private)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & (0o077 if private else 0o022)
+            or info.st_size > MAX_MANIFEST_BYTES
+        ):
+            raise ValueError
+        raw = source.read(MAX_MANIFEST_BYTES + 1)
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ValueError
+    return raw
+
+
+def load_managed_edge_manifest(path: Path | None) -> ManagedEdgeConfig | None:
+    if path is None:
+        return None
+    try:
+        raw = _read_operator_file(path, private=True)
+        data = _Manifest.model_validate(json.loads(raw, object_pairs_hook=_unique_object))
+        # Keep the two configured pairs independent when the path is the operator's input.
+        oss, debug = data.oss.resolve(), data.platform_debug.resolve()
+        if oss.key == debug.key or oss.cert == debug.cert:
+            raise ValueError
+        return ManagedEdgeConfig(oss, debug, initial_backend=data.initial_backend).validated()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        raise ValueError(EDGE_CONFIG_ERROR) from None

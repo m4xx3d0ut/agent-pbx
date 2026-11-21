@@ -72,6 +72,49 @@ readable. Preserve the journal and the active backend evidence for review.
 Deleting selector state or restoring the legacy selection file could reuse an
 old generation and would invalidate the lease isolation guarantee.
 
+### Opt in to the managed edge
+
+A daemon operator can supply one local JSON manifest with
+`--workerbee-managed-edge-config /absolute/path/to/edge.json` on
+`agent-pbx mcp serve`, `agent-pbx mcp start`, or `agent-pbx mcp restart`.
+The managed parent passes only the path to its child. The manifest and TLS
+private keys must belong to the daemon user with owner-only access. Use
+absolute canonical file references. The loader rejects symlinks, duplicate
+JSON keys, extra fields, invalid pins, and credential-store or inline secret
+options. It validates each pinned digest against the supplied public server
+certificate; live verification also checks the certificate and upstream on
+the authenticated connection. If the option is absent, the daemon uses the
+legacy adapter and holds an existing managed selection for recovery.
+
+The manifest schema is `agent-pbx.workerbee-managed-edge-config/v1`. Its
+top-level fields are `schema_version`, `oss`, `platform_debug`, and optional
+`initial_backend` (default `oss`). Each backend supplies the following:
+
+- `endpoint` as an explicit loopback IP HTTPS URL with a port and `/mcp` path.
+- `server_sha256` as a lowercase SHA-256 certificate pin, with absolute
+  `server_cert_file`, `ca_file`, `cert_file`, and `key_file` references. The
+  two server identities and client certificate/key pairs must be distinct.
+- `identity` with `backend`, `generation`, `posture`, and the lowercase
+  SHA-256 fields `handle_sha256`, `artifact_sha256`, `effective_config_sha256`,
+  `route_sha256`, and `runtime_sha256`. The edge derives those values from the
+  observed upstream. The configured generation describes the prepared peer.
+  Each admission also verifies the exact generation required by the daemon.
+
+Managed leases retain their requested profile and expose only the reviewed
+read tools the verified peer advertises at issuance and at use.
+`workerbee_v1_capabilities` takes an empty argument object.
+`workerbee_v1_project_status` accepts the lease's exact project, which the
+gateway supplies when omitted. Capability output identifies the narrowed
+surface and reports whether it covers the full requested profile. A tool that
+appears after issuance requires a new lease. Session start, interactive
+mutation, exec, logs, direct-bind, and controlled-run dispatch remain gated in
+managed mode. Managed workspace stage and reviewed rollback use their
+separate typed effects.
+
+Qualification for this configuration and read surface uses disposable mTLS
+endpoints and a contained upstream executor. Host endpoint, production
+effect, and actual OSS and Platform Debug release qualification remain held.
+
 ### Read selector evidence
 
 The WorkerBee view separates the committed backend, instance and generation

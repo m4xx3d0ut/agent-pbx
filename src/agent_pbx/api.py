@@ -45,6 +45,7 @@ from .workerbee_gateway import (
     create_workerbee_gateway_app,
 )
 from .workerbee_access import WorkerBeeAccessPolicyService
+from .workerbee_edge_composition import ManagedEdgeAdapter, ManagedEdgeConfig, ManagedEdgeWorkspaceService
 from .workerbee_runtime import WorkerBeeRuntimeRegistry
 from .workerbee_workspace import WorkerBeeWorkspaceService
 from .workerbee_policy import (
@@ -190,6 +191,15 @@ def create_app(
     workerbee_development_adapter: WorkerBeeDevelopmentAdapter | None = None,
 ) -> FastAPI:
     resolved_config = config or ServerConfig()
+    edge_config = resolved_config.workerbee_managed_edge
+    if edge_config is not None:
+        if (
+            type(edge_config) is not ManagedEdgeConfig
+            or workerbee_development_adapter is not None
+            or resolved_config.workerbee_development_resources_enabled
+        ):
+            raise ValueError("invalid managed WorkerBee edge configuration")
+        edge_config.validated()
     store = Store(resolved_config.db_path)
     store.init()
     joplin_config = JoplinConfig(
@@ -254,22 +264,30 @@ def create_app(
         cache_seconds=resolved_config.workerbee_cache_seconds,
     )
     workerbee_runtime = WorkerBeeRuntimeRegistry.for_daemon(workerbee_state_root)
-    workerbee_workspaces = WorkerBeeWorkspaceService(
-        workerbee_state_root / "workspaces",
-        helper_bin=resolved_config.workerbee_trusted_direct_helper_bin,
-        trusted_direct_receipt_root=(
-            resolved_config.workerbee_trusted_direct_receipt_root
-        ),
-        trusted_direct_runtime_prefix=(
-            resolved_config.workerbee_trusted_direct_runtime_prefix
-        ),
-        trusted_direct_approved_roots=(
-            resolved_config.workerbee_trusted_direct_approved_roots
-        ),
-        trusted_direct_administrator_ceiling=(
-            resolved_config.workerbee_trusted_direct_administrator_ceiling
-        ),
+    workerbee_edge = (
+        ManagedEdgeAdapter(edge_config, workerbee_runtime.selected) if edge_config is not None else None
     )
+    if workerbee_edge is not None:
+        workerbee_workspaces = ManagedEdgeWorkspaceService(
+            workerbee_state_root / "workspaces", edge=workerbee_edge,
+        )
+    else:
+        workerbee_workspaces = WorkerBeeWorkspaceService(
+            workerbee_state_root / "workspaces",
+            helper_bin=resolved_config.workerbee_trusted_direct_helper_bin,
+            trusted_direct_receipt_root=(
+                resolved_config.workerbee_trusted_direct_receipt_root
+            ),
+            trusted_direct_runtime_prefix=(
+                resolved_config.workerbee_trusted_direct_runtime_prefix
+            ),
+            trusted_direct_approved_roots=(
+                resolved_config.workerbee_trusted_direct_approved_roots
+            ),
+            trusted_direct_administrator_ceiling=(
+                resolved_config.workerbee_trusted_direct_administrator_ceiling
+            ),
+        )
     workerbee_workspace_policy = WorkerBeeWorkspacePolicyService(store)
     workerbee_snapshot_policy = WorkerBeeSnapshotPolicyService(store)
     workerbee_access_environ = dict(os.environ)
@@ -292,6 +310,7 @@ def create_app(
         store,
         workerbee_controlled_runs,
         workerbee_runtime,
+        **({"tool_caller": workerbee_edge.unsupported_tool} if workerbee_edge else {}),
     )
     operator_authority = OperatorAuthorityService(
         store,
@@ -317,6 +336,7 @@ def create_app(
         cache_invalidator=workerbee.clear_cache,
         impact_provider=lambda: workerbee_gateway.switch_impact(workerbee_controlled_runs.impact()),
         cutover=workerbee_runtime.cutover,
+        adapter=workerbee_edge,
     )
 
     @asynccontextmanager
@@ -437,10 +457,8 @@ def create_app(
         access_policy=lambda: app.state.workerbee_access_policy,
         gateway=lambda: app.state.workerbee_gateway,
         switcher=lambda: app.state.workerbee_switcher,
-        call_mcp_tool=lambda endpoint, tool, arguments: call_workerbee_mcp_tool(
-            endpoint,
-            tool,
-            arguments,
+        call_mcp_tool=workerbee_edge.unsupported_tool if workerbee_edge else (
+            lambda endpoint, tool, arguments: call_workerbee_mcp_tool(endpoint, tool, arguments)
         ),
     )
     app.state.pull_requests = pull_requests
@@ -538,8 +556,8 @@ def create_app(
     register_workerbee_routes(
         app,
         workerbee_application=app.state.workerbee_application,
-        call_workerbee_mcp_tool=lambda *args, **kwargs: call_workerbee_mcp_tool(
-            *args, **kwargs
+        call_workerbee_mcp_tool=workerbee_edge.unsupported_tool if workerbee_edge else (
+            lambda *args, **kwargs: call_workerbee_mcp_tool(*args, **kwargs)
         ),
     )
 

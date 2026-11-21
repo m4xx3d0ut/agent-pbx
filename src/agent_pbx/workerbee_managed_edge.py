@@ -1,0 +1,517 @@
+"""Contained managed-edge proof and typed effects for the qualified switcher."""
+
+from __future__ import annotations
+
+from contextlib import closing
+from http.client import HTTPSConnection
+from ipaddress import ip_address
+import json
+from hashlib import sha256
+from pathlib import Path
+from typing import Annotated, Any, Callable, ContextManager, Literal, Protocol
+import os
+import secrets
+import sqlite3
+import ssl
+import stat
+import time
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+
+SCHEMA = "agent-pbx.workerbee-managed-edge/v1"
+VERIFY = "workerbee_edge_v1_verify"
+STAGE = "workerbee_edge_v1_workspace_stage"
+RESTORE = "workerbee_edge_v1_restore"
+READ = "workerbee_edge_v1_read"
+CAPABILITIES = "workerbee_v1_capabilities"
+PROJECT_STATUS = "workerbee_v1_project_status"
+PROOF_TTL_MS = 15_000
+RECEIPT_LIMIT = 4096
+MCP_VERSION = "2025-03-26"
+MAX_RESPONSE_BYTES = 32_768
+Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+Generation = Annotated[int, Field(ge=1, lt=2**53)]
+
+
+class EdgeRefusal(RuntimeError):
+    """Bounded edge refusal with no credential or upstream error content."""
+
+
+class EdgeRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+class EdgeIdentity(EdgeRecord):
+    backend: Literal["oss", "platform_debug"]
+    handle_sha256: Digest
+    generation: Generation
+    artifact_sha256: Digest
+    effective_config_sha256: Digest
+    route_sha256: Digest
+    runtime_sha256: Digest
+    posture: Literal["native", "loopback", "native_lan"]
+
+
+class EdgeObservation(EdgeRecord):
+    identity: EdgeIdentity
+    inventory_sha256: Digest
+
+
+class VerifyRequest(EdgeRecord):
+    schema_version: Literal[SCHEMA]
+    nonce: Digest
+
+
+class EdgeProof(EdgeRecord):
+    schema_version: Literal[SCHEMA]
+    nonce: Digest
+    channel_sha256: Digest
+    peer_sha256: Digest
+    issued_ms: Annotated[int, Field(ge=1)]
+    expires_ms: Annotated[int, Field(ge=1)]
+    observation: EdgeObservation
+
+
+StagePath = Annotated[str, Field(pattern=r"^/workspace/imports/[0-9a-f]{64}$")]
+
+
+class StageRequest(EdgeRecord):
+    proof: EdgeProof
+    binding_sha256: Digest
+    source_sha256: Digest
+    runtime_workspace_path: StagePath | None = None
+
+
+class RestoreReview(EdgeRecord):
+    former: EdgeIdentity
+    source_identity: EdgeIdentity
+    inventory_sha256: Digest
+
+
+class RestoreRequest(EdgeRecord):
+    proof: EdgeProof
+    review: RestoreReview
+
+
+class StageReceipt(EdgeRecord):
+    binding_sha256: Digest
+    source_sha256: Digest
+    stage_sha256: Digest
+    identity: EdgeIdentity
+    runtime_workspace_path: StagePath | None = None
+
+
+class EffectResult(EdgeRecord):
+    observation: EdgeObservation
+    stage: StageReceipt | None = None
+
+
+ReadTool = Literal[CAPABILITIES, PROJECT_STATUS]
+ReadOperation = Literal["catalog", CAPABILITIES, PROJECT_STATUS]
+ProjectName = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
+
+
+class EdgeReadRequest(EdgeRecord):
+    proof: EdgeProof
+    operation: ReadOperation
+    project: ProjectName | None = None
+
+
+class EdgeProjectStatus(EdgeRecord):
+    project: ProjectName
+    state: Literal["ready", "idle", "running", "stopped", "unavailable"]
+
+
+class EdgeReadResult(EdgeRecord):
+    tools: Annotated[list[ReadTool], Field(max_length=2)]
+    status: EdgeProjectStatus | None = None
+
+    def check_scope(self, request: EdgeReadRequest) -> None:
+        if len(self.tools) != len(set(self.tools)):
+            raise EdgeRefusal("managed edge read catalog has duplicate entries")
+        expects_status = request.operation == PROJECT_STATUS and PROJECT_STATUS in self.tools
+        if expects_status:
+            if self.status is None or self.status.project != request.project:
+                raise EdgeRefusal("managed edge project readback differs from the requested scope")
+        elif self.status is not None:
+            raise EdgeRefusal("managed edge returned an unexpected project status")
+
+
+class FencedUpstream(Protocol):
+    """A held reference to one upstream. Replacement must share its fence.
+
+    Stage operates through this exact reference. Restore may select only the
+    retained immutable handle in the request. Observe measures actual state.
+    """
+
+    def observe(self) -> EdgeObservation: ...
+
+    def read_tools(self) -> EdgeReadResult: ...
+
+    def project_status(self, project: str) -> EdgeProjectStatus: ...
+
+    def stage(self, request: StageRequest) -> None: ...
+
+    def read_stage(self, request: StageRequest) -> StageReceipt: ...
+
+    def approved_restore(self) -> RestoreReview | None: ...
+
+    def restore(self, request: RestoreRequest) -> EdgeObservation:
+        """Apply to the retained former handle and measure that exact resource."""
+        ...
+
+
+def now_ms() -> int:
+    # Both ends are loopback-only and share the host monotonic clock. A new
+    # TLS channel after process or host restart cannot use an old proof.
+    return time.monotonic_ns() // 1_000_000
+
+
+def tls_peer(sock: ssl.SSLSocket, *, server_side: bool) -> tuple[str, str]:
+    """Use fresh TLS 1.2 tls-unique binding on the mutually authenticated socket."""
+    if (
+        sock.server_side != server_side or sock.context.verify_mode != ssl.CERT_REQUIRED
+        or sock.version() != "TLSv1.2" or sock.session_reused
+    ):
+        raise EdgeRefusal("managed edge requires a fresh mutually authenticated TLS channel")
+    certificate = sock.getpeercert(binary_form=True)
+    channel = sock.get_channel_binding("tls-unique")
+    if not certificate or not channel:
+        raise EdgeRefusal("managed edge TLS identity unavailable")
+    return sha256(certificate).hexdigest(), sha256(channel).hexdigest()
+
+
+class ManagedEdge:
+    """Issue single-use proofs and journal exact effects for a fixed peer pair.
+
+    The upstream owner supplies the fence, including for instance replacement.
+    The journal refuses further proofs and effects after an ambiguous operation.
+    """
+
+    def __init__(
+        self, root: Path, *, client_sha256: str, server_sha256: str,
+        upstream: Callable[[], ContextManager[FencedUpstream]],
+        clock: Callable[[], int] = now_ms,
+    ) -> None:
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("managed-edge journal requires an owner-private directory")
+        self.path = root / "managed-edge.sqlite3"
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
+                raise ValueError("invalid managed-edge journal identity")
+        finally:
+            os.close(fd)
+        self.client_sha256 = client_sha256
+        self.server_sha256 = server_sha256
+        self.upstream = upstream
+        self.clock = clock
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS proofs (nonce TEXT PRIMARY KEY, proof TEXT NOT NULL, "
+                "expires INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('issued','intent','done')))"
+            )
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.path, timeout=2)
+
+    @staticmethod
+    def _require_open(db: sqlite3.Connection) -> None:
+        if db.execute("SELECT 1 FROM proofs WHERE state='intent' LIMIT 1").fetchone():
+            raise EdgeRefusal("managed edge requires effect recovery")
+
+    @staticmethod
+    def _require_posture(identity: EdgeIdentity) -> None:
+        if (identity.backend == "oss") != (identity.posture == "native"):
+            raise EdgeRefusal("managed edge backend posture mismatch")
+
+    def handle_tool(self, name: str, arguments: dict[str, Any], sock: ssl.SSLSocket) -> dict[str, Any]:
+        peer, channel = tls_peer(sock, server_side=True)
+        if peer != self.client_sha256:
+            raise EdgeRefusal("managed edge client peer mismatch")
+        try:
+            if name == VERIFY:
+                request = VerifyRequest.model_validate(arguments)
+                return self._issue(request, channel).model_dump()
+            if name == READ:
+                request = EdgeReadRequest.model_validate(arguments)
+                try:
+                    return self._read(request, channel).model_dump()
+                except EdgeRefusal:
+                    raise
+                except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                    raise EdgeRefusal("managed edge read failed verification") from None
+            if name == STAGE:
+                effect = StageRequest.model_validate(arguments)
+            elif name == RESTORE:
+                effect = RestoreRequest.model_validate(arguments)
+            else:
+                raise EdgeRefusal("unsupported managed edge tool")
+            return self._effect(effect, channel).model_dump()
+        except ValidationError:
+            raise EdgeRefusal("invalid managed edge record") from None
+
+    def _issue(self, request: VerifyRequest, channel: str) -> EdgeProof:
+        with self.upstream() as upstream:
+            observation = upstream.observe()
+            self._require_posture(observation.identity)
+            now = self.clock()
+            proof = EdgeProof(
+                schema_version=SCHEMA, nonce=request.nonce, channel_sha256=channel,
+                peer_sha256=self.server_sha256, issued_ms=now, expires_ms=now + PROOF_TTL_MS,
+                observation=observation,
+            )
+            try:
+                with closing(self._connect()) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    self._require_open(db)
+                    db.execute("DELETE FROM proofs WHERE expires<=?", (now,))
+                    if db.execute("SELECT count(*) FROM proofs").fetchone()[0] >= RECEIPT_LIMIT:
+                        raise EdgeRefusal("managed edge proof capacity exceeded")
+                    db.execute(
+                        "INSERT INTO proofs VALUES (?, ?, ?, 'issued')",
+                        (proof.nonce, proof.model_dump_json(), proof.expires_ms),
+                    )
+            except sqlite3.IntegrityError as exc:
+                raise EdgeRefusal("managed edge verifier nonce already used") from exc
+        return proof
+
+    def _consume(self, proof: EdgeProof, *, effect: bool) -> None:
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_open(db)
+            if not proof.issued_ms <= self.clock() < proof.expires_ms:
+                raise EdgeRefusal("managed edge proof expired")
+            changed = db.execute(
+                "UPDATE proofs SET state=? WHERE nonce=? AND proof=? AND state='issued'",
+                ("intent" if effect else "done", proof.nonce, proof.model_dump_json()),
+            ).rowcount
+            if changed != 1:
+                raise EdgeRefusal("managed edge proof already used or unknown")
+
+    def _read(self, request: EdgeReadRequest, channel: str) -> EdgeReadResult:
+        proof = request.proof
+        if proof.channel_sha256 != channel or proof.peer_sha256 != self.server_sha256:
+            raise EdgeRefusal("managed edge proof channel mismatch")
+        if (request.project is not None) != (request.operation == PROJECT_STATUS):
+            raise EdgeRefusal("managed edge read scope mismatch")
+        with self.upstream() as upstream:
+            if upstream.observe() != proof.observation:
+                raise EdgeRefusal("managed edge observed upstream or inventory changed")
+            self._consume(proof, effect=False)
+            read_tools = getattr(upstream, "read_tools", None)
+            if not callable(read_tools):
+                raise EdgeRefusal("managed edge read surface unavailable")
+            catalog = read_tools()
+            if catalog.status is not None or len(catalog.tools) != len(set(catalog.tools)):
+                raise EdgeRefusal("managed edge advertised read surface is invalid")
+            status = None
+            if request.project is not None and PROJECT_STATUS in catalog.tools:
+                status = upstream.project_status(request.project)
+            result = EdgeReadResult(tools=catalog.tools, status=status)
+            result.check_scope(request)
+            if upstream.observe() != proof.observation:
+                raise EdgeRefusal("managed edge observation changed during the read")
+            return result
+
+    def _effect(self, request: StageRequest | RestoreRequest, channel: str) -> EffectResult:
+        proof = request.proof
+        if proof.channel_sha256 != channel or proof.peer_sha256 != self.server_sha256:
+            raise EdgeRefusal("managed edge proof channel mismatch")
+        with self.upstream() as upstream:
+            current = upstream.observe()
+            if proof.observation != current:
+                raise EdgeRefusal("managed edge observed upstream or inventory changed")
+            if isinstance(request, StageRequest) and request.runtime_workspace_path not in (
+                None, f"/workspace/imports/{request.binding_sha256}"
+            ):
+                raise EdgeRefusal("managed edge stage path differs from the exact binding")
+            if isinstance(request, RestoreRequest):
+                review = request.review
+                self._require_posture(review.former)
+                if (
+                    review.former.backend == current.identity.backend
+                    or review.former.generation >= current.identity.generation
+                    or current.identity.generation + 1 >= 2**53
+                    or review.source_identity != current.identity
+                    or review.inventory_sha256 != current.inventory_sha256
+                    or upstream.approved_restore() != review
+                ):
+                    raise EdgeRefusal("managed edge restore evidence is stale")
+            self._consume(proof, effect=True)
+
+            # Durable intent precedes the effect. Any exception leaves recovery held.
+            if isinstance(request, StageRequest):
+                upstream.stage(request)
+                stage = upstream.read_stage(request)
+                observed = upstream.observe()
+                if (
+                    stage.identity != current.identity or observed.identity != current.identity
+                    or stage.binding_sha256 != request.binding_sha256
+                    or stage.source_sha256 != request.source_sha256
+                    or (request.runtime_workspace_path is not None
+                        and stage.runtime_workspace_path != request.runtime_workspace_path)
+                ):
+                    raise EdgeRefusal("managed edge workspace receipt or readback mismatch")
+            else:
+                observed = upstream.restore(request)
+                expected = request.review.former.model_copy(
+                    update={"generation": current.identity.generation + 1}
+                )
+                if observed.identity != expected:
+                    raise EdgeRefusal("managed edge exact restore readback mismatch")
+                stage = None
+            effect = EffectResult(observation=observed, stage=stage)
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                if isinstance(request, RestoreRequest):
+                    db.execute("DELETE FROM proofs WHERE state='issued'")
+                db.execute("UPDATE proofs SET state='done' WHERE nonce=?", (proof.nonce,))
+            return effect
+
+
+class EdgeClient:
+    """Single-connection MCP client for one explicitly pinned local edge pair."""
+
+    def __init__(
+        self, endpoint: str, *, server_sha256: str, ca: Path, cert: Path, key: Path,
+        clock: Callable[[], int] = now_ms,
+    ) -> None:
+        url = urlsplit(endpoint)
+        if (
+            url.scheme != "https" or url.username or url.password or url.query or url.fragment
+            or url.path != "/mcp" or not url.port or not url.hostname
+            or not ip_address(url.hostname).is_loopback
+        ):
+            raise ValueError("managed edge requires an explicit loopback HTTPS /mcp endpoint")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+        context.options |= ssl.OP_NO_TICKET | ssl.OP_NO_RENEGOTIATION
+        context.load_verify_locations(cafile=str(ca))
+        context.load_cert_chain(str(cert), str(key))
+        self.connection = HTTPSConnection(url.hostname, url.port, timeout=3, context=context)
+        self.connection.auto_open = 0  # Losing the bound socket cannot reconnect and replay an effect.
+        self.server_sha256 = server_sha256
+        self.clock = clock
+        self.channel = ""
+        self.request_id = 0
+
+    def __enter__(self) -> EdgeClient:
+        try:
+            self.connection.connect()
+            sock = self.connection.sock
+            if not isinstance(sock, ssl.SSLSocket):
+                raise EdgeRefusal("managed edge socket is unavailable")
+            peer, self.channel = tls_peer(sock, server_side=False)
+            if peer != self.server_sha256:
+                raise EdgeRefusal("managed edge server peer mismatch")
+            initialized = self._rpc("initialize", {
+                "protocolVersion": MCP_VERSION, "capabilities": {},
+                "clientInfo": {"name": "agent-pbx-managed-edge", "version": "1"},
+            })
+            if initialized.get("protocolVersion") != MCP_VERSION:
+                raise EdgeRefusal("managed edge MCP protocol mismatch")
+            self._rpc("notifications/initialized", {}, notification=True)
+        except BaseException:
+            self.connection.close()
+            raise
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.connection.close()
+
+    def _rpc(self, method: str, params: dict[str, Any], *, notification: bool = False) -> dict[str, Any]:
+        sock = self.connection.sock
+        if not isinstance(sock, ssl.SSLSocket) or tls_peer(sock, server_side=False) != (
+            self.server_sha256, self.channel,
+        ):
+            raise EdgeRefusal("managed edge channel lost")
+        self.request_id += 1
+        message: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notification:
+            message["id"] = self.request_id
+        self.connection.request("POST", "/mcp", json.dumps(message), {
+            "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": MCP_VERSION,
+        })
+        with self.connection.getresponse() as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+            if notification and response.status == 202 and not body:
+                return {}
+            if response.status != 200 or len(body) > MAX_RESPONSE_BYTES:
+                raise EdgeRefusal("managed edge invalid MCP response")
+        try:
+            result = json.loads(body)
+        except ValueError as exc:
+            raise EdgeRefusal("managed edge invalid MCP payload") from exc
+        if (
+            not isinstance(result, dict) or result.get("jsonrpc") != "2.0"
+            or result.get("id") != self.request_id or not isinstance(result.get("result"), dict)
+            or result.get("error") is not None or result["result"].get("isError")
+        ):
+            raise EdgeRefusal("managed edge MCP operation refused")
+        return result["result"]
+
+    def _tool(self, name: str, payload: EdgeRecord) -> dict[str, Any]:
+        result = self._rpc("tools/call", {"name": name, "arguments": payload.model_dump()})
+        content = result.get("structuredContent")
+        if not isinstance(content, dict):
+            raise EdgeRefusal("managed edge structured receipt unavailable")
+        return content
+
+    def verify(self, expected: EdgeIdentity) -> EdgeProof:
+        request = VerifyRequest(schema_version=SCHEMA, nonce=secrets.token_hex(32))
+        proof = EdgeProof.model_validate(self._tool(VERIFY, request))
+        if (
+            proof.nonce != request.nonce or proof.observation.identity != expected
+            or proof.issued_ms > self.clock() or self.clock() >= proof.expires_ms
+            or proof.expires_ms - proof.issued_ms != PROOF_TTL_MS
+        ):
+            raise EdgeRefusal("managed edge live upstream evidence mismatch")
+        self._require_proof_channel(proof)
+        return proof
+
+    def _require_proof_channel(self, proof: EdgeProof) -> None:
+        if proof.channel_sha256 != self.channel or proof.peer_sha256 != self.server_sha256:
+            raise EdgeRefusal("managed edge proof belongs to a different TLS channel")
+
+    def read(self, request: EdgeReadRequest) -> EdgeReadResult:
+        self._require_proof_channel(request.proof)
+        result = EdgeReadResult.model_validate(self._tool(READ, request))
+        result.check_scope(request)
+        return result
+
+    def stage(self, request: StageRequest) -> EffectResult:
+        self._require_proof_channel(request.proof)
+        result = EffectResult.model_validate(self._tool(STAGE, request))
+        stage = result.stage
+        if (
+            stage is None or stage.identity != request.proof.observation.identity
+            or stage.binding_sha256 != request.binding_sha256
+            or stage.source_sha256 != request.source_sha256
+            or result.observation.identity != stage.identity
+            or (request.runtime_workspace_path is not None
+                and stage.runtime_workspace_path != request.runtime_workspace_path)
+        ):
+            raise EdgeRefusal("managed edge stage receipt mismatch")
+        return result
+
+    def restore(self, request: RestoreRequest, *, former_peer: EdgeClient) -> EffectResult:
+        self._require_proof_channel(request.proof)
+        if former_peer.server_sha256 == self.server_sha256:
+            raise EdgeRefusal("managed edge restore requires the independently pinned former peer")
+        expected = request.review.former.model_copy(
+            update={"generation": request.proof.observation.identity.generation + 1},
+        )
+        result = EffectResult.model_validate(self._tool(RESTORE, request))
+        if result.stage is not None or result.observation.identity != expected:
+            raise EdgeRefusal("managed edge restore receipt mismatch")
+        with former_peer:
+            readback = former_peer.verify(expected)
+        if readback.observation != result.observation:
+            raise EdgeRefusal("managed edge former peer readback mismatch")
+        return result
