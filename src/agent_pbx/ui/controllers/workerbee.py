@@ -352,7 +352,9 @@ class WorkerBeeController(WorkerBeeSelectorController):
             response.raise_for_status()
             status = response.json()
         except Exception as exc:
-            if render_detail and detail is not None:
+            if (render_detail and detail is not None and (
+                selection_generation is None or self.agent_selection_is_current(agent_id, selection_generation)
+            )):
                 detail.text = f"Unable to load WorkerBee status for {agent_id}: {exc}"
             return
         if selection_generation is not None and not self.agent_selection_is_current(
@@ -400,6 +402,14 @@ class WorkerBeeController(WorkerBeeSelectorController):
             if isinstance(status.get("selected_runtime"), dict)
             else {}
         )
+        if self.selected_agent_id == agent_id:
+            scoped = bool(selected_runtime.get("project_id"))
+            rebind = self.query_one_or_none("#workerbee-rebind", Button)
+            if rebind is not None:
+                rebind.disabled = not scoped or (selected_runtime.get("admission") or {}).get("admission") != "open"
+            rollback = self.query_one_or_none("#workerbee-switch-rollback", Button)
+            if rollback is not None:
+                rollback.disabled = scoped
         snapshot_applicable = str(selected_runtime.get("backend") or "oss") != "oss"
         snapshot_button = self.query_one_or_none("#workerbee-snapshot", Button)
         if snapshot_button is not None:

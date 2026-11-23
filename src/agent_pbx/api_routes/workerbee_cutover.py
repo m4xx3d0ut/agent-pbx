@@ -56,6 +56,15 @@ def workerbee_admission(application):
                     except WorkerBeeGatewayError as exc:
                         raise HTTPException(status_code=409, detail=exc.public_dict()) from None
                     request.state.workerbee_project = scoped
+                payload = kwargs.get("payload")
+                expected_project = getattr(payload, "expected_project_id", None)
+                if expected_project is not None and (
+                    scoped is None or scoped.scope.project_id != expected_project
+                ):
+                    raise WorkerBeeCutoverError(
+                        "WORKERBEE_PROJECT_ROUTE_REBIND_REQUIRED",
+                        "The Agent no longer belongs to the reviewed WorkerBee project.",
+                    )
                 if discover and scoped is None and registry.selected() is None:
                     posture = await wait_workerbee_thread(application.refresh_runtime_selection)
                     active = posture.get("selector", {}).get("active", {})
@@ -64,6 +73,13 @@ def workerbee_admission(application):
                             "WORKERBEE_EDGE_DRIFT", "Managed WorkerBee peer or upstream verification failed."
                         )
                 with registry.admission(kind, require_runtime=discover):
+                    if expected_project is not None:
+                        route = scoped.cutover.project_route()
+                        if route is None or route.revision != payload.expected_route_revision:
+                            raise WorkerBeeCutoverError(
+                                "WORKERBEE_PROJECT_ROUTE_REBIND_REQUIRED",
+                                "The project's route revision changed after review.",
+                            )
                     return await func(*args, **kwargs)
             return run
         return decorate
@@ -117,7 +133,9 @@ def _controller_key(record) -> str | None:
 def _runtime_view(request: Request, record, api_version: str) -> dict[str, Any]:
     state = request.app.state
     view = daemon_readback(state.workerbee_runtime, state.workerbee_switcher, controller=_controller_key(record))
-    return {**view, "readback_schema": view["api_version"], "api_version": api_version}
+    return {
+        **view, "readback_schema": view["api_version"], "api_version": api_version,
+    }
 
 
 def require_default_selector_control(request: Request) -> None:
@@ -135,6 +153,23 @@ def register_workerbee_switch_routes(app: FastAPI, application) -> None:
 
     if getattr(app.state, 'workerbee_projects', None) is not None:
         register_workerbee_project_routes(app)
+
+    @app.get("/v2/agents/{agent_id}/workerbee/route", response_model=dict[str, Any])
+    async def read_agent_project_route(
+        agent_id: str, request: Request, controller: ClientPrincipal = Depends(require_controller),
+    ) -> dict[str, Any]:
+        if not principal_allows_agent(controller, agent_id):
+            raise HTTPException(status_code=403, detail="controller is not scoped to this Agent")
+        state = request.app.state
+        projects = getattr(state, "workerbee_projects", None)
+        try:
+            service = await wait_workerbee_thread(projects.for_agent, agent_id) if projects else None
+        except WorkerBeeGatewayError as exc:
+            raise HTTPException(status_code=409, detail=exc.public_dict()) from None
+        if service is None:
+            return {"scope": "default", "agent_id": agent_id}
+        view = await wait_workerbee_thread(service.switch.read)
+        return {**view, "scope": "project", "agent_id": agent_id, "targets": sorted(service.edge.peers)}
 
     @app.get("/v2/workerbee/runtime", response_model=dict[str, Any])
     async def workerbee_runtime_status(
@@ -160,14 +195,14 @@ def register_workerbee_switch_routes(app: FastAPI, application) -> None:
                 scoped.require_member(agent_id)
             except WorkerBeeGatewayError as exc:
                 raise HTTPException(status_code=409, detail=exc.public_dict()) from None
-            scoped_view = await wait_workerbee_thread(scoped.switch.read)
+            scoped_view = await wait_workerbee_thread(workerbee_agent_readback, request, agent)
             return {
                 "agent_id": agent_id, "configured": True, "available": False,
                 "checked_at": time.time(), "status_source": "project_route",
                 "selected_runtime": {
-                    **(runtime_identity(scoped_view["selected"]) or {}),
-                    "project_id": scoped_view["project_id"], "route_revision": scoped_view["revision"],
-                    "admission": scoped_view["admission"],
+                    **(scoped_view["selected"] or {}),
+                    "project_id": scoped_view["project_id"], "route_revision": scoped_view["route_revision"],
+                    "admission": scoped_view["admission"], "gateway": scoped_view["gateway"],
                 },
                 "error": {"code": "WORKERBEE_PROJECT_GATEWAY_REQUIRED",
                           "message": "Scoped status is available through the project's current gateway lease."},

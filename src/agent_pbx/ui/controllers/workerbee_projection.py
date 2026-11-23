@@ -90,6 +90,10 @@ class WorkerBeeProjectionController(TUIController[Any]):
             else None
         )
         if selected_runtime:
+            if selected_runtime.get("project_id"):
+                lines.append(
+                    f"Project: {selected_runtime['project_id']} · route revision {selected_runtime.get('route_revision', '-')}"
+                )
             observed = selected_runtime.get("observed") or {}
             gate = selected_runtime.get("admission") or {}
             lease = selected_runtime.get("gateway") or {}

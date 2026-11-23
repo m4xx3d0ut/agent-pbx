@@ -31,9 +31,11 @@ to the daemon default. Legacy lease serialization stays compatible.
 | Effect and recovery | `workerbee_durable_switch.py`, `workerbee_managed_adoption.py`, `workerbee_edge_composition.py` | Reuse close, drain, CAS, exact review, readback and recovery per project. Keep daemon default maintenance and legacy adoption separate. |
 | Operator UI | `ui/controllers/workerbee_selector.py` and Agent status composition | Show selected project's route, observed peer and rebind state. Carry UUID and revision through confirmation so a focus change cannot authorize a different project. |
 
-The proposed controller paths are
+The controller routes are
 `GET /v1/projects/{project_id}/workerbee/route` and
-`POST /v1/projects/{project_id}/workerbee/route/{preview,apply,rollback}`.
+`POST /v1/projects/{project_id}/workerbee/route/{preview,apply}`.
+The TUI resolves the focused Agent through
+`GET /v2/agents/{agent_id}/workerbee/route`.
 Resolve membership before looking up the route and require controller write
 scope for each effect. Preview and confirmation bind the project UUID,
 expected revision and exact journal receipt. Status returns durable selection,
@@ -117,3 +119,24 @@ Uncertain pre-existing admitted work stays fenced. Removing a persisted
 scope declaration refuses startup before the daemon can fall back to its
 default. Changing the canonical checkout for an existing UUID requires a
 separate maintenance decision.
+
+## CP3 operator workflow
+
+Select the Agent for the project in the TUI and choose **Switch** in its
+WorkerBee pane. The preview shows the project's UUID, current route revision,
+and target peer. Confirm the reviewed preview while that Agent remains
+selected. If the focus or route changes, open a fresh preview. Returning to a
+former peer also uses a fresh project preview.
+
+After a switch, the Agent status shows the binding needs rebind. Review the
+source mode under **Access** for the new backend, then select **Rebind** and
+confirm the displayed project, revision, and peer. The normal
+managed session restart prepares the workspace and obtains a fresh lease
+against that exact route. If the scoped route or peer is unavailable, the
+project action stops. Another project's route and lease continue independently.
+
+For an isolated UAT use `python -m pytest tests/test_workerbee_project_tui.py`.
+The tests connect the TUI controller to a private ASGI app with fixed OSS and
+Debug peers. They exercise A's preview, switch and explicit rebind, B's
+unchanged lease, and loss of A's peer. They also render the rebind confirmation
+in Textual. The test substitutes the pane restart boundary.

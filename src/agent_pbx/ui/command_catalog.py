@@ -261,6 +261,7 @@ REVIEWED_COMMAND_TITLES = (
     '/workerbee switch debug',
     '/workerbee switch oss',
     '/workerbee switch rollback',
+    '/workerbee rebind',
     '/workerbee workspace',
     '/working',
     '/workspace launch',
@@ -481,6 +482,7 @@ def iter_system_commands(
     yield catalog.command("/workerbee switch oss", "Preview switching future sessions to OSS WorkerBee", app.palette_workerbee_switch_oss)
     yield catalog.command("/workerbee switch debug", "Preview switching future sessions to platform-debug WorkerBee", app.palette_workerbee_switch_debug)
     yield catalog.command("/workerbee switch rollback", "Preview rollback of the last verified WorkerBee switch", app.palette_workerbee_switch_rollback)
+    yield catalog.command("/workerbee rebind", "Review rebind and restart for the selected Agent", app.palette_workerbee_rebind)
     yield catalog.command("/campaigns", "Open and refresh operator campaigns", app.palette_campaigns)
     yield catalog.command("/campaign monitor", "Ask the root operator to monitor selected campaign", app.palette_campaign_monitor)
     yield catalog.command("/campaign report", "View the selected campaign report", app.palette_campaign_report)

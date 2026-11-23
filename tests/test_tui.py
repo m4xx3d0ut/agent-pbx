@@ -29149,7 +29149,10 @@ async def test_tui_workerbee_gateway_launch_is_optional_without_selected_runtime
     class Client:
         async def get(self, path: str, **_kwargs: object) -> Response:
             calls.append(("GET", path))
-            return Response()
+            response = Response()
+            if path.endswith("/route"):
+                response.status_code = 404
+            return response
 
         async def post(self, path: str, **_kwargs: object) -> Response:
             calls.append(("POST", path))
@@ -29166,7 +29169,9 @@ async def test_tui_workerbee_gateway_launch_is_optional_without_selected_runtime
     )
 
     assert result is None
-    assert calls == [("GET", "/v2/workerbee/runtime")]
+    assert calls == [
+        ("GET", "/v2/agents/agent-1/workerbee/route"), ("GET", "/v2/workerbee/runtime"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -29187,6 +29192,8 @@ async def test_tui_workerbee_gateway_launch_uses_selected_runtime_binding() -> N
 
     class Client:
         async def get(self, path: str, **_kwargs: object) -> Response:
+            if path.endswith("/route"):
+                return Response({}, status_code=404)
             assert path == "/v2/workerbee/runtime"
             return Response({"selected": {"backend": "platform_debug"}})
 
@@ -29272,8 +29279,11 @@ async def test_tui_workerbee_gateway_launch_leaves_host_policy_to_daemon(
             return self.payload
 
     class Client:
-        async def get(self, _path: str, **_kwargs: object) -> Response:
-            return Response({"selected": {"backend": "platform_debug"}})
+        async def get(self, path: str, **_kwargs: object) -> Response:
+            response = Response({"selected": {"backend": "platform_debug"}})
+            if path.endswith("/route"):
+                response.status_code = 404
+            return response
 
         async def post(
             self,
@@ -29365,7 +29375,7 @@ async def test_tui_workerbee_gateway_launch_preserves_structured_preflight_error
         async def get(self, path: str, **_kwargs: object) -> httpx.Response:
             request = httpx.Request("GET", f"http://127.0.0.1:8765{path}")
             return httpx.Response(
-                200,
+                404 if path.endswith("/route") else 200,
                 json={"selected": {"backend": "platform_debug"}},
                 request=request,
             )

@@ -6968,6 +6968,7 @@ class AgentPBXTUI(App[None]):
                             yield Button("Switch OSS", id="workerbee-switch-oss")
                             yield Button("Switch Debug", id="workerbee-switch-debug")
                             yield Button("Rollback", id="workerbee-switch-rollback")
+                            yield Button("Rebind", id="workerbee-rebind", disabled=True)
                     with TabPane("PRs", id="pull-requests-tab"):
                         yield Static("Pull Requests: checking...", id="pull-request-status")
                         yield DataTable(
@@ -8529,6 +8530,16 @@ class AgentPBXTUI(App[None]):
         self.run_worker(
             self.preview_workerbee_switch("platform_debug"),
             name="workerbee-switch-debug-preview",
+            exclusive=True,
+        )
+
+    def palette_workerbee_rebind(self) -> None:
+        if self.palette_agent_id() is None:
+            return
+        self.activate_agent_tab("workerbee-tab")
+        self.run_worker(
+            self.preview_workerbee_rebind(),
+            name="workerbee-rebind-preview",
             exclusive=True,
         )
 
@@ -31363,6 +31374,12 @@ class AgentPBXTUI(App[None]):
         return str(config.get("url") or "http://127.0.0.1:8765/mcp").strip()
 
     preview_workerbee_switch = controller_method("_workerbee_controller", "preview_workerbee_switch")
+
+    apply_workerbee_project_switch = controller_method("_workerbee_controller", "apply_workerbee_project_switch")
+
+    preview_workerbee_rebind = controller_method("_workerbee_controller", "preview_workerbee_rebind")
+
+    apply_workerbee_rebind = controller_method("_workerbee_controller", "apply_workerbee_rebind")
 
     apply_workerbee_switch = controller_method("_workerbee_controller", "apply_workerbee_switch")
 
