@@ -46,6 +46,8 @@ from .workerbee_gateway import (
 )
 from .workerbee_access import WorkerBeeAccessPolicyService
 from .workerbee_edge_composition import ManagedEdgeAdapter, ManagedEdgeConfig, ManagedEdgeWorkspaceService
+from .workerbee_project_service import WorkerBeeProjectServices, require_configured_project_scopes
+from .workerbee_projection import reconcile_workerbee_gateway_startup
 from .workerbee_runtime import WorkerBeeRuntimeRegistry
 from .workerbee_workspace import WorkerBeeWorkspaceService
 from .workerbee_policy import (
@@ -192,6 +194,8 @@ def create_app(
 ) -> FastAPI:
     resolved_config = config or ServerConfig()
     edge_config = resolved_config.workerbee_managed_edge
+    if resolved_config.workerbee_project_scopes and edge_config is None:
+        raise ValueError("WorkerBee project routes require fixed managed peers")
     if edge_config is not None:
         if (
             type(edge_config) is not ManagedEdgeConfig
@@ -258,6 +262,9 @@ def create_app(
         issues=issues,
     )
     workerbee_state_root = resolved_config.db_path.parent / "workerbee-runtime"
+    require_configured_project_scopes(
+        workerbee_state_root / "projects", resolved_config.workerbee_project_scopes,
+    )
     workerbee = WorkerBeeStatusService(
         workerbee_bin=resolved_config.workerbee_bin,
         timeout_seconds=resolved_config.workerbee_timeout_seconds,
@@ -320,14 +327,25 @@ def create_app(
 
     workerbee_binding_projection = WorkerBeeBindingProjectionService(store)
 
-    workerbee_gateway = WorkerBeeGatewayService(
-        workerbee_state_root / "gateway",
-        workerbee_runtime,
-        workerbee_workspaces,
+    gateway_defaults = dict(
         binding_refreshed=workerbee_binding_projection.record_workspace_refresh,
         binding_validated=workerbee_binding_projection.record_binding_validation,
         workspace_policy=workerbee_workspace_policy,
         snapshot_policy=workerbee_snapshot_policy,
+    )
+    workerbee_projects = (
+        WorkerBeeProjectServices(
+            workerbee_state_root / "projects", resolved_config.workerbee_project_scopes, edge_config,
+            store=store, default_workspaces=workerbee_workspaces, gateway_defaults=gateway_defaults,
+        )
+        if resolved_config.workerbee_project_scopes else None
+    )
+    workerbee_gateway = WorkerBeeGatewayService(
+        workerbee_state_root / "gateway",
+        workerbee_runtime,
+        workerbee_workspaces,
+        binding_scope=workerbee_projects.require_default_binding if workerbee_projects else None,
+        **gateway_defaults,
     )
     workerbee_gateway_app = create_workerbee_gateway_app(workerbee_gateway)
 
@@ -347,6 +365,13 @@ def create_app(
             await stack.enter_async_context(workerbee_gateway_app.session_manager.run())
             if workerbee_switcher.admission_open:
                 await asyncio.to_thread(app.state.workerbee_application.reconcile_gateway_startup)
+            if workerbee_projects is not None:
+                for scoped in workerbee_projects.by_id.values():
+                    await asyncio.to_thread(scoped.switch.start, scoped.scope.initial_backend)
+                    stack.callback(scoped.cutover.stop)
+                    await stack.enter_async_context(scoped.transport.session_manager.run())
+                    if scoped.cutover.posture()["admission"] == "open":
+                        await asyncio.to_thread(reconcile_workerbee_gateway_startup, store, scoped.gateway)
             smoke_task: asyncio.Task[None] | None = None
             joplin_sync_task: asyncio.Task[None] | None = None
             if resolved_config.debug_smoke:
@@ -438,6 +463,7 @@ def create_app(
     app.state.joplin = joplin
     app.state.workerbee = workerbee
     app.state.workerbee_runtime = workerbee_runtime
+    app.state.workerbee_projects = workerbee_projects
     app.state.workerbee_workspaces = workerbee_workspaces
     app.state.workerbee_workspace_policy = workerbee_workspace_policy
     app.state.workerbee_snapshot_policy = workerbee_snapshot_policy
@@ -515,6 +541,9 @@ def create_app(
         app.add_middleware(DebugRequestLogMiddleware)
     app.mount("/mcp", mcp_asgi_app)
     app.mount("/workerbee-mcp", workerbee_gateway_app.app)
+    if workerbee_projects is not None:
+        for scoped in workerbee_projects.by_id.values():
+            app.mount(scoped.gateway_prefix, scoped.transport.app)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, object]:

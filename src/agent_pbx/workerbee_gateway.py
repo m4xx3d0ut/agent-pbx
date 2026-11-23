@@ -212,6 +212,8 @@ def _gated(kind: str):
     def decorate(method):
         @wraps(method)
         def guarded(self, *args, **kwargs):
+            if kind == "lease_issue":
+                self.require_scope(kwargs["agent_id"], kwargs["workspace_binding_id"])
             with self.runtime_registry.admission(kind):
                 if isinstance(self.workspace_service, ManagedEdgeWorkspaceService):
                     with self._lease_lock:
@@ -245,6 +247,7 @@ class WorkerBeeGatewayService:
         snapshot_policy: WorkerBeeSnapshotPolicyService | None = None,
         project_id: UUID | None = None,
         project_route: Callable[[], WorkerBeeProjectRoute | None] | None = None,
+        binding_scope: Callable[[str, str], None] | None = None,
     ) -> None:
         if (project_id is None) != (project_route is None) or (
             project_id is not None and (
@@ -264,6 +267,7 @@ class WorkerBeeGatewayService:
         self.snapshot_policy = snapshot_policy
         self.project_id = project_id
         self.project_route = project_route
+        self.binding_scope = binding_scope
         self._lease_lock = threading.RLock()
         self._mutation_lock = threading.Lock()
         self._active_mutations: dict[str, int] = {}
@@ -430,7 +434,11 @@ class WorkerBeeGatewayService:
                 "WorkerBee gateway lease has invalid fields.",
             ) from exc
 
-    def validate(self, lease_id: str, token: str) -> WorkerBeeGatewayLease:
+    def require_scope(self, agent_id: str, binding_id: str) -> None:
+        if self.binding_scope is not None:
+            self.binding_scope(agent_id, binding_id)
+
+    def authenticate(self, lease_id: str, token: str) -> WorkerBeeGatewayLease:
         lease = self.load(lease_id)
         if not token or not constant_time_equal(hash_secret(token), lease.token_hash):
             raise WorkerBeeGatewayError(
@@ -447,6 +455,17 @@ class WorkerBeeGatewayService:
                 "WORKERBEE_GATEWAY_LEASE_EXPIRED",
                 "WorkerBee gateway lease expired.",
             )
+        self.require_scope(lease.agent_id, lease.workspace_binding_id)
+        project_id = str(self.project_id) if self.project_id is not None else None
+        if lease.project_id != project_id:
+            raise WorkerBeeGatewayError(
+                "WORKERBEE_PROJECT_ROUTE_REBIND_REQUIRED",
+                "This lease belongs to another WorkerBee project scope.",
+            )
+        return lease
+
+    def validate(self, lease_id: str, token: str) -> WorkerBeeGatewayLease:
+        lease = self.authenticate(lease_id, token)
         runtime = self.runtime_registry.selected()
         if runtime is None:
             raise WorkerBeeGatewayError(
@@ -725,6 +744,7 @@ class WorkerBeeGatewayService:
                 raise WorkerBeeGatewayError("WORKERBEE_PROJECT_SCOPE_MISMATCH", "Lease project differs.")
 
             def validate_dispatch():
+                self.require_scope(lease.agent_id, lease.workspace_binding_id)
                 self._require_project_lease(lease, runtime)
                 if lease.expires_at is not None and self.clock() >= lease.expires_at:
                     raise WorkerBeeCutoverError("WORKERBEE_GATEWAY_LEASE_EXPIRED", "WorkerBee gateway lease expired.")
@@ -1199,6 +1219,7 @@ class WorkerBeeGatewayService:
         allow_policy_drift: bool = False,
         reconcile_metadata: bool = True,
     ) -> tuple[WorkerBeeRuntimeSelection, WorkerBeeWorkspaceBinding]:
+        self.require_scope(lease.agent_id, lease.workspace_binding_id)
         runtime = self.runtime_registry.selected()
         if runtime is None:
             raise WorkerBeeGatewayError(
@@ -1427,6 +1448,7 @@ class WorkerBeeGatewayProxy:
 
     @asynccontextmanager
     async def _pin(self, lease: WorkerBeeGatewayLease, kind: str):
+        await wait_workerbee_thread(self.service.require_scope, lease.agent_id, lease.workspace_binding_id)
         registry = self.service.runtime_registry
         with registry.admission(
             kind, lease_id=lease.lease_id, binding_id=lease.workspace_binding_id
@@ -1601,13 +1623,18 @@ class WorkerBeeGatewayAuthMiddleware:
         lease_id = self._route_lease_id(scope)
         token = self._bearer_token(scope)
         try:
+            if getattr(self.service, "binding_scope", None) is not None:
+                await wait_workerbee_thread(self.service.authenticate, lease_id, token or "")
             with self.service.runtime_registry.admission(
                 "gateway_auth", lease_id=lease_id, require_runtime=False
             ):
                 lease = await wait_workerbee_thread(self.service.validate, lease_id, token or "")
         except (WorkerBeeGatewayError, WorkerBeeCutoverError) as exc:
             status = 409 if isinstance(exc, WorkerBeeCutoverError) or (
-                exc.code in {"WORKERBEE_BACKEND_REBIND_REQUIRED", "WORKERBEE_EDGE_DRIFT"}
+                exc.code in {
+                    "WORKERBEE_BACKEND_REBIND_REQUIRED", "WORKERBEE_EDGE_DRIFT",
+                    "WORKERBEE_PROJECT_ROUTE_REBIND_REQUIRED", "WORKERBEE_PROJECT_ROUTE_UNAVAILABLE",
+                }
             ) else 403
             await JSONResponse(exc.public_dict(), status_code=status)(scope, receive, send)
             return

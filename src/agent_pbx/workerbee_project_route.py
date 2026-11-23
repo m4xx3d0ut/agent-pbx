@@ -1,6 +1,7 @@
 """The daemon-owned identity and revision of one explicitly routed project."""
 
 from dataclasses import dataclass
+from pathlib import Path
 import re
 from uuid import UUID
 
@@ -13,10 +14,15 @@ class WorkerBeeProjectRoute:
     revision: int
     runtime: WorkerBeeRuntimeSelection
     runtime_project: str
+    transport_identity_sha256: str = ""
 
     def __post_init__(self) -> None:
         if (
-            not isinstance(self.project_id, UUID)
+            (
+                self.transport_identity_sha256
+                and not re.fullmatch(r"[0-9a-f]{64}", self.transport_identity_sha256)
+            )
+            or not isinstance(self.project_id, UUID)
             or type(self.revision) is not int
             or not 0 < self.revision < 2**63 - 1
             or not isinstance(self.runtime, WorkerBeeRuntimeSelection)
@@ -26,3 +32,17 @@ class WorkerBeeProjectRoute:
             )
         ):
             raise ValueError("Invalid WorkerBee project route")
+
+
+def project_namespace(project_id: UUID) -> str:
+    return f"pbx-{project_id.hex}"
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerBeeProjectScope:
+    """Owner-supplied scope declaration, separate from caller/display metadata."""
+
+    project_id: UUID
+    source_root: Path
+    agent_ids: tuple[str, ...]
+    initial_backend: str

@@ -244,6 +244,7 @@ class WorkerBeeCutover:
                     )
                     row = self._control(db)
                     _selection(row["selected"])
+                    self._validate_store(db)
                     self._epoch = row["epoch"] + 1
                     db.execute("UPDATE control SET epoch=? WHERE singleton=1", (self._epoch,))
                     if db.execute("SELECT 1 FROM admitted LIMIT 1").fetchone():
@@ -288,6 +289,14 @@ class WorkerBeeCutover:
             (_json(legacy.public_dict()) if legacy else None,),
         )
         db.execute("PRAGMA user_version=1")
+
+    def _validate_store(self, db: sqlite3.Connection) -> None:
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_scope'"
+        ).fetchone():
+            raise WorkerBeeCutoverError(
+                "WORKERBEE_CUTOVER_STATE_INVALID", "Project route storage cannot run as the default selector"
+            )
 
     @contextmanager
     def _connection(self, *, write: bool = False, owner: bool = True) -> Iterator[sqlite3.Connection]:
@@ -743,18 +752,8 @@ class WorkerBeeCutover:
                 if not (reopen and phase == "drain_timeout" and self._active):
                     raise WorkerBeeCutoverError("WORKERBEE_SWITCH_NOT_DRAINED", "Switch has undrained work")
             if publish is not None:
-                old = _selection(state["selected"])
-                if old is None or publish.generation != old.generation + 1:
-                    raise WorkerBeeCutoverError("WORKERBEE_SWITCH_FENCED", "Publication generation changed")
-                if validate_publication is not None:
-                    validate_publication()
-                db.execute(
-                    "UPDATE control SET selected=?, publication=? WHERE singleton=1",
-                    (_json(publish.public_dict()), _json({
-                        "transaction_id": transaction_id,
-                        "generation": publish.generation,
-                        "transport_identity_sha256": transport_identity,
-                    })),
+                self._publish(
+                    db, state, transaction_id, record, publish, transport_identity, validate_publication,
                 )
             db.execute(
                 "UPDATE switch_journal SET phase=?, record=? WHERE transaction_id=?",
@@ -765,3 +764,24 @@ class WorkerBeeCutover:
                     "UPDATE control SET gate=?, reason=?, transaction_id=? WHERE singleton=1",
                     ("open" if reopen else "recovery_required", hold, None if reopen else transaction_id),
                 )
+
+    def _publish(
+        self, db, state, transaction_id, record, target, transport_identity, validate_publication,
+    ) -> None:
+        old = _selection(state["selected"])
+        if old is None or target.generation != old.generation + 1:
+            raise WorkerBeeCutoverError("WORKERBEE_SWITCH_FENCED", "Publication generation changed")
+        if validate_publication is not None:
+            validate_publication()
+        self._write_selection(db, transaction_id, target, transport_identity)
+
+    @staticmethod
+    def _write_selection(db, transaction_id, target, transport_identity) -> None:
+        db.execute(
+            "UPDATE control SET selected=?, publication=? WHERE singleton=1",
+            (_json(target.public_dict()), _json({
+                "transaction_id": transaction_id,
+                "generation": target.generation,
+                "transport_identity_sha256": transport_identity,
+            })),
+        )

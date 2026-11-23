@@ -78,3 +78,42 @@ The contract adds no native Exec authority.
 4. Join project selection, preview, confirmation and recovery UI to the new
    routes. Check focus change, stale revision, alternate operator and displayed
    default compatibility with private fixtures before rollout is considered.
+
+## CP2 implementation
+
+An owner may supply `ServerConfig.workerbee_project_scopes` with the
+configured fixed managed peers. Each declaration names a UUID, an exact
+canonical checkout, its admitted Agent IDs and an initial backend. This
+checkpoint uses the programmatic daemon configuration. The UI and a
+deployment configuration loader are separate checkpoints.
+
+Each UUID owns its own SQLite journal and admission lock. The route revision,
+complete selection and transport pin publish under one SQLite transaction
+using the reviewed journal as the CAS operand. The writer checks preview
+expiry again immediately before the atomic publication. The selected peer generation
+comes from fresh fixed-peer verification. A route may move from Debug g2 back
+to a held OSS g1 while the project revision advances. Other projects continue
+using their own gates, even when the destination peer is shared.
+
+The controller can inspect a route, preview an exact target at a revision,
+and apply that preview through the project endpoints above. Returning to the
+former still-held peer uses a fresh preview/apply. Workspace and lease
+endpoints continue using Agent IDs. Admitted membership and the binding are
+resolved before admission. A scoped checkout uses `pbx-<project UUID hex>`
+as its backend project namespace. Explicitly scoped and legacy lease
+endpoints remain separate and each current lease keeps its own scope.
+Existing Agent status and access-policy readback use the persisted route.
+The ordinary source-mode policy endpoint can prepare a fresh binding after
+a project changes peers. Scoped project status stays on the authenticated
+managed gateway. Global switch
+effects are held when projects share the fixed peers, so the daemon default
+is a compatibility route in that mode.
+
+A restart with exact declarations verifies the committed peer before
+admission. An interrupted pre-publication attempt can reopen the old
+selection after exact readback. An interrupted published attempt keeps
+the persisted revision and reopens only after exact committed peer readback.
+Uncertain pre-existing admitted work stays fenced. Removing a persisted
+scope declaration refuses startup before the daemon can fall back to its
+default. Changing the canonical checkout for an existing UUID requires a
+separate maintenance decision.

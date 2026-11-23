@@ -162,8 +162,10 @@ class WorkerBeeApplicationService:
             },
         }
 
-    def access_readback(self, agent_id: str) -> dict[str, Any]:
-        selected = self._runtime_registry().selected()
+    def access_readback(
+        self, agent_id: str, *, registry: WorkerBeeRuntimeRegistry | None = None,
+    ) -> dict[str, Any]:
+        selected = (registry or self._runtime_registry()).selected()
         readback = self._access_policy().get_profile(
             agent_id,
             selected_backend=(selected.backend if selected is not None else None),

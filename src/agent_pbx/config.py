@@ -17,6 +17,7 @@ from .workerbee_modes import (
 
 if TYPE_CHECKING:
     from .workerbee_edge_composition import ManagedEdgeConfig
+    from .workerbee_project_route import WorkerBeeProjectScope
 
 
 WORKERBEE_TRUSTED_DIRECT_HELPER_ENV = "AGENT_PBX_WORKERBEE_WORKSPACE_HELPER_BIN"
@@ -205,6 +206,7 @@ class ServerConfig:
         default_factory=env_operator_workerbee_default_profile
     )
     workerbee_managed_edge: ManagedEdgeConfig | None = None
+    workerbee_project_scopes: tuple[WorkerBeeProjectScope, ...] = ()
     workerbee_bin: Path | None = None
     workerbee_timeout_seconds: float = 20.0
     workerbee_cache_seconds: float = 10.0
