@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
@@ -9,11 +10,13 @@ from pathlib import Path
 import stat
 import ssl
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import Field
 
 from .workerbee_edge_composition import ManagedEdgeConfig, ManagedEdgePeer
 from .workerbee_managed_edge import Digest, EdgeIdentity, EdgeRecord
+from .workerbee_project_route import WorkerBeeProjectScope
 
 
 EDGE_CONFIG_ERROR = "invalid managed WorkerBee edge configuration"
@@ -45,11 +48,32 @@ class _PeerFile(EdgeRecord):
         return ManagedEdgePeer(self.endpoint, self.identity, self.server_sha256, ca, cert, key)
 
 
+class _ProjectFile(EdgeRecord):
+    project_id: Annotated[str, Field(min_length=36, max_length=36)]
+    source_root: PathString
+    agent_ids: Annotated[list[Annotated[str, Field(min_length=1, max_length=120)]], Field(min_length=1)]
+    initial_backend: Literal["oss", "platform_debug"]
+
+    def resolve(self) -> WorkerBeeProjectScope:
+        project_id = UUID(self.project_id)
+        root = Path(self.source_root)
+        if str(project_id) != self.project_id or str(root) != self.source_root:
+            raise ValueError
+        return WorkerBeeProjectScope(project_id, root, tuple(self.agent_ids), self.initial_backend)
+
+
 class _Manifest(EdgeRecord):
     schema_version: Literal["agent-pbx.workerbee-managed-edge-config/v1"]
     oss: _PeerFile
     platform_debug: _PeerFile
     initial_backend: Literal["oss", "platform_debug"] = "oss"
+    projects: list[_ProjectFile] = Field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedEdgeManifest:
+    edge: ManagedEdgeConfig | None = None
+    project_scopes: tuple[WorkerBeeProjectScope, ...] = ()
 
 
 def _operator_file(path: Path, *, private: bool) -> Path:
@@ -93,9 +117,9 @@ def _read_operator_file(path: Path, *, private: bool) -> bytes:
     return raw
 
 
-def load_managed_edge_manifest(path: Path | None) -> ManagedEdgeConfig | None:
+def load_managed_edge_manifest(path: Path | None) -> ManagedEdgeManifest:
     if path is None:
-        return None
+        return ManagedEdgeManifest()
     try:
         raw = _read_operator_file(path, private=True)
         data = _Manifest.model_validate(json.loads(raw, object_pairs_hook=_unique_object))
@@ -103,6 +127,7 @@ def load_managed_edge_manifest(path: Path | None) -> ManagedEdgeConfig | None:
         oss, debug = data.oss.resolve(), data.platform_debug.resolve()
         if oss.key == debug.key or oss.cert == debug.cert:
             raise ValueError
-        return ManagedEdgeConfig(oss, debug, initial_backend=data.initial_backend).validated()
+        edge = ManagedEdgeConfig(oss, debug, initial_backend=data.initial_backend).validated()
+        return ManagedEdgeManifest(edge, tuple(project.resolve() for project in data.projects))
     except (OSError, RuntimeError, TypeError, ValueError):
         raise ValueError(EDGE_CONFIG_ERROR) from None

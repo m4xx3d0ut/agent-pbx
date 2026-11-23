@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import threading
+from uuid import UUID
 
 from fastapi.testclient import TestClient
 import pytest
@@ -537,6 +538,115 @@ def test_foreground_cli_and_managed_child_forward_only_the_manifest_path(tmp_pat
     assert isinstance(adapter, ManagedEdgeAdapter) and adapter.config == config
     with TestClient(launched[0]) as client:
         assert handled(client.get(SWITCH))["observed"]["backend"] == "oss"
+
+
+def project_entry(repo, number, agent, backend):
+    return {
+        "project_id": str(UUID(int=number)), "source_root": str(repo),
+        "agent_ids": [agent], "initial_backend": backend,
+    }
+
+
+def test_cli_project_manifest_binds_durable_scopes_and_guards_restart(tmp_path, qualified, monkeypatch):
+    _, config, repo = qualified
+    manifest = tmp_path / "edge.json"
+    db = tmp_path / "daemon.sqlite"
+    other = tmp_path / "other"
+    git_repo(other)
+    payload = manifest_record(config)
+    payload["projects"] = [
+        project_entry(repo, 101, "scoped-a", "oss"),
+        project_entry(other, 102, "scoped-b", "platform_debug"),
+    ]
+    write_manifest(manifest, payload)
+    args = ["--db", str(db), "--workerbee-managed-edge-config", str(manifest)]
+    parent = cli._daemon_config(cli.build_parser().parse_args(["mcp", "start", *args]))
+    assert mcp_daemon._managed_edge_preflight(parent) is None
+    launched = []
+    monkeypatch.setattr(cli.uvicorn, "run", lambda app, **kwargs: launched.append(app))
+    assert cli.main(mcp_daemon._serve_argv(parent)[3:]) == 0
+    with TestClient(launched.pop()) as client:
+        for project in payload["projects"]:
+            agent, backend = project["agent_ids"][0], project["initial_backend"]
+            register(client, Path(project["source_root"]), agent, "native-direct")
+            row = handled(client.get(f"/v2/agents/{agent}/workerbee/route"))
+            assert (row["scope"], row["project_id"], row["revision"], row["selected"]["backend"]) == (
+                "project", project["project_id"], 1, backend,
+            )
+        assert handled(client.get("/v2/agents/not-scoped/workerbee/route")) == {
+            "scope": "default", "agent_id": "not-scoped",
+        }
+        assert handled(client.get(SWITCH))["observed"]["backend"] == "oss"
+        default_repo = tmp_path / "default"
+        git_repo(default_repo)
+        register(client, default_repo, "not-scoped", "native-direct")
+        prepared = handled(prepare(client, default_repo, "native-direct", agent="not-scoped"))
+        lease = handled(issue(client, prepared, agent="not-scoped"))["lease"]
+        assert "project_id" not in lease and lease["backend"] == "oss"
+    assert mcp_daemon._managed_edge_preflight(parent) is None
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid declaration reached SQLite admission or a child")
+
+    monkeypatch.setattr(cli.uvicorn, "run", forbidden)
+    monkeypatch.setattr(mcp_daemon, "daemon_database_preflight", forbidden)
+    monkeypatch.setattr(mcp_daemon, "stop_mcp_daemon", forbidden)
+    assert cli.main(["mcp", "serve", "--db", str(db)]) == 1
+    for projects in (payload["projects"][:1], [
+        project_entry(tmp_path, 101, "scoped-a", "oss"),
+    ], [
+        project_entry(tmp_path / "moved", 101, "scoped-a", "oss"),
+        payload["projects"][1],
+    ]):
+        (tmp_path / "moved").mkdir(exist_ok=True)
+        manifest.write_text(json.dumps({**payload, "projects": projects}))
+        denied = mcp_daemon.restart_mcp_daemon(parent)
+        assert denied["stop"] is None
+        assert denied["start"]["error"]["code"] == "WORKERBEE_EDGE_CONFIG_INVALID"
+        assert cli.main(["mcp", "serve", *args]) == 1
+
+
+@pytest.mark.parametrize("invalid", ["uuid", "member", "overlap", "symlink", "relative", "extra"])
+def test_cli_rejects_ambiguous_project_manifest_before_daemon_effect(
+    tmp_path, qualified, invalid, monkeypatch, capsys,
+):
+    _, config, repo = qualified
+    second = tmp_path / "second"
+    second.mkdir()
+    first_row = project_entry(repo, 101, "scoped-a", "oss")
+    second_row = project_entry(second, 102, "scoped-b", "platform_debug")
+    if invalid == "uuid":
+        second_row["project_id"] = first_row["project_id"]
+    elif invalid == "member":
+        second_row["agent_ids"] = first_row["agent_ids"]
+    elif invalid == "overlap":
+        nested = repo / "nested"
+        nested.mkdir()
+        second_row["source_root"] = str(nested)
+    elif invalid == "symlink":
+        link = tmp_path / "link"
+        link.symlink_to(second, target_is_directory=True)
+        second_row["source_root"] = str(link)
+    elif invalid == "relative":
+        second_row["source_root"] = "checkout"
+    else:
+        second_row["endpoint"] = "must stay redacted"
+    payload = {**manifest_record(config), "projects": [first_row, second_row]}
+    manifest = tmp_path / "edge.json"
+    write_manifest(manifest, payload)
+    db = tmp_path / "denied.sqlite"
+    args = ["--db", str(db), "--workerbee-managed-edge-config", str(manifest)]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid declaration reached SQLite admission or a child")
+
+    monkeypatch.setattr(cli.uvicorn, "run", forbidden)
+    monkeypatch.setattr(mcp_daemon, "daemon_database_preflight", forbidden)
+    assert cli.main(["mcp", "serve", *args]) == 1
+    assert capsys.readouterr().err == "error: invalid managed WorkerBee edge configuration\n"
+    parent = cli._daemon_config(cli.build_parser().parse_args(["mcp", "start", *args]))
+    assert mcp_daemon.start_mcp_daemon(parent)["error"]["code"] == "WORKERBEE_EDGE_CONFIG_INVALID"
+    assert not db.exists()
 
 
 @pytest.mark.parametrize("invalid", [

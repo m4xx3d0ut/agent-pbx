@@ -140,3 +140,55 @@ The tests connect the TUI controller to a private ASGI app with fixed OSS and
 Debug peers. They exercise A's preview, switch and explicit rebind, B's
 unchanged lease, and loss of A's peer. They also render the rebind confirmation
 in Textual. The test substitutes the pane restart boundary.
+
+
+## Opt in from the daemon CLI
+
+Add a `projects` array to the owner-private
+[managed edge manifest](WorkerBee-Integration.md#opt-in-to-the-managed-edge).
+For example, with both reviewed peers declared in the same file:
+
+```json
+"projects": [
+  {
+    "project_id": "00000000-0000-4000-8000-000000000001",
+    "source_root": "/absolute/private/checkout-a",
+    "agent_ids": ["agent-a"],
+    "initial_backend": "oss"
+  },
+  {
+    "project_id": "00000000-0000-4000-8000-000000000002",
+    "source_root": "/absolute/private/checkout-b",
+    "agent_ids": ["agent-b"],
+    "initial_backend": "platform_debug"
+  }
+]
+```
+
+Use the same private manifest and database when starting or restarting the
+daemon. The TUI connects normally and uses the Agent's scoped route.
+
+```sh
+agent-pbx mcp start --host 127.0.0.1 --port 18765 \
+  --state-root "$lab/state" --db "$lab/state/lab.sqlite" \
+  --workerbee-managed-edge-config "$lab/edge.json"
+agent-pbx mcp restart --host 127.0.0.1 --port 18765 \
+  --state-root "$lab/state" --db "$lab/state/lab.sqlite" \
+  --workerbee-managed-edge-config "$lab/edge.json"
+```
+
+Set the existing daemon bearer authentication in the private lab environment.
+Each project UUID, canonical checkout and admitted Agent ID must be unique
+across projects. Checkout roots cannot overlap. Source directories must exist
+when the daemon starts. Endpoint and TLS identity pins come from the two peer
+entries. Project declarations cannot supply their own endpoint.
+
+A project's initial backend seeds a new scope. Restart uses the persisted
+revision and exact backend, even if the initial backend differs. The
+top-level initial backend remains the separate default for unbound projects.
+A manifest without `projects` retains existing managed-default behavior on a
+database without durable project scopes. A missing declaration or a moved
+checkout for an existing UUID refuses managed restart before stopping the
+daemon. A live peer mismatch is handled by the existing project admission
+and recovery checks. Committed legacy ownership requires its separately
+reviewed adoption before managed activation on that database.

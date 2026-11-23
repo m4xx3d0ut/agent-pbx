@@ -20,7 +20,8 @@ from urllib.request import urlopen
 
 from . import __version__
 from .compat import POLLING_ENV
-from .workerbee_edge_config import EDGE_CONFIG_ERROR, load_managed_edge_manifest
+from .workerbee_edge_config import EDGE_CONFIG_ERROR, load_managed_edge_manifest, ManagedEdgeManifest
+from .workerbee_project_service import require_configured_project_scopes
 from .config import (
     WORKERBEE_TRUSTED_DIRECT_ADMIN_CEILING_ENV,
     WORKERBEE_TRUSTED_DIRECT_APPROVED_ROOTS_ENV,
@@ -899,11 +900,24 @@ def stop_mcp_daemon(config: MCPDaemonConfig, *, timeout: float = 10.0) -> dict[s
     }
 
 
+def load_daemon_managed_edge(config: MCPDaemonConfig) -> ManagedEdgeManifest:
+    """Apply the same local admission to standalone startup and the managed parent."""
+    try:
+        manifest = load_managed_edge_manifest(config.workerbee_managed_edge_config)
+        if manifest.edge is not None and config.workerbee_development_resources_enabled:
+            raise ValueError
+        require_configured_project_scopes(
+            config.resolved_db_path.parent / "workerbee-runtime" / "projects",
+            manifest.project_scopes,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
+        raise ValueError(EDGE_CONFIG_ERROR) from None
+    return manifest
+
+
 def _managed_edge_preflight(config: MCPDaemonConfig) -> dict[str, str] | None:
     try:
-        edge = load_managed_edge_manifest(config.workerbee_managed_edge_config)
-        if edge is not None and config.workerbee_development_resources_enabled:
-            raise ValueError
+        load_daemon_managed_edge(config)
     except ValueError:
         return {"code": "WORKERBEE_EDGE_CONFIG_INVALID", "message": EDGE_CONFIG_ERROR}
     return None

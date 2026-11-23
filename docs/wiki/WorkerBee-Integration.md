@@ -87,8 +87,8 @@ the authenticated connection. If the option is absent, the daemon uses the
 legacy adapter and holds an existing managed selection for recovery.
 
 The manifest schema is `agent-pbx.workerbee-managed-edge-config/v1`. Its
-top-level fields are `schema_version`, `oss`, `platform_debug`, and optional
-`initial_backend` (default `oss`). Each backend supplies the following:
+top-level fields are `schema_version`, `oss`, `platform_debug`, optional
+`initial_backend` (default `oss`), and optional `projects`. Each backend supplies the following:
 
 - `endpoint` as an explicit loopback IP HTTPS URL with a port and `/mcp` path.
 - `server_sha256` as a lowercase SHA-256 certificate pin, with absolute

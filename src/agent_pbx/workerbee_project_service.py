@@ -31,19 +31,46 @@ def _binding(workspaces, binding_id):
 def require_configured_project_scopes(
     root: Path, declarations: tuple[WorkerBeeProjectScope, ...]
 ) -> None:
-    """A restart cannot silently drop an already owned project scope."""
-    configured = {
-        str(scope.project_id)
-        for scope in declarations
-        if type(scope) is WorkerBeeProjectScope
-    }
+    """Admit exact nonoverlapping declarations and retain each durable checkout."""
+    by_id: dict[UUID, WorkerBeeProjectScope] = {}
+    agent_ids: set[str] = set()
+    roots: list[Path] = []
+    for scope in declarations:
+        if (
+            type(scope) is not WorkerBeeProjectScope
+            or not isinstance(scope.project_id, UUID)
+            or scope.project_id in by_id
+            or type(scope.agent_ids) is not tuple
+            or not scope.agent_ids
+            or any(
+                type(agent) is not str or not agent or agent in agent_ids
+                for agent in scope.agent_ids
+            )
+            or len(set(scope.agent_ids)) != len(scope.agent_ids)
+            or not isinstance(scope.source_root, Path)
+            or not scope.source_root.is_absolute()
+            or not scope.source_root.is_dir()
+            or scope.source_root.resolve(strict=True) != scope.source_root
+            or any(
+                scope.source_root.is_relative_to(other)
+                or other.is_relative_to(scope.source_root)
+                for other in roots
+            )
+            or scope.initial_backend not in {"oss", "platform_debug"}
+        ):
+            raise ValueError("Invalid or overlapping managed WorkerBee project declaration")
+        by_id[scope.project_id] = scope
+        agent_ids.update(scope.agent_ids)
+        roots.append(scope.source_root)
+
+    configured = {str(project_id) for project_id in by_id}
     if root.exists() and any(
         child.name not in configured and (child / DB_NAME).exists()
         for child in root.iterdir()
     ):
-        raise ValueError(
-            "Persisted WorkerBee projects require their explicit owner scopes"
-        )
+        raise ValueError("Persisted WorkerBee projects require their explicit owner scopes")
+    for scope in declarations:
+        WorkerBeeProjectCutover(root, scope.project_id, scope.source_root).require_persisted_scope()
 
 
 class WorkerBeeProjectService:
@@ -116,41 +143,14 @@ class WorkerBeeProjectServices:
         self.by_agent = {}
         self.by_id = {}
         self.default_workspaces = default_workspaces
-        roots: list[Path] = []
         for scope in declarations:
-            if (
-                type(scope) is not WorkerBeeProjectScope
-                or not isinstance(scope.project_id, UUID)
-                or scope.project_id in self.by_id
-                or type(scope.agent_ids) is not tuple
-                or not scope.agent_ids
-                or len(set(scope.agent_ids)) != len(scope.agent_ids)
-                or any(
-                    type(agent) is not str or not agent or agent in self.by_agent
-                    for agent in scope.agent_ids
-                )
-                or not isinstance(scope.source_root, Path)
-                or not scope.source_root.is_absolute()
-                or scope.source_root.resolve(strict=True) != scope.source_root
-                or not scope.source_root.is_dir()
-                or any(
-                    scope.source_root.is_relative_to(other)
-                    or other.is_relative_to(scope.source_root)
-                    for other in roots
-                )
-                or scope.initial_backend not in {"oss", "platform_debug"}
-            ):
-                raise ValueError(
-                    "Invalid or overlapping managed WorkerBee project declaration"
-                )
             scoped = WorkerBeeProjectService(
                 root, scope, edge_config, store=store, gateway_defaults=gateway_defaults
             )
-            roots.append(scope.source_root)
             self.by_id[scope.project_id] = scoped
             for agent_id in scope.agent_ids:
                 self.by_agent[agent_id] = scoped
-        self.roots = tuple(roots)
+        self.roots = tuple(scope.source_root for scope in declarations)
         self.namespaces = frozenset(project_namespace(key) for key in self.by_id)
 
     def for_agent(self, agent_id: str):

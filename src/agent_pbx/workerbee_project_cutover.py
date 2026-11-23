@@ -1,10 +1,13 @@
 """Scoped publication using the existing durable admission and journal owner."""
 
+from contextlib import closing
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import time
 from uuid import UUID
 
@@ -90,6 +93,15 @@ class WorkerBeeProjectCutover(WorkerBeeCutover):
         ).fetchone():
             raise _refuse("The existing selector database has no project scope.")
         self._snapshot(db)
+
+    def require_persisted_scope(self) -> None:
+        """Verify the durable scope before a managed restart can stop its owner."""
+        if not self.path.exists() and not self.path.is_symlink():
+            return
+        os.close(self._owned_file(self.path))
+        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            self._validate_store(db)
 
     def project_route(self) -> WorkerBeeProjectRoute | None:
         return self.project_readback()[1]

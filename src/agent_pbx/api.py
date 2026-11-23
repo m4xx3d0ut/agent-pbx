@@ -204,6 +204,10 @@ def create_app(
         ):
             raise ValueError("invalid managed WorkerBee edge configuration")
         edge_config.validated()
+    workerbee_state_root = resolved_config.db_path.parent / "workerbee-runtime"
+    require_configured_project_scopes(
+        workerbee_state_root / "projects", resolved_config.workerbee_project_scopes,
+    )
     store = Store(resolved_config.db_path)
     store.init()
     joplin_config = JoplinConfig(
@@ -260,10 +264,6 @@ def create_app(
         joplin,
         pull_requests=pull_requests,
         issues=issues,
-    )
-    workerbee_state_root = resolved_config.db_path.parent / "workerbee-runtime"
-    require_configured_project_scopes(
-        workerbee_state_root / "projects", resolved_config.workerbee_project_scopes,
     )
     workerbee = WorkerBeeStatusService(
         workerbee_bin=resolved_config.workerbee_bin,

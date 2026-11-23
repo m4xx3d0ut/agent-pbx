@@ -57,8 +57,9 @@ from .joplin import (
 )
 from .pull_requests import env_pull_request_config
 from .issues import env_issue_config
-from .workerbee_edge_config import EDGE_CONFIG_ERROR, load_managed_edge_manifest
+from .workerbee_edge_config import EDGE_CONFIG_ERROR
 from .mcp_daemon import (
+    load_daemon_managed_edge,
     MCPDaemonConfig,
     config_from_args,
     lan_auth_guard,
@@ -1375,9 +1376,7 @@ def _daemon_metadata_defaults(args: argparse.Namespace) -> dict[str, object]:
 def _serve_foreground(args: argparse.Namespace) -> int:
     daemon_config = _daemon_config(args)
     try:
-        workerbee_edge = load_managed_edge_manifest(daemon_config.workerbee_managed_edge_config)
-        if workerbee_edge is not None and daemon_config.workerbee_development_resources_enabled:
-            raise ValueError
+        workerbee = load_daemon_managed_edge(daemon_config)
     except ValueError:
         print(f"error: {EDGE_CONFIG_ERROR}", file=sys.stderr)
         return 1
@@ -1441,7 +1440,8 @@ def _serve_foreground(args: argparse.Namespace) -> int:
         workerbee_development_resources_enabled=(
             daemon_config.workerbee_development_resources_enabled
         ),
-        workerbee_managed_edge=workerbee_edge,
+        workerbee_managed_edge=workerbee.edge,
+        workerbee_project_scopes=workerbee.project_scopes,
         workerbee_bin=daemon_config.workerbee_bin,
         workerbee_timeout_seconds=daemon_config.workerbee_timeout_seconds,
         workerbee_cache_seconds=daemon_config.workerbee_cache_seconds,
