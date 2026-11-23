@@ -40,6 +40,14 @@ WORKSPACES = "/v2/agents/qualified-test/workerbee/workspaces"
 LEASES = "/v2/agents/qualified-test/workerbee/leases"
 
 
+@pytest.fixture(autouse=True)
+def isolate_managed_edge_cli_environment(monkeypatch):
+    for name in tuple(os.environ):
+        if name.startswith("AGENT_PBX_") and name != "AGENT_PBX_CODEX_MODEL_POLICY_FILE":
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("AGENT_PBX_NO_CONFIG", "1")
+
+
 class PeerOwner(DisposableOwner):
     """Two independently prepared peers and an exact retained restore reference."""
 
