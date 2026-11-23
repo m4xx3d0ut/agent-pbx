@@ -115,6 +115,60 @@ Qualification for this configuration and read surface uses disposable mTLS
 endpoints and a contained upstream executor. Host endpoint, production
 effect, and actual OSS and Platform Debug release qualification remain held.
 
+### Adopt a committed legacy Platform Debug selection
+
+Opting in to the managed edge on a database with a committed legacy
+selection holds admission. The RC4 maintenance transaction covers exactly
+legacy Platform Debug generation 1 and the same physical Debug owner on the
+reviewed managed transport at generation 2.
+
+The entry point is in-process controller code through
+`WorkerBeeSwitchService.durable.adoption`. It requires the existing selector
+owner lock, a `ManagedAdoptionApproval` naming the controller and a unique
+24-character lowercase hex transaction ID, the full committed source row, an
+unexpired review window, and measured legacy and exact OSS/Debug peer pins.
+It adds no HTTP, MCP, CLI, or manifest command. The controller supplies a
+trusted `legacy_owner` context manager that independently measures the
+actual legacy route and physical Debug owner. Its fence must prevent route
+or owner replacement through publication while allowing authenticated peer
+readback. The measurements include the committed route fingerprint, physical
+process/start identity in the owner handle, artifact, effective config,
+runtime, and posture. The route itself can differ between transports. When
+the legacy adapter has a configured Debug posture, the observed posture
+must also match it during legacy preparation and cancellation.
+
+1. With the legacy selector owner running, the local controller calls
+   `prepare(approval, controller=..., legacy_owner=...)`. The existing
+   journal and gate record the exact g1 source and approval in the same
+   transaction that closes new admission. In-flight work drains before the
+   operation can become prepared. Uncertain work remains held.
+2. The owner hands off to managed startup on the same state database. The
+   owner calls `publish` with the exact prepared, still-valid approval and
+   the independent owner fence. Fresh authenticated reads verify both
+   reviewed peers. One compare-and-swap records managed g2 while admission
+   stays closed. A separate fresh managed Debug readback verifies the
+   published selection before admission reopens. The existing gateway
+   generation and fingerprint checks deny g1 leases before dispatch.
+   Existing bindings and receipts remain available for normal rebind.
+3. A pre-publication restart stays closed. To finish an interrupted drain,
+   the same controller resumes exact `prepare` in legacy mode. Before
+   publication it can also explicitly call
+   `cancel(transaction_id, controller=..., legacy_owner=...)` in legacy mode
+   after exact source readback and a clean drain, including after approval
+   expiry. A post-publication managed restart only re-verifies and finalizes
+   the exact g2 receipt. It never repeats publication. Missing or drifted
+   evidence leaves admission closed. Ordinary switch rollback cannot use an
+   adoption receipt.
+
+The isolated checkpoint supplies the owner fence and observations through
+synthetic fixtures. Real workstation provisioning still needs a reviewed
+controller binding to a trusted live owner observer and fence, including
+proof of Debug LAN custody and qualified OSS and Debug peers. The legacy
+selection schema does not store historical posture. The owner measurement
+and the legacy adapter policy provide the posture checks during maintenance.
+There is no supported production invocation until that owner integration
+is qualified.
+
 ### Read selector evidence
 
 The WorkerBee view separates the committed backend, instance and generation

@@ -1,7 +1,7 @@
 """Durable selection and admission for the single WorkerBee backend owner."""
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 import asyncio
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
@@ -688,20 +688,54 @@ class WorkerBeeCutover:
                 "UPDATE switch_journal SET phase=? WHERE transaction_id=?", (next_phase, transaction_id),
             )
 
+    def claim_adoption(
+        self, transaction_id: str, controller: str, source: WorkerBeeRuntimeSelection,
+        record: dict[str, Any],
+    ) -> None:
+        """Persist approval and close admission in one owner-fenced write."""
+        with self._gate_write(notify=False) as db:
+            state = self._control(db)
+            if (
+                not self._controller_active or not self._serving or state["gate"] != "open"
+                or state["transaction_id"] is not None or state["publication"] is not None
+                or _selection(state["selected"]) != source
+                or db.execute("SELECT 1 FROM switch_journal WHERE transaction_id=?", (transaction_id,)).fetchone()
+            ):
+                raise WorkerBeeCutoverError(
+                    "WORKERBEE_ADOPTION_FENCED", "Adoption source, transaction, or admission changed",
+                )
+            db.execute(
+                "INSERT INTO switch_journal VALUES (?, ?, 'adoption_draining', ?)",
+                (transaction_id, controller, _json(record)),
+            )
+            db.execute(
+                "UPDATE control SET gate='draining', reason='', transaction_id=? WHERE singleton=1",
+                (transaction_id,),
+            )
+
     def advance(
         self, transaction_id: str, expected_phase: str, phase: str, record: dict[str, Any],
         *, reopen: bool = False, hold: str = "",
         publish: WorkerBeeRuntimeSelection | None = None, transport_identity: str = "",
+        expected_selection: WorkerBeeRuntimeSelection | None = None,
+        validate_publication: Callable[[], None] | None = None,
     ) -> None:
         """Compare state and phase under the same transaction as journal/publication."""
         with self._gate_write(notify=reopen or bool(hold)) as db:
             state = self._control(db)
             journal = self._journal(db, transaction_id)
-            if state["transaction_id"] != transaction_id or journal["phase"] != expected_phase:
+            if (
+                state["transaction_id"] != transaction_id or journal["phase"] != expected_phase
+                or (expected_selection is not None and _selection(state["selected"]) != expected_selection)
+            ):
                 raise WorkerBeeCutoverError("WORKERBEE_SWITCH_FENCED", "Switch journal no longer owns admission")
             if state["gate"] == "recovery_required" and not hold and not (
-                state["reason"] == "switch_verification_or_recovery_required"
-                and expected_phase in {"verify_target", "verify_restore", "published", "restore_published"}
+                (
+                    state["reason"] == "switch_verification_or_recovery_required"
+                    and expected_phase in {"verify_target", "verify_restore", "published", "restore_published"}
+                ) or (
+                    state["reason"] == "adoption_readback_required" and expected_phase == "adoption_published"
+                )
             ):
                 raise WorkerBeeCutoverError("WORKERBEE_SWITCH_RECOVERY_REQUIRED", "Uncertain admitted operation")
             if not hold and db.execute("SELECT 1 FROM admitted LIMIT 1").fetchone():
@@ -712,6 +746,8 @@ class WorkerBeeCutover:
                 old = _selection(state["selected"])
                 if old is None or publish.generation != old.generation + 1:
                     raise WorkerBeeCutoverError("WORKERBEE_SWITCH_FENCED", "Publication generation changed")
+                if validate_publication is not None:
+                    validate_publication()
                 db.execute(
                     "UPDATE control SET selected=?, publication=? WHERE singleton=1",
                     (_json(publish.public_dict()), _json({

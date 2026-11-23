@@ -12,6 +12,7 @@ from typing import Any
 from .workerbee_backend_adapter import WorkerBeeBackendAdapter
 from .workerbee_cutover import WorkerBeeCutover, WorkerBeeCutoverError
 from .workerbee_edge_composition import EDGE_CONFIG_PREFIX, ManagedEdgeAdapter
+from .workerbee_managed_adoption import ADOPTION_KIND, WorkerBeeManagedAdoption
 from .workerbee_managed_edge import RestoreReview
 from .workerbee_runtime_identity import (
     WORKERBEE_BACKENDS,
@@ -69,6 +70,10 @@ class WorkerBeeDurableSwitch:
         self.clock = clock
         self.preview_ttl = preview_ttl
         self.drain_timeout = drain_timeout
+        self.adoption = WorkerBeeManagedAdoption(
+            cutover, adapter, impact=impact, invalidate=invalidate, clock=clock,
+            approval_ttl=preview_ttl, drain_timeout=drain_timeout,
+        )
 
     def _qualify(self, backend: str) -> dict[str, str]:
         if self.edge is not None:
@@ -173,6 +178,10 @@ class WorkerBeeDurableSwitch:
         confirm_target: str, confirm_privileged: bool,
     ) -> dict[str, Any]:
         record = self.cutover.journal(transaction_id, controller=controller)
+        if record.get("api_version") == ADOPTION_KIND:
+            raise WorkerBeeCutoverError(
+                "WORKERBEE_SWITCH_NOT_ACTIONABLE", "Maintenance adoption is outside ordinary switch actions",
+            )
         if (
             not secrets.compare_digest(_digest(preview_token), record["preview_token_sha256"])
             or canonical_workerbee_backend(confirm_target) != record["target"]
@@ -190,6 +199,10 @@ class WorkerBeeDurableSwitch:
         if confirm is not True:
             raise ValueError("Rollback requires explicit confirmation")
         record = self.cutover.journal(transaction_id, controller=controller)
+        if record.get("api_version") == ADOPTION_KIND:
+            raise WorkerBeeCutoverError(
+                "WORKERBEE_SWITCH_NOT_ACTIONABLE", "Maintenance adoption is outside ordinary switch actions",
+            )
         if record["phase"] != "verified":
             return self._terminal(record, {"rolled_back", "verified_noop"})
         current = decode_runtime_selection(record["after"])
@@ -331,6 +344,12 @@ class WorkerBeeDurableSwitch:
         return self.cutover.journal(record["transaction_id"])
 
     def recover_startup(self) -> None:
+        posture = self.cutover.posture()
+        transaction_id = posture.get("transaction_id")
+        record = self.cutover.journal(transaction_id) if transaction_id is not None else None
+        if record is not None and record.get("api_version") == ADOPTION_KIND:
+            self.adoption.recover_startup(record, posture)
+            return
         selected = self.cutover.selected()
         if selected is not None:
             if selected.config_path.startswith(EDGE_CONFIG_PREFIX) != (self.edge is not None):
@@ -344,15 +363,12 @@ class WorkerBeeDurableSwitch:
                 except (ValueError, WorkerBeeCutoverError):
                     self.cutover.hold("managed_edge_committed_readback_failed")
                     return
-        posture = self.cutover.posture()
-        transaction_id = posture.get("transaction_id")
         if posture["admitted"]:
             return
-        if transaction_id is None:
+        if record is None:
             if posture["admission"] == "open":
                 self._verify_last_publication()
             return
-        record = self.cutover.journal(transaction_id)
         phase = record["phase"]
         if posture["admission"] == "recovery_required" and not (
             phase in {"published", "restore_published", "verify_target", "verify_restore"}
@@ -401,6 +417,11 @@ class WorkerBeeDurableSwitch:
         try:
             selected = self.cutover.selected()
             record = self.cutover.journal(marker["transaction_id"])
+            if record.get("api_version") == ADOPTION_KIND:
+                if record["phase"] != "adoption_verified":
+                    raise ValueError("Committed maintenance adoption did not finalize")
+                self.adoption.verify_published(record)
+                return
             restored = record["phase"] == "rolled_back"
             expected = record["rollback_after" if restored else "after"]
             qualification = record["source_qualification" if restored else "target_qualification"]
