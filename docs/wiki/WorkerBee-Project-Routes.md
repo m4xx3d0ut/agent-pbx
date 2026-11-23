@@ -1,0 +1,80 @@
+# Project-scoped WorkerBee routing
+
+An admitted PBX project has an immutable UUID. Display names, registration
+slugs, checkout paths and the backend project name remain attributes, so a
+rename or a move within the same bound checkout preserves the UUID. The
+existing Agent registration project field can be supplied as a display slug or
+derived from a path. It cannot by itself identify an authorized project.
+
+The project route binds the UUID, a positive and monotonically increasing route
+revision, the exact verified backend selection and the backend project name.
+The selection carries backend kind, instance ID, fingerprint and backend
+generation. Backend-specific owner and route attestations remain part of the
+existing fixed managed adapter. A route revision belongs to a project. Moving
+A onto the same Debug instance already used by B preserves B's route revision,
+backend generation, binding and lease. Route revisions also make an old lease
+stale when A returns to an exact previously used peer.
+
+The daemon's existing default serves legacy callers and explicitly unbound
+projects. A registered project with an explicit route must resolve under its
+own owner and binding. Missing, closed, stale and mismatched project scopes
+refuse before a project tool call. An explicit project lease cannot fall back
+to the daemon default. Legacy lease serialization stays compatible.
+
+## Source and API inventory
+
+| Boundary | Existing primitive | Project integration |
+| --- | --- | --- |
+| Project authority | `Store` and managed caller registration in `store.py`, repository identity in `managed_runtime.py` | Store an owner-admitted UUID and bind it to the approved membership and checkout. Keep the human label and backend namespace separate. |
+| Selection and readback | `workerbee_runtime.py`, `workerbee_cutover.py`, `workerbee_readback.py`, `api_routes/workerbee_cutover.py` | Resolve exactly one scoped owner from the authenticated project before opening admission. Publish the peer and project revision within the same CAS and journal. |
+| Workspaces and leases | `workerbee_workspace.py`, `workerbee_gateway.py`, `api_routes/workerbee.py` | Resolve membership and the binding before dispatch. Persist the revision and stable project ID on new scoped leases. Check the existing binding and backend pins in the same gate. |
+| Effect and recovery | `workerbee_durable_switch.py`, `workerbee_managed_adoption.py`, `workerbee_edge_composition.py` | Reuse close, drain, CAS, exact review, readback and recovery per project. Keep daemon default maintenance and legacy adoption separate. |
+| Operator UI | `ui/controllers/workerbee_selector.py` and Agent status composition | Show selected project's route, observed peer and rebind state. Carry UUID and revision through confirmation so a focus change cannot authorize a different project. |
+
+The proposed controller paths are
+`GET /v1/projects/{project_id}/workerbee/route` and
+`POST /v1/projects/{project_id}/workerbee/route/{preview,apply,rollback}`.
+Resolve membership before looking up the route and require controller write
+scope for each effect. Preview and confirmation bind the project UUID,
+expected revision and exact journal receipt. Status returns durable selection,
+independent observed posture and recovery or rebind reason. Existing Agent
+bind/lease endpoints derive the project from authenticated membership and the
+stored binding. An external request cannot supply an endpoint, peer pin,
+backend project name or route revision for a new lease. The lease ID and
+bearer continue to authorize MCP with the project and binding recovered from
+durable storage.
+
+Verify uses the existing channel proof for the named backend instance and
+generation. Capabilities and project status retain their reviewed allowlist.
+Project status is an independently measured read for the backend project
+already in the binding. Treat a missing observation as unavailable. Calling the
+stock WorkerBee project_status endpoint can register a project or change
+ingress, so scoped status continues to require the fixed read-only producer.
+The contract adds no native Exec authority.
+
+## Checkpoints
+
+1. Prove the internal project gateway scope with the landed gateway, binding
+   and cutover primitives and in-process fixed peers. Test concurrent A OSS and
+   B Debug reads, A's switch to the same Debug peer as B, stale A rejection
+   before peer contact, unchanged B lease bytes and revision-only rejection.
+   The fixture composes scoped journals and an in-memory route view. It
+   exercises no public project route API or live endpoint.
+2. Add the durable project authority and controller wiring. A scoped cutover
+   state can reuse the existing single-owner journal and drain under the
+   registered project root. Persist its project route revision and exact
+   backend selection together with the transport pin. The current global
+   `advance()` checks backend generation +1. The scoped CAS must compare
+   the stored revision and advance it once while verifying the target peer's
+   independently owned generation, including a generation already in use by
+   another project. Include admission, lease issuance and A-only rebind.
+3. Qualify clean restart, interruptions before and after publication,
+   uncertain effects, exact rollback and rebind records. Reopen only after
+   qualified independent readback. Keep gate closed on ambiguity and perform
+   publication once. Rebind only leases of that scoped project. For legacy
+   A/B adoption, explicitly map each project to its approved old bindings and
+   default identity before the scoped transition. Keep the default journal and
+   the global manual fixture separate.
+4. Join project selection, preview, confirmation and recovery UI to the new
+   routes. Check focus change, stale revision, alternate operator and displayed
+   default compatibility with private fixtures before rollout is considered.

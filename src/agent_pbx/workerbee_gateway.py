@@ -15,6 +15,7 @@ from datetime import timedelta
 from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterator, Callable, Mapping
+from uuid import UUID
 
 from mcp import ClientSession, types
 from mcp.client.streamable_http import streamablehttp_client
@@ -28,6 +29,7 @@ from .security import constant_time_equal, generate_token, hash_secret
 from .workerbee_cutover import WorkerBeeCutoverError, wait_workerbee_thread
 from .workerbee_edge_composition import ManagedEdgeWorkspaceService
 from .workerbee_managed_edge import CAPABILITIES, PROJECT_STATUS, EdgeReadResult, ReadOperation
+from .workerbee_project_route import WorkerBeeProjectRoute
 from .workerbee_runtime import (
     WORKERBEE_WORKSPACE_DIRECT_HOST,
     WorkerBeeRuntimeRegistry,
@@ -168,11 +170,16 @@ class WorkerBeeGatewayLease:
     source_project: str = ""
     working_subpath: str = "."
     scenario_label: str | None = None
+    project_id: str | None = None
+    route_revision: int | None = None
 
     def private_dict(self) -> dict[str, Any]:
+        fields = asdict(self)
+        if self.project_id is None and self.route_revision is None:
+            del fields["project_id"], fields["route_revision"]
         return {
             "api_version": WORKERBEE_GATEWAY_API_VERSION,
-            **asdict(self),
+            **fields,
             "capability_families": list(self.capability_families),
             "requested_tools": list(self.requested_tools),
             "allowed_tools": list(self.allowed_tools),
@@ -236,7 +243,17 @@ class WorkerBeeGatewayService:
         | None = None,
         workspace_policy: WorkerBeeWorkspacePolicyService | None = None,
         snapshot_policy: WorkerBeeSnapshotPolicyService | None = None,
+        project_id: UUID | None = None,
+        project_route: Callable[[], WorkerBeeProjectRoute | None] | None = None,
     ) -> None:
+        if (project_id is None) != (project_route is None) or (
+            project_id is not None and (
+                not isinstance(project_id, UUID)
+                or not isinstance(workspace_service, ManagedEdgeWorkspaceService)
+                or runtime_registry.cutover is None
+            )
+        ):
+            raise ValueError("A project gateway requires its own managed route and cutover")
         self.state_root = state_root.expanduser().resolve()
         self.runtime_registry = runtime_registry
         self.workspace_service = workspace_service
@@ -245,6 +262,8 @@ class WorkerBeeGatewayService:
         self.binding_validated = binding_validated
         self.workspace_policy = workspace_policy
         self.snapshot_policy = snapshot_policy
+        self.project_id = project_id
+        self.project_route = project_route
         self._lease_lock = threading.RLock()
         self._mutation_lock = threading.Lock()
         self._active_mutations: dict[str, int] = {}
@@ -286,6 +305,7 @@ class WorkerBeeGatewayService:
             selected_profile, runtime.backend
         )
         binding = self.workspace_service.load(workspace_binding_id)
+        route = self._current_project_route(runtime, binding.project)
         try:
             self.workspace_service.verify_runtime(binding, runtime)
             if isinstance(self.workspace_service, ManagedEdgeWorkspaceService):
@@ -325,6 +345,8 @@ class WorkerBeeGatewayService:
             expires_at=(now + max(30.0, ttl_seconds) if ttl_seconds else None),
             source_project=binding.project,
             working_subpath=".",
+            project_id=str(route.project_id) if route else None,
+            route_revision=route.revision if route else None,
         )
         with self._lease_lock:
             _atomic_private_json(self._lease_path(lease_id), lease.private_dict())
@@ -392,7 +414,16 @@ class WorkerBeeGatewayService:
         payload.setdefault("working_subpath", ".")
         payload.setdefault("scenario_label", None)
         try:
-            return WorkerBeeGatewayLease(**payload)
+            lease = WorkerBeeGatewayLease(**payload)
+            if lease.project_id is not None or lease.route_revision is not None:
+                if (
+                    type(lease.project_id) is not str
+                    or str(UUID(lease.project_id)) != lease.project_id
+                    or type(lease.route_revision) is not int
+                    or not 0 < lease.route_revision < 2**63 - 1
+                ):
+                    raise ValueError("Invalid project lease coordinates")
+            return lease
         except (TypeError, ValueError) as exc:
             raise WorkerBeeGatewayError(
                 "WORKERBEE_GATEWAY_LEASE_INVALID",
@@ -422,6 +453,7 @@ class WorkerBeeGatewayService:
                 "WORKERBEE_RUNTIME_UNSELECTED",
                 "No verified WorkerBee runtime is selected.",
             )
+        self._require_project_lease(lease, runtime)
         if (
             lease.backend != runtime.backend
             or lease.backend_instance_id != runtime.instance_id
@@ -693,6 +725,7 @@ class WorkerBeeGatewayService:
                 raise WorkerBeeGatewayError("WORKERBEE_PROJECT_SCOPE_MISMATCH", "Lease project differs.")
 
             def validate_dispatch():
+                self._require_project_lease(lease, runtime)
                 if lease.expires_at is not None and self.clock() >= lease.expires_at:
                     raise WorkerBeeCutoverError("WORKERBEE_GATEWAY_LEASE_EXPIRED", "WorkerBee gateway lease expired.")
                 self._validate_current_path_policy(lease, binding)
@@ -1132,6 +1165,33 @@ class WorkerBeeGatewayService:
                 ),
             )
 
+    def _current_project_route(
+        self, runtime: WorkerBeeRuntimeSelection, runtime_project: str,
+    ) -> WorkerBeeProjectRoute | None:
+        if self.project_route is None:
+            return None
+        route = self.project_route()
+        if (
+            route is None or route.project_id != self.project_id
+            or route.runtime != runtime or route.runtime_project != runtime_project
+        ):
+            raise WorkerBeeGatewayError(
+                "WORKERBEE_PROJECT_ROUTE_UNAVAILABLE",
+                "The admitted runtime and workspace differ from the committed project route.",
+            )
+        return route
+
+    def _require_project_lease(
+        self, lease: WorkerBeeGatewayLease, runtime: WorkerBeeRuntimeSelection,
+    ) -> None:
+        route = self._current_project_route(runtime, lease.project)
+        expected = (str(route.project_id), route.revision) if route else (None, None)
+        if (lease.project_id, lease.route_revision) != expected:
+            raise WorkerBeeGatewayError(
+                "WORKERBEE_PROJECT_ROUTE_REBIND_REQUIRED",
+                "The WorkerBee project route changed. Review the project and issue a new binding.",
+            )
+
     def _refresh_context(
         self,
         lease: WorkerBeeGatewayLease,
@@ -1145,6 +1205,7 @@ class WorkerBeeGatewayService:
                 "WORKERBEE_RUNTIME_UNSELECTED",
                 "No verified WorkerBee runtime is selected.",
             )
+        self._require_project_lease(lease, runtime)
         if (
             lease.backend != runtime.backend
             or lease.backend_instance_id != runtime.instance_id
