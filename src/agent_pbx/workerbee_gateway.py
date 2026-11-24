@@ -31,8 +31,8 @@ from .workerbee_access import WorkerBeeAccessPolicyError
 from .workerbee_cutover import WorkerBeeCutoverError, wait_workerbee_thread
 from .workerbee_edge_composition import ManagedEdgeWorkspaceService
 from .workerbee_managed_edge import (
-    CAPABILITIES, EXEC, PROJECT_STATUS, SESSION_START, EdgeReadResult, OssEffectScope,
-    OssExec, OssSessionStart, ReadOperation,
+    CAPABILITIES, EXEC, PROJECT_STATUS, SESSION_START, EdgeReadResult, NativeProjectScope,
+    OssEffectScope, OssExec, OssSessionStart, ReadOperation,
 )
 from .workerbee_profile import WorkerBeeProfileIntentError, resolve_workerbee_profile_intent
 from .workerbee_project_route import WorkerBeeProjectRoute
@@ -61,6 +61,7 @@ from .workerbee_workspace import (
 )
 from .workerbee_modes import (
     WORKERBEE_EXECUTION_INTERACTIVE,
+    WORKERBEE_HIGH_RISK_TOOLS,
     WORKERBEE_K1S_PROFILE_EVIDENCE_OPERATIONS,
     WORKERBEE_PROFILE_LOCAL_DEPLOY,
     WORKERBEE_PROFILE_OBSERVE,
@@ -181,11 +182,14 @@ class WorkerBeeGatewayLease:
     scenario_label: str | None = None
     project_id: str | None = None
     route_revision: int | None = None
+    native_catalog_mode: str | None = None
 
     def private_dict(self) -> dict[str, Any]:
         fields = asdict(self)
         if self.project_id is None and self.route_revision is None:
             del fields["project_id"], fields["route_revision"]
+        if self.native_catalog_mode is None:
+            del fields["native_catalog_mode"]
         return {
             "api_version": WORKERBEE_GATEWAY_API_VERSION,
             **fields,
@@ -257,6 +261,8 @@ class WorkerBeeGatewayService:
         project_id: UUID | None = None,
         project_route: Callable[[], WorkerBeeProjectRoute | None] | None = None,
         binding_scope: Callable[[str, str], None] | None = None,
+        target_scope: Callable[[str, str, str], object] | None = None,
+        argument_scope: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> None:
         if (project_id is None) != (project_route is None) or (
             project_id is not None and (
@@ -277,6 +283,8 @@ class WorkerBeeGatewayService:
         self.project_id = project_id
         self.project_route = project_route
         self.binding_scope = binding_scope
+        self.target_scope = target_scope
+        self.argument_scope = argument_scope
         self.effect_access = None
         self._lease_lock = threading.RLock()
         self._mutation_lock = threading.Lock()
@@ -320,15 +328,36 @@ class WorkerBeeGatewayService:
         )
         binding = self.workspace_service.load(workspace_binding_id)
         route = self._current_project_route(runtime, binding.project)
+        full_native = self.native_mode(runtime) == "full" and selected_profile == WORKERBEE_PROFILE_TRUSTED_WORKBENCH
         try:
             self.workspace_service.verify_runtime(binding, runtime)
             if isinstance(self.workspace_service, ManagedEdgeWorkspaceService):
-                scope = self._oss_effect_scope(
-                    route, binding, agent_id=agent_id, profile=selected_profile, working_subpath=".",
-                )
-                options = {"oss_scope": scope} if scope is not None else {}
-                observed = self.workspace_service.edge.read(runtime, operation="catalog", **options)
-                advertised = (*observed.tools, *observed.oss_effects)
+                if self.native_mode(runtime) != "off":
+                    native_scope = self._native_scope(
+                        runtime, binding, agent_id=agent_id, profile=selected_profile, working_subpath=".",
+                    )
+                    catalog = self.workspace_service.edge.project_tools(runtime, scope=native_scope).catalog
+                    advertised = tuple(tool.name for tool in catalog or ())
+                    if any(self.uses_typed_native_tool(runtime, tool) for tool in advertised):
+                        oss_scope = self._oss_effect_scope(
+                            route, binding, agent_id=agent_id, profile=selected_profile, working_subpath=".",
+                        )
+                        options = {"oss_scope": oss_scope} if oss_scope is not None else {}
+                        oss_catalog = self.workspace_service.edge.read(runtime, operation="catalog", **options)
+                        verified = {*oss_catalog.tools, *oss_catalog.oss_effects}
+                        advertised = tuple(
+                            tool for tool in advertised
+                            if not self.uses_typed_native_tool(runtime, tool) or tool in verified
+                        )
+                    if full_native:
+                        allowed_tools = tuple(tool for tool in advertised if self._native_full_tool(tool))
+                else:
+                    scope = self._oss_effect_scope(
+                        route, binding, agent_id=agent_id, profile=selected_profile, working_subpath=".",
+                    )
+                    options = {"oss_scope": scope} if scope is not None else {}
+                    observed = self.workspace_service.edge.read(runtime, operation="catalog", **options)
+                    advertised = (*observed.tools, *observed.oss_effects)
                 allowed_tools = tuple(tool for tool in allowed_tools if tool in advertised)
                 if not allowed_tools:
                     raise WorkerBeeGatewayError(
@@ -366,6 +395,7 @@ class WorkerBeeGatewayService:
             working_subpath=".",
             project_id=str(route.project_id) if route else None,
             route_revision=route.revision if route else None,
+            native_catalog_mode="full" if full_native else None,
         )
         with self._lease_lock:
             _atomic_private_json(self._lease_path(lease_id), lease.private_dict())
@@ -442,6 +472,11 @@ class WorkerBeeGatewayService:
                     or not 0 < lease.route_revision < 2**63 - 1
                 ):
                     raise ValueError("Invalid project lease coordinates")
+            if lease.native_catalog_mode is not None and (
+                lease.native_catalog_mode != "full" or lease.backend != "oss"
+                or lease.profile != WORKERBEE_PROFILE_TRUSTED_WORKBENCH or lease.project_id is None
+            ):
+                raise ValueError("Invalid native catalog mode")
             return lease
         except (TypeError, ValueError) as exc:
             raise WorkerBeeGatewayError(
@@ -693,6 +728,8 @@ class WorkerBeeGatewayService:
             except WorkerBeeWorkspaceError as exc:
                 raise WorkerBeeGatewayError(exc.code, exc.message, exc.remediation) from exc
         supplied = dict(arguments or {})
+        if self.argument_scope is not None:
+            self.argument_scope(supplied)
         if tool_name == WORKERBEE_TOOL_K1S_PROFILE_EVIDENCE:
             allowed_arguments = {"operation", "profile", "component"}
             unexpected = sorted(set(supplied) - allowed_arguments)
@@ -744,13 +781,15 @@ class WorkerBeeGatewayService:
             supplied.setdefault("project", lease.project)
         return supplied
 
-    def _oss_effect_scope(self, route, binding, *, agent_id, profile, working_subpath):
+    def _oss_effect_scope(
+        self, route, binding, *, agent_id, profile, working_subpath, require_scoped_oss=True,
+    ):
         workspace = self.workspace_service
         if (
             not isinstance(workspace, ManagedEdgeWorkspaceService) or self.effect_access is None
             or route is None or route.runtime.backend != "oss"
             or route.transport_identity_sha256 != workspace.edge.config.oss.server_sha256
-            or not workspace.edge.config.oss.scoped_oss_effects
+            or (require_scoped_oss and not workspace.edge.config.oss.scoped_oss_effects)
             or profile not in (WORKERBEE_PROFILE_LOCAL_DEPLOY, WORKERBEE_PROFILE_TRUSTED_WORKBENCH)
             or binding.source_mode != WORKERBEE_SOURCE_NATIVE_DIRECT
             or binding.source_root != binding.runtime_workspace_path
@@ -785,6 +824,112 @@ class WorkerBeeGatewayService:
             )
         except (OSError, ValidationError, WorkerBeeAccessPolicyError, WorkerBeeProfileIntentError):
             return None
+
+    def native_mode(self, runtime: WorkerBeeRuntimeSelection) -> str:
+        workspace = self.workspace_service
+        if self.project_id is None or not isinstance(workspace, ManagedEdgeWorkspaceService):
+            return "off"
+        return workspace.edge.peers[runtime.backend].native_project_tools
+
+    def native_uses_oss_effect(self, runtime: WorkerBeeRuntimeSelection) -> bool:
+        return runtime.backend == "oss" and self.workspace_service.edge.config.oss.scoped_oss_effects
+
+    def uses_typed_native_tool(self, runtime: WorkerBeeRuntimeSelection, tool: str) -> bool:
+        return tool == PROJECT_STATUS or (tool in _MANAGED_OSS_TOOLS and self.native_uses_oss_effect(runtime))
+
+    def native_allowed_tools(self, lease: WorkerBeeGatewayLease, runtime: WorkerBeeRuntimeSelection) -> set[str]:
+        surface = self._profile_surface(lease, list(lease.allowed_tools))
+        if self.native_mode(runtime) == "full" and lease.native_catalog_mode == "full":
+            return {tool for tool in lease.allowed_tools if self._native_full_tool(tool)}
+        return set(surface.effective_tools) & set(lease.allowed_tools)
+
+    @staticmethod
+    def _native_full_tool(tool: str) -> bool:
+        return tool not in WORKERBEE_HIGH_RISK_TOOLS and not tool.startswith("workerbee_v1_controlled_run_")
+
+    def _native_scope(self, runtime, binding, *, agent_id, profile, working_subpath) -> NativeProjectScope:
+        unavailable = WorkerBeeGatewayError(
+            "WORKERBEE_EDGE_TOOL_UNAVAILABLE", "Native tools require the current project access and workspace.",
+        )
+        route = self._current_project_route(runtime, binding.project)
+        if route is None or self.effect_access is None:
+            raise unavailable
+        try:
+            access = self.effect_access.get_profile(agent_id, selected_backend=runtime.backend)
+            if (
+                access["effective_profile"] != profile or access["source_mode_constrained"]
+                or access["source_mode"] != binding.source_mode
+                or access["execution_lane"] != WORKERBEE_EXECUTION_INTERACTIVE
+            ):
+                raise unavailable
+            if (
+                self.native_mode(runtime) == "full" and profile == WORKERBEE_PROFILE_TRUSTED_WORKBENCH
+                and self._oss_effect_scope(
+                    route, binding, agent_id=agent_id, profile=profile, working_subpath=working_subpath,
+                    require_scoped_oss=False,
+                ) is None
+            ):
+                raise unavailable
+            checkout = Path(binding.source_root)
+            cwd = checkout / working_subpath
+            if cwd.resolve(strict=True) != cwd or not cwd.is_dir():
+                raise unavailable
+            return NativeProjectScope(
+                project_id=str(route.project_id), route_revision=route.revision, project=route.runtime_project,
+                binding_id=binding.binding_id, path_domain_sha256=binding.path_domain.receipt_sha256,
+                checkout=str(checkout), cwd=str(cwd), runtime_workspace=binding.runtime_workspace_path,
+            )
+        except (OSError, ValidationError, WorkerBeeAccessPolicyError):
+            raise unavailable from None
+
+    def native_project_tools(self, lease, runtime, *, tool=None, arguments=None):
+        unavailable = WorkerBeeGatewayError(
+            "WORKERBEE_EDGE_TOOL_UNAVAILABLE", "This native tool is unavailable on the current project lease.",
+        )
+        with self._lease_lock:
+            current, binding = self.current_binding(lease.lease_id, reconcile_metadata=False)
+            if current != lease or (tool is not None and tool not in self.native_allowed_tools(lease, runtime)):
+                raise unavailable
+            coordinates = dict(
+                agent_id=lease.agent_id, profile=lease.profile, working_subpath=lease.working_subpath,
+            )
+            scope = self._native_scope(runtime, binding, **coordinates)
+            supplied = dict(arguments or {})
+            if tool == SESSION_START:
+                prepared = self.prepare_arguments(lease, tool, supplied)
+                for key in ("project", "cwd", "open_dashboard"):
+                    if key in supplied and supplied[key] != prepared.get(key):
+                        raise WorkerBeeGatewayError(
+                            "WORKERBEE_PROJECT_SCOPE_MISMATCH", "Native Session Start is limited to the lease workspace.",
+                        )
+                supplied = prepared
+            elif tool == WORKERBEE_TOOL_K1S_PROFILE_EVIDENCE:
+                supplied = self.prepare_arguments(lease, tool, supplied)
+            for key in ("project", "namespace"):
+                if key in supplied and supplied[key] is not None and supplied[key] != scope.project:
+                    raise WorkerBeeGatewayError(
+                        "WORKERBEE_PROJECT_SCOPE_MISMATCH", "Native tool call targets a different project.",
+                    )
+            if tool in WORKERBEE_MUTATING_TOOLS:
+                self.require_current_workspace(lease)
+
+            def validate_dispatch():
+                self.require_scope(lease.agent_id, lease.workspace_binding_id)
+                if (
+                    self.load(lease.lease_id) != lease
+                    or self.workspace_service.load(binding.binding_id) != binding
+                    or (lease.expires_at is not None and self.clock() >= lease.expires_at)
+                    or self._native_scope(runtime, binding, **coordinates) != scope
+                ):
+                    raise unavailable
+                self._validate_current_path_policy(lease, binding)
+                if tool is not None:
+                    self.runtime_registry.cutover.authorize_project_effect(scope, lease.lease_id, backend=runtime.backend)
+
+            return self.workspace_service.edge.project_tools(
+                runtime, scope=scope, lease_id=lease.lease_id, tool=tool,
+                arguments=supplied, before_dispatch=validate_dispatch,
+            )
 
     def _lease_oss_effect_scope(self, lease, runtime, binding):
         if not any(tool in lease.allowed_tools for tool in _MANAGED_OSS_TOOLS):
@@ -946,6 +1091,8 @@ class WorkerBeeGatewayService:
             raise WorkerBeeGatewayError(exc.code, exc.message, exc.remediation) from exc
         if not target.requires_transition:
             return self.refresh_workspace(current)
+        if self.target_scope is not None:
+            self.target_scope(current.agent_id, target.runtime_project, str(target.source_root))
 
         transition: dict[str, Any] | None = None
         if transition_id:
@@ -1135,6 +1282,12 @@ class WorkerBeeGatewayService:
             )
         runtime, _binding = self._refresh_context(current)
         previous = self.workspace_service.load(str(transition["from_binding_id"]))
+        self.require_scope(current.agent_id, previous.binding_id)
+        metadata = transition.get("metadata") if isinstance(transition.get("metadata"), dict) else {}
+        if self.target_scope is not None:
+            self.target_scope(
+                current.agent_id, str(metadata.get("from_project") or previous.project), previous.source_root,
+            )
         try:
             self.workspace_service.verify_runtime(previous, runtime)
             self._validate_current_path_policy(current, previous)
@@ -1153,7 +1306,6 @@ class WorkerBeeGatewayService:
                 str(getattr(exc, "message", exc)),
                 str(getattr(exc, "remediation", "")),
             ) from exc
-        metadata = transition.get("metadata") if isinstance(transition.get("metadata"), dict) else {}
         updated = WorkerBeeGatewayLease(
             **{
                 **asdict(current),
@@ -1526,8 +1678,10 @@ class WorkerBeeGatewayService:
         }
 
     @asynccontextmanager
-    async def mutation(self, lease: WorkerBeeGatewayLease, tool_name: str) -> AsyncIterator[None]:
-        mutating = tool_name in WORKERBEE_MUTATING_TOOLS
+    async def mutation(
+        self, lease: WorkerBeeGatewayLease, tool_name: str, *, native: bool = False,
+    ) -> AsyncIterator[None]:
+        mutating = native or tool_name in WORKERBEE_MUTATING_TOOLS
         if mutating:
             with self._mutation_lock:
                 self._active_mutations[lease.lease_id] = (
@@ -1702,12 +1856,33 @@ class WorkerBeeGatewayProxy:
         return {"type": "object", "properties": properties, "additionalProperties": False,
                 **({"required": required} if required else {})}
 
+    async def _native_catalog(self, current, runtime, catalog: list[types.Tool]) -> list[types.Tool]:
+        allowed = self.service.native_allowed_tools(current, runtime)
+        projected = [item for item in catalog if item.name in allowed]
+        if not any(self.service.uses_typed_native_tool(runtime, item.name) for item in projected):
+            return projected
+        observed = await self._managed_read(current, runtime, "catalog")
+        typed = {*observed.tools, *observed.oss_effects}
+        result = []
+        for item in projected:
+            if not self.service.uses_typed_native_tool(runtime, item.name):
+                result.append(item)
+            elif item.name in typed:
+                result.append(types.Tool(
+                    name=item.name, description=item.description,
+                    inputSchema=self._managed_tool_schema(item.name, current.project),
+                ))
+        return result
+
     async def list_tools(self, lease: WorkerBeeGatewayLease) -> list[types.Tool]:
         lock = self._lease_locks.setdefault(lease.lease_id, asyncio.Lock())
         async with lock:
             async with self._pin(lease, "gateway_catalog") as (current, runtime, ticket):
                 workspace = self.service.workspace_service
                 if isinstance(workspace, ManagedEdgeWorkspaceService):
+                    if self.service.native_mode(runtime) != "off":
+                        discovery = await wait_workerbee_thread(self.service.native_project_tools, current, runtime)
+                        return await self._native_catalog(current, runtime, discovery.catalog or [])
                     self.service._profile_surface(current, [CAPABILITIES, PROJECT_STATUS])
                     observed = await self._managed_read(current, runtime, "catalog")
                     return [
@@ -1742,6 +1917,30 @@ class WorkerBeeGatewayProxy:
             async with self._pin(lease, "gateway_call") as (current, runtime, ticket):
                 workspace = self.service.workspace_service
                 if isinstance(workspace, ManagedEdgeWorkspaceService):
+                    if self.service.native_mode(runtime) != "off" and not self.service.uses_typed_native_tool(
+                        runtime, tool_name,
+                    ):
+                        async with self.service.mutation(current, tool_name, native=True):
+                            receipt = await wait_workerbee_thread(
+                                self.service.native_project_tools, current, runtime, tool=tool_name, arguments=arguments,
+                            )
+                        if receipt.completion is None:
+                            raise WorkerBeeGatewayError(
+                                "WORKERBEE_EDGE_EFFECT_REFUSED", "The native peer refused before dispatch.",
+                            )
+                        value = receipt.completion.value
+                        payload = dict(value.structuredContent or {})
+                        data = payload.get("data")
+                        if payload.get("ok") is False or (isinstance(data, dict) and data.get("ok") is False):
+                            value = value.model_copy(update={"isError": True})
+                        if tool_name == CAPABILITIES and isinstance(data, dict):
+                            catalog = await self._native_catalog(current, runtime, receipt.catalog or [])
+                            payload["data"] = {**data, "mcp_tools": [item.name for item in catalog]}
+                            value = value.model_copy(update={
+                                "structuredContent": payload,
+                                "content": [types.TextContent(type="text", text=json.dumps(payload))],
+                            })
+                        return value
                     return await self._managed_call(current, runtime, tool_name, arguments)
                 self.service.prepare_arguments(current, tool_name, arguments)
                 async with self.service.mutation(current, tool_name):

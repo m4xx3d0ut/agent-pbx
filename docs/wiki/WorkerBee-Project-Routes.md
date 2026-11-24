@@ -21,6 +21,44 @@ own owner and binding. Missing, closed, stale and mismatched project scopes
 refuse before a project tool call. An explicit project lease cannot fall back
 to the daemon default. Legacy lease serialization stays compatible.
 
+To enroll projects while retaining the existing default WorkerBee service, set
+`"manage_default": false` in the owner-private
+`agent-pbx.workerbee-managed-edge-config/v1` manifest. The default retains
+its existing gateway and selection. Existing manifests that omit this setting
+continue to select managed mode for the default.
+
+## Native project tools
+
+A managed peer can set `"native_project_tools": "profile"` to offer native
+MCP tools for an enrolled project through its owner connector. The gateway
+intersects the owner's project catalog with the current WorkerBee profile and
+the lease's tool ceiling. A scoped OSS peer can opt into
+`"native_project_tools": "full"` for an effective Trusted Workbench lease
+with the approved native-direct checkout. That lease carries the exact
+owner-provided catalog into the Codex launch configuration. Lower profiles
+still use the reviewed profile tools. Host-wide trust and cleanup,
+remote deployment, publication and other high-risk operations retain their
+existing authority paths, as do controlled runs. The default is `"off"`
+for both peers.
+
+The connector provides `NativeProjectHandlers` under the same upstream
+ownership fence as the managed peer. Its catalog and preparation steps must
+independently verify the enrolled checkout, workspace binding and runtime
+scope. Preparation resolves and checks each tool's actual path, image,
+namespace, workload or other destination before returning an action.
+The owner supplies positive retirement evidence for the exact call, including
+completion of its runtime work. Uncertain completion holds the affected
+project for recovery. Discovery and calls use the pinned peer and a fresh
+channel proof. A new catalog entry requires a fresh lease, and a route change
+requires a new workspace binding and lease.
+
+Managed Project Status continues to use the independent status producer,
+including with native tools enabled. Stock status can alter ingress.
+Existing scoped OSS Session Start and Exec remain on their dedicated path
+when enabled. Deploying the scoped and default gateways against a shared
+runtime still requires the backend owner to enforce project-specific
+workload, image and ingress ownership.
+
 ## Source and API inventory
 
 | Boundary | Existing primitive | Project integration |
@@ -51,8 +89,9 @@ generation. Capabilities and project status retain their reviewed allowlist.
 Project status is an independently measured read for the backend project
 already in the binding. Treat a missing observation as unavailable. Calling the
 stock WorkerBee project_status endpoint can register a project or change
-ingress, so scoped status continues to require the fixed read-only producer.
-The contract adds no native Exec authority.
+ingress, so the managed read surface uses the fixed read-only producer.
+Exec authority is supplied by the selected peer's explicitly enabled,
+project-scoped tool contract.
 
 ## Checkpoints
 

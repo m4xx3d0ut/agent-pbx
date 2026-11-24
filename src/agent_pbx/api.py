@@ -271,7 +271,8 @@ def create_app(
     )
     workerbee_runtime = WorkerBeeRuntimeRegistry.for_daemon(workerbee_state_root)
     workerbee_edge = (
-        ManagedEdgeAdapter(edge_config, workerbee_runtime.selected) if edge_config is not None else None
+        ManagedEdgeAdapter(edge_config, workerbee_runtime.selected)
+        if edge_config is not None and edge_config.manage_default else None
     )
     if workerbee_edge is not None:
         workerbee_workspaces = ManagedEdgeWorkspaceService(
@@ -344,6 +345,8 @@ def create_app(
         workerbee_runtime,
         workerbee_workspaces,
         binding_scope=workerbee_projects.require_default_binding if workerbee_projects else None,
+        target_scope=workerbee_projects.require_default_source if workerbee_projects else None,
+        argument_scope=workerbee_projects.require_default_arguments if workerbee_projects else None,
         **gateway_defaults,
     )
     workerbee_gateway_app = create_workerbee_gateway_app(workerbee_gateway)

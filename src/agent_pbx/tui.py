@@ -1590,6 +1590,14 @@ def workerbee_gateway_launch_tools(
     raw_allowed = lease.get("allowed_tools")
     if not isinstance(raw_allowed, (list, tuple)):
         return reviewed
+    if (
+        lease.get("native_catalog_mode") == "full"
+        and profile == WORKERBEE_PROFILE_TRUSTED_WORKBENCH and backend == "oss"
+        and lease.get("project_id") and lease.get("route_revision")
+    ):
+        return tuple(dict.fromkeys(
+            tool for tool in raw_allowed if isinstance(tool, str) and re.fullmatch(r"workerbee_v1_[a-z0-9_]{1,100}", tool)
+        ))
     reviewed_set = set(reviewed)
     allowed = tuple(
         dict.fromkeys(

@@ -7,17 +7,21 @@ from hashlib import sha256
 from http.client import HTTPException
 import json
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 
 from .workerbee_backend_adapter import WorkerBeeSwitchBackend
 from .workerbee_cutover import WorkerBeeCutoverError, current_workerbee_operation
 from .workerbee_managed_edge import (
     OSS_SESSION_COMPLETION_BUDGET_MS,
+    PROJECT_TOOL_COMPLETION_MS,
     EdgeClient,
     EdgeIdentity,
     EdgeObservation,
     EdgeReadRequest,
     EdgeReadResult,
+    NativeProjectRequest,
+    NativeProjectResult,
+    NativeProjectScope,
     OssCall,
     OssEffectRequest,
     OssEffectResult,
@@ -56,6 +60,7 @@ class ManagedEdgePeer:
     key: Path
     scoped_oss_effects: bool = False
     oss_session_start_completion_ms: int = OSS_SESSION_COMPLETION_BUDGET_MS
+    native_project_tools: Literal["off", "profile", "full"] = "off"
 
     def client(self) -> EdgeClient:
         return EdgeClient(
@@ -69,9 +74,10 @@ class ManagedEdgeConfig:
     oss: ManagedEdgePeer
     platform_debug: ManagedEdgePeer
     initial_backend: str = "oss"
+    manage_default: bool = True
 
     def validated(self) -> ManagedEdgeConfig:
-        if self.initial_backend not in ("oss", "platform_debug"):
+        if self.initial_backend not in ("oss", "platform_debug") or type(self.manage_default) is not bool:
             raise ValueError("invalid managed WorkerBee edge configuration")
         try:
             for backend, peer in (("oss", self.oss), ("platform_debug", self.platform_debug)):
@@ -82,6 +88,8 @@ class ManagedEdgeConfig:
                     peer.identity.backend != backend
                     or type(peer.scoped_oss_effects) is not bool
                     or (peer.scoped_oss_effects and backend != "oss")
+                    or peer.native_project_tools not in ("off", "profile", "full")
+                    or (peer.native_project_tools == "full" and backend != "oss")
                     or (session_budget_ms != OSS_SESSION_COMPLETION_BUDGET_MS and not peer.scoped_oss_effects)
                     or (peer.identity.posture == "native") != (backend == "oss")
                     or len(peer.server_sha256) != 64
@@ -302,6 +310,48 @@ class ManagedEdgeAdapter:
             if ticket.uncertain:
                 raise _error("EFFECT_RECOVERY", "Managed OSS effect outcome requires recovery.") from None
             raise _error("DRIFT", "Managed OSS peer or proof failed verification.") from None
+
+    def project_tools(
+        self, runtime: WorkerBeeRuntimeSelection, *, scope: NativeProjectScope,
+        lease_id: str = "", tool: str | None = None, arguments: dict | None = None,
+        before_dispatch: Callable[[], None] | None = None,
+    ) -> NativeProjectResult:
+        ticket = self.require_operation(runtime)
+        peer = self._peer(runtime.backend)
+        if (
+            peer.native_project_tools == "off" or ticket.transport_identity != peer.server_sha256
+            or (lease_id and (ticket.lease_id, ticket.binding_id) != (lease_id, scope.binding_id))
+            or (tool is not None and (ticket.kind != "gateway_call" or not lease_id or before_dispatch is None))
+        ):
+            raise _error("ADMISSION_REQUIRED", "Native project tools require the exact admitted project peer.")
+        try:
+            with peer.client() as client:
+                proof = client.verify(self._expected(peer, runtime.generation))
+                if runtime_fingerprint(self._runtime(peer, proof.observation.identity)) != runtime.fingerprint:
+                    raise _error("DRIFT", "Native project peer differs from the admitted runtime.")
+                request = NativeProjectRequest(
+                    proof=proof, scope=scope, tool=tool, arguments=arguments or {},
+                    completion_deadline_ms=client.clock() + PROJECT_TOOL_COMPLETION_MS if tool is not None else None,
+                )
+                request.require_payload_size()
+                if before_dispatch is not None:
+                    before_dispatch()
+                if tool is not None:
+                    if not ticket.uncertain:
+                        raise _error("ADMISSION_REQUIRED", "Project owner did not authorize native tool dispatch.")
+                    if client.clock() >= request.window().dispatch_deadline_ms:
+                        ticket.terminal()
+                        raise _error("DRIFT", "Native project tool proof expired before dispatch.")
+                result = client.project_tools(request)
+                if tool is not None:
+                    ticket.terminal()
+                return result
+        except WorkerBeeCutoverError:
+            raise
+        except (HTTPException, OSError, RuntimeError, ValueError):
+            if ticket.uncertain:
+                raise _error("EFFECT_RECOVERY", "Native project tool outcome requires recovery.") from None
+            raise _error("DRIFT", "Native project peer or proof failed verification.") from None
 
     def stage(self, runtime: WorkerBeeRuntimeSelection, *, binding: str, source: str) -> str:
         ticket = self.require_operation(runtime)

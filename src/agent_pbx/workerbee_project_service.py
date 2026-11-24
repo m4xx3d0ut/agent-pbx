@@ -169,9 +169,9 @@ class WorkerBeeProjectServices:
             raise _denied(
                 "The default workspace checkout could not be resolved."
             ) from None
+        self.require_default_namespace(project)
         if (
             agent_id in self.by_agent
-            or project.casefold() in self.namespaces
             or any(
                 path.is_relative_to(root) or root.is_relative_to(path)
                 for root in self.roots
@@ -181,6 +181,26 @@ class WorkerBeeProjectServices:
                 "An explicitly routed project cannot bind through the daemon default."
             )
         return project, str(path)
+
+    def require_default_namespace(self, project: str) -> None:
+        # Match the native WorkerBee project slug for labels other than the
+        # canonical UUID namespace as well.
+        slug = "".join(char.lower() if char.isalnum() else "-" for char in project.strip())
+        slug = "-".join(part for part in slug.split("-") if part)
+        if slug in self.namespaces:
+            raise _denied("An explicitly routed namespace cannot use the daemon default.")
+
+    def require_default_arguments(self, arguments) -> None:
+        for key in ("project", "namespace"):
+            value = arguments.get(key)
+            if isinstance(value, str):
+                self.require_default_namespace(value)
+        app = arguments.get("app")
+        if isinstance(app, str):
+            for separator in ("/", "--"):
+                namespace, marker, _ = app.partition(separator)
+                if marker:
+                    self.require_default_namespace(namespace)
 
     def require_default_binding(self, agent_id: str, binding_id: str) -> None:
         if agent_id in self.by_agent:

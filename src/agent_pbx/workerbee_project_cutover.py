@@ -111,6 +111,9 @@ class WorkerBeeProjectCutover(WorkerBeeCutover):
             return self._snapshot(db)
 
     def authorize_oss_effect(self, scope, lease_id: str) -> None:
+        self.authorize_project_effect(scope, lease_id, backend="oss")
+
+    def authorize_project_effect(self, scope, lease_id: str, *, backend: str) -> None:
         """Fence one dispatch against the durable route and its pinned admission."""
         ticket = self.current_operation()
         with self._condition, self._connection() as db:
@@ -118,7 +121,7 @@ class WorkerBeeProjectCutover(WorkerBeeCutover):
             if (
                 not self._serving or state["gate"] not in {"open", "draining"}
                 or route is None or ticket is None or ticket.closed or ticket.uncertain
-                or ticket.kind != "gateway_call" or route.runtime.backend != "oss"
+                or ticket.kind != "gateway_call" or route.runtime.backend != backend
                 or (str(route.project_id), route.revision, route.runtime_project, str(self.source_root))
                 != (scope.project_id, scope.route_revision, scope.project, scope.checkout)
                 or (ticket.runtime, ticket.transport_identity, ticket.lease_id, ticket.binding_id)

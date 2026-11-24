@@ -1,20 +1,24 @@
 """Same-DB maintenance adoption using the daemon controller and disposable peers."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 import hashlib
 import json
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
+from uuid import UUID
 
 from fastapi.testclient import TestClient
+from mcp.types import CallToolResult, Tool
 import pytest
 
 from agent_pbx.api import create_app
 from agent_pbx.config import ServerConfig
 from agent_pbx.workerbee_cutover import WorkerBeeCutoverDraining, WorkerBeeCutoverError
+from agent_pbx.workerbee_gateway import WorkerBeeGatewayError
 from agent_pbx.workerbee_managed_adoption import (
     AdoptionPeerPin,
     AdoptionPeerPins,
@@ -22,6 +26,8 @@ from agent_pbx.workerbee_managed_adoption import (
     ManagedAdoptionApproval,
 )
 from agent_pbx.workerbee_managed_edge import CAPABILITIES, PROJECT_STATUS
+from agent_pbx.workerbee_project_route import WorkerBeeProjectScope, project_namespace
+from agent_pbx.workerbee_projection import workerbee_binding_projection
 from agent_pbx.workerbee_runtime_identity import runtime_fingerprint
 from test_workerbee_edge_composition import (
     SWITCH,
@@ -33,6 +39,7 @@ from test_workerbee_edge_composition import (
 )
 from test_workerbee_edge_composition import edge_ca  # noqa: F401 - fixture dependency
 from test_workerbee_edge_composition import qualified as qualified_peers  # noqa: F401 - fixture
+from test_workerbee_gateway import git_repo
 
 CONTROLLER = "local"
 TRANSACTION = "a" * 24
@@ -117,8 +124,12 @@ class AdoptionLab:
 
         service.workspace_service.helper_bin = "/synthetic"
         service.workspace_service.runner = runner
+        policy = app.state.workerbee_workspace_policy.resolve_path_domain(
+            agent_id="qualified-test", source_root=self.repo,
+        )
         binding = service.workspace_service.prepare(
             runtime=approval.source, project="synthetic", source_root=self.repo,
+            allowed_host_root=policy.allowed_host_root, workspace_policy_digest=policy.policy_digest,
         )
         lease, token = service.issue(
             agent_id="qualified-test", codex_session_id="synthetic", profile="observe-local",
@@ -153,6 +164,77 @@ def test_adoption_requires_explicit_preparation_before_managed_mode(lab, monkeyp
         assert cutover.publication() is None
         assert cutover.posture()["reason"] == "managed_edge_configuration_mismatch"
         assert handled(client.get(SWITCH))["selected"]["generation"] == 1
+
+
+def test_project_enrollment_preserves_the_live_legacy_default(lab, tmp_path, monkeypatch):
+    legacy = lab.app()
+    with TestClient(legacy) as client:
+        approval = lab.approve(legacy)
+        access, default_lease, default_binding = lab.issue_legacy_lease(legacy, client, approval)
+        legacy.state.store.merge_agent_metadata(
+            default_lease.agent_id, workerbee_binding_projection(default_lease, default_binding),
+        )
+
+    checkout = tmp_path / "scoped-checkout"
+    git_repo(checkout)
+    project_id = UUID(int=1)
+    app = create_app(ServerConfig(
+        db_path=lab.db,
+        workerbee_managed_edge=replace(lab.config, manage_default=False),
+        workerbee_project_scopes=(WorkerBeeProjectScope(project_id, checkout, ("scoped",), "oss"),),
+    ))
+    calls = []
+
+    @asynccontextmanager
+    async def native_stream(endpoint, **_):
+        assert endpoint == approval.source.endpoint
+        yield None, None, None
+
+    class NativeSession:
+        def __init__(self, *_):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def initialize(self):
+            return SimpleNamespace(
+                serverInfo=SimpleNamespace(name="synthetic-debug", version="1"), meta={},
+            )
+
+        async def list_tools(self):
+            return SimpleNamespace(tools=[
+                Tool(name=name, inputSchema={"type": "object"}) for name in default_lease.allowed_tools
+            ])
+
+        async def call_tool(self, name, arguments, **_):
+            calls.append((name, arguments))
+            return CallToolResult(content=[], structuredContent={"data": {"default": True}})
+
+    monkeypatch.setattr("agent_pbx.workerbee_gateway.streamablehttp_client", native_stream)
+    monkeypatch.setattr("agent_pbx.workerbee_gateway.ClientSession", NativeSession)
+    with TestClient(app) as client:
+        assert lab.cutover(app).selected() == approval.source
+        assert lab.cutover(app).posture()["admission"] == "open"
+        default_gateway = app.state.workerbee_gateway
+        assert default_gateway.load(default_lease.lease_id) == default_lease
+        assert default_gateway.workspace_service.load(default_binding.binding_id) == default_binding
+        default_gateway.require_scope(default_lease.agent_id, default_binding.binding_id)
+        reply = handled(gateway(client, access, PROJECT_STATUS))
+        assert reply["result"].get("structuredContent") == {"data": {"default": True}}, reply
+        assert calls == [(PROJECT_STATUS, {"project": default_lease.project})]
+        assert handled(client.get(f"/v1/projects/{project_id}/workerbee/route"))["selected"]["backend"] == "oss"
+        scoped_name = project_namespace(project_id)
+        with pytest.raises(WorkerBeeGatewayError, match="explicitly routed"):
+            app.state.workerbee_projects.require_default_source(
+                default_lease.agent_id, scoped_name.replace("-", "_"), default_binding.source_root,
+            )
+        for arguments in ({"namespace": scoped_name}, {"app": scoped_name + "/marker"}, {"app": scoped_name + "--marker"}):
+            with pytest.raises(WorkerBeeGatewayError, match="explicitly routed"):
+                default_gateway.prepare_arguments(default_lease, PROJECT_STATUS, arguments)
 
 
 def test_adoption_drains_exact_legacy_owner_then_denies_old_gateway_lease(lab, monkeypatch):

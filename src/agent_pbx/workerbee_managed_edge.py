@@ -11,6 +11,7 @@ from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Callable, ContextManager, Literal, Protocol
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -20,7 +21,8 @@ from threading import Timer
 import time
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from mcp.types import CallToolResult, Tool
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 
 
 SCHEMA = "agent-pbx.workerbee-managed-edge/v1"
@@ -29,6 +31,7 @@ STAGE = "workerbee_edge_v1_workspace_stage"
 RESTORE = "workerbee_edge_v1_restore"
 READ = "workerbee_edge_v1_read"
 OSS_EFFECT = "workerbee_edge_v1_oss_effect"
+PROJECT_TOOLS = "workerbee_edge_v1_project_tools"
 SESSION_START = "workerbee_v1_session_start"
 EXEC = "workerbee_v1_exec"
 OSS_SESSION_COMPLETION_BUDGET_MS = 2_500
@@ -42,6 +45,8 @@ PROOF_TTL_MS = 15_000
 RECEIPT_LIMIT = 4096
 MCP_VERSION = "2025-03-26"
 MAX_RESPONSE_BYTES = 32_768
+MAX_PROJECT_TOOL_BYTES = 2 * 1024 * 1024
+PROJECT_TOOL_COMPLETION_MS = 300_000
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Generation = Annotated[int, Field(ge=1, lt=2**53)]
 
@@ -276,6 +281,115 @@ class OssEffectHandlers(Protocol):
         ...
 
 
+class NativeProjectScope(OssEffectScope):
+    runtime_workspace: BoundPath
+
+    @model_validator(mode="after")
+    def check_runtime_workspace(self):
+        path = PurePosixPath(self.runtime_workspace)
+        if path.anchor != "/" or path.as_posix() != self.runtime_workspace or ".." in path.parts:
+            raise ValueError("invalid native tool runtime workspace")
+        if any(ord(char) < 32 or ord(char) == 127 for char in self.runtime_workspace):
+            raise ValueError("invalid native tool runtime workspace")
+        return self
+
+
+NATIVE_TOOL_PATTERN = r"^workerbee_v1_[a-z0-9_]{1,100}$"
+NativeToolName = Annotated[str, Field(pattern=NATIVE_TOOL_PATTERN)]
+
+
+class NativeProjectRequest(EdgeRecord):
+    proof: EdgeProof
+    scope: NativeProjectScope
+    tool: NativeToolName | None = None
+    arguments: dict[str, JsonValue] = Field(default_factory=dict, max_length=128)
+    completion_deadline_ms: Annotated[int, Field(ge=1)] | None = None
+
+    @model_validator(mode="after")
+    def check_call(self):
+        if (self.tool is not None) != (self.completion_deadline_ms is not None):
+            raise ValueError("native project tool dispatch requires a deadline")
+        if self.tool is None and self.arguments:
+            raise ValueError("native project catalog does not take arguments")
+        return self
+
+    def window(self) -> OssEffectWindow:
+        assert self.completion_deadline_ms is not None
+        return OssEffectWindow(
+            self.proof.nonce, min(self.proof.expires_ms, self.completion_deadline_ms), self.completion_deadline_ms,
+        )
+
+    def require_payload_size(self) -> None:
+        # Leave room for JSON-RPC framing in the client's bounded wire request.
+        if len(json.dumps(self.model_dump(), allow_nan=False)) > MAX_PROJECT_TOOL_BYTES - 256:
+            raise EdgeRefusal("managed native tool request exceeds its size limit")
+
+
+class NativeProjectCompletion(EdgeRecord):
+    value: CallToolResult
+    nonce: Digest
+    observed_ms: Annotated[int, Field(ge=0)]
+    retirement_sha256: Digest
+
+
+class NativeProjectResult(EdgeRecord):
+    nonce: Digest
+    identity: EdgeIdentity
+    scope: NativeProjectScope
+    tool: NativeToolName | None
+    catalog: list[Tool] | None = Field(default=None, max_length=256)
+    completion: NativeProjectCompletion | None = None
+
+    def check_scope(self, request: NativeProjectRequest) -> None:
+        if (self.nonce, self.identity, self.scope, self.tool) != (
+            request.proof.nonce, request.proof.observation.identity, request.scope, request.tool,
+        ) or (request.tool is None and self.catalog is None) or (
+            request.tool not in (None, CAPABILITIES) and self.catalog is not None
+        ) or (
+            request.tool is None and self.completion is not None
+        ) or (
+            self.completion is not None and (
+                self.completion.nonce != request.proof.nonce
+                or not request.proof.issued_ms <= self.completion.observed_ms < request.window().completion_deadline_ms
+            )
+        ):
+            raise EdgeRefusal("managed native tool receipt scope mismatch")
+        if self.catalog is not None:
+            names = {item.name for item in self.catalog}
+            if len(names) != len(self.catalog) or any(
+                not re.fullmatch(NATIVE_TOOL_PATTERN, item.name) for item in self.catalog
+            ):
+                raise EdgeRefusal("managed native tool catalog is invalid")
+        if self.completion is not None:
+            payload = self.completion.value.structuredContent
+            if not isinstance(payload, dict) or payload.get("api_version") != "workerbee.mcp/v1" or (
+                payload.get("project") not in (None, self.scope.project)
+                or type(payload.get("ok")) is not bool
+            ):
+                raise EdgeRefusal("managed native tool response differs from the scoped WorkerBee contract")
+            data = payload.get("data")
+            if isinstance(data, dict) and isinstance(data.get("project"), str) and data["project"] != self.scope.project:
+                raise EdgeRefusal("managed native tool returned another project")
+            if request.tool == CAPABILITIES and self.catalog is None:
+                raise EdgeRefusal("managed native capabilities lack verified catalog evidence")
+
+
+class NativeProjectHandlers(Protocol):
+    """Backend-owner contract. Called only while the exact upstream fence is held.
+
+    The owner resolves scope independently and catalogs tools it can safely
+    serve for that scope. Prepare validates arguments, including any path or
+    namespace selectors, without causing effects. A completed call carries
+    positive retirement of its owned work. None means verified non-dispatch.
+    """
+
+    def catalog(self, scope: NativeProjectScope) -> list[Tool]: ...
+
+    def prepare(
+        self, scope: NativeProjectScope, tool: str, arguments: dict[str, JsonValue], window: OssEffectWindow,
+    ) -> Callable[[], NativeProjectCompletion | None]: ...
+
+
 class EdgeReadRequest(EdgeRecord):
     proof: EdgeProof
     operation: ReadOperation
@@ -429,6 +543,16 @@ class ManagedEdge:
                     raise
                 except (AttributeError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError):
                     raise EdgeRefusal("managed OSS effect failed verification") from None
+            if name == PROJECT_TOOLS:
+                request = NativeProjectRequest.model_validate(arguments)
+                try:
+                    request.require_payload_size()
+                    result = self._project_tools(request, channel)
+                    return result.model_dump(mode="json", by_alias=True)
+                except EdgeRefusal:
+                    raise
+                except (AttributeError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError):
+                    raise EdgeRefusal("managed native project tools failed verification") from None
             if name == STAGE:
                 effect = StageRequest.model_validate(arguments)
             elif name == RESTORE:
@@ -516,6 +640,95 @@ class ManagedEdge:
                 "SELECT 1 FROM oss_effect_intents WHERE project_id=?", (scope.project_id,),
             ).fetchone() is not None
 
+    def _claim_project_effect(
+        self, proof: EdgeProof, scope: OssEffectScope, window: OssEffectWindow, request_sha: str,
+    ) -> None:
+        # The existing project journal also fences native calls. A new transport
+        # cannot run work around an unresolved operation on the same project.
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_open(db)
+            if not proof.issued_ms <= self.clock() < window.dispatch_deadline_ms:
+                raise EdgeRefusal("managed project effect dispatch expired")
+            changed = db.execute(
+                "UPDATE proofs SET state='done' WHERE nonce=? AND proof=? AND state='issued'",
+                (proof.nonce, proof.model_dump_json()),
+            ).rowcount
+            if changed != 1:
+                raise EdgeRefusal("managed edge proof already used or unknown")
+            try:
+                db.execute(
+                    "INSERT INTO oss_effect_intents VALUES (?, ?, ?)",
+                    (scope.project_id, proof.nonce, request_sha),
+                )
+            except sqlite3.IntegrityError:
+                raise EdgeRefusal("managed project requires effect recovery") from None
+
+    def _settle_project_effect(self, proof: EdgeProof, scope: OssEffectScope) -> None:
+        with closing(self._connect()) as db, db:
+            changed = db.execute(
+                "DELETE FROM oss_effect_intents WHERE project_id=? AND nonce=?",
+                (scope.project_id, proof.nonce),
+            ).rowcount
+            if changed != 1:
+                raise EdgeRefusal("managed project effect intent changed")
+
+    def _project_tools(self, request: NativeProjectRequest, channel: str) -> NativeProjectResult:
+        proof, scope = request.proof, request.scope
+        identity = proof.observation.identity
+        if proof.channel_sha256 != channel or proof.peer_sha256 != self.server_sha256:
+            raise EdgeRefusal("managed native tool proof channel mismatch")
+        receipt = {"nonce": proof.nonce, "identity": identity, "scope": scope, "tool": request.tool}
+        with self.upstream() as upstream:
+            if upstream.observe() != proof.observation or self._oss_scope_held(scope):
+                raise EdgeRefusal("managed native project scope drifted or requires recovery")
+            if not proof.issued_ms <= self.clock() < proof.expires_ms:
+                raise EdgeRefusal("managed native project proof expired")
+            handlers: NativeProjectHandlers | None = getattr(upstream, "native_project_tools", None)
+            if handlers is None:
+                raise EdgeRefusal("managed native project tools are unavailable")
+            catalog = handlers.catalog(scope)
+            if request.tool is None:
+                self._consume(proof, effect=False)
+                result = NativeProjectResult(**receipt, catalog=catalog)
+                result.check_scope(request)
+                if upstream.observe() != proof.observation:
+                    raise EdgeRefusal("managed native project observation changed during discovery")
+                return result
+            window = request.window()
+            if window.completion_deadline_ms > self.clock() + PROJECT_TOOL_COMPLETION_MS:
+                raise EdgeRefusal("managed native tool cutoff exceeds its admitted budget")
+            try:
+                matches = [item for item in catalog if item.name == request.tool]
+                if len(matches) != 1:
+                    raise EdgeRefusal("managed native tool is unavailable for this scope")
+                properties = matches[0].inputSchema.get("properties", {})
+                arguments = dict(request.arguments)
+                for key in ("project", "namespace"):
+                    if key in arguments and arguments[key] is not None and arguments[key] != scope.project:
+                        raise EdgeRefusal("managed native tool targets another project")
+                    if key in properties:
+                        arguments[key] = scope.project
+                action = handlers.prepare(scope, request.tool, arguments, window)
+            except EdgeRefusal:
+                self._consume(proof, effect=False)
+                return NativeProjectResult(**receipt)
+            self._claim_project_effect(proof, scope, window, sha256(request.model_dump_json().encode()).hexdigest())
+            started_ms = self.clock()
+            completion = action() if started_ms < window.dispatch_deadline_ms else None
+            if completion is not None and (
+                upstream.observe().identity != identity
+                or not started_ms <= completion.observed_ms <= self.clock() < window.completion_deadline_ms
+            ):
+                raise EdgeRefusal("managed native tool result is late or the owner changed")
+            result = NativeProjectResult(
+                **receipt, completion=completion,
+                catalog=catalog if request.tool == CAPABILITIES and completion is not None else None,
+            )
+            result.check_scope(request)
+            self._settle_project_effect(proof, scope)
+            return result
+
     def _oss_effect(self, request: OssEffectRequest, channel: str) -> OssEffectResult:
         proof = request.proof
         identity = proof.observation.identity
@@ -543,28 +756,9 @@ class ManagedEdge:
             except EdgeRefusal:
                 self._consume(proof, effect=False)
                 return OssEffectResult(**receipt, outcome="refused")
-            # Consume the proof and retain the scoped intent in the same transaction.
-            # The intent is independent of expiring proofs and holds only this project.
-            with closing(self._connect()) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                self._require_open(db)
-                if not proof.issued_ms <= self.clock() < window.dispatch_deadline_ms:
-                    raise EdgeRefusal("managed OSS effect dispatch expired")
-                changed = db.execute(
-                    "UPDATE proofs SET state='done' WHERE nonce=? AND proof=? AND state='issued'",
-                    (proof.nonce, proof.model_dump_json()),
-                ).rowcount
-                if changed != 1:
-                    raise EdgeRefusal("managed edge proof already used or unknown")
-                try:
-                    exclude = {"session_start_completion_ms"} if request.session_start_completion_ms is None else None
-                    request_sha = sha256(request.model_dump_json(exclude=exclude).encode()).hexdigest()
-                    db.execute(
-                        "INSERT INTO oss_effect_intents VALUES (?, ?, ?)",
-                        (scope.project_id, proof.nonce, request_sha),
-                    )
-                except sqlite3.IntegrityError:
-                    raise EdgeRefusal("managed OSS project requires effect recovery") from None
+            exclude = {"session_start_completion_ms"} if request.session_start_completion_ms is None else None
+            request_sha = sha256(request.model_dump_json(exclude=exclude).encode()).hexdigest()
+            self._claim_project_effect(proof, scope, window, request_sha)
 
             # If the proof expires during the commit, the journal can settle
             # a known refusal. After calling the owner, require its terminal evidence.
@@ -576,13 +770,7 @@ class ManagedEdge:
                     raise EdgeRefusal("managed OSS effect result is late or the owner changed")
                 result = OssEffectResult(**receipt, outcome="completed", result=outcome)
             result.check_scope(request)
-            with closing(self._connect()) as db, db:
-                changed = db.execute(
-                    "DELETE FROM oss_effect_intents WHERE project_id=? AND nonce=?",
-                    (scope.project_id, proof.nonce),
-                ).rowcount
-                if changed != 1:
-                    raise EdgeRefusal("managed OSS effect intent changed")
+            self._settle_project_effect(proof, scope)
             return result
 
     def _effect(self, request: StageRequest | RestoreRequest, channel: str) -> EffectResult:
@@ -695,7 +883,10 @@ class EdgeClient:
     def __exit__(self, *_: object) -> None:
         self.connection.close()
 
-    def _rpc(self, method: str, params: dict[str, Any], *, notification: bool = False) -> dict[str, Any]:
+    def _rpc(
+        self, method: str, params: dict[str, Any], *,
+        notification: bool = False, limit: int = MAX_RESPONSE_BYTES,
+    ) -> dict[str, Any]:
         sock = self.connection.sock
         if not isinstance(sock, ssl.SSLSocket) or tls_peer(sock, server_side=False) != (
             self.server_sha256, self.channel,
@@ -705,15 +896,18 @@ class EdgeClient:
         message: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}
         if not notification:
             message["id"] = self.request_id
-        self.connection.request("POST", "/mcp", json.dumps(message), {
+        encoded = json.dumps(message, allow_nan=False).encode()
+        if limit == MAX_PROJECT_TOOL_BYTES and len(encoded) > limit:
+            raise EdgeRefusal("managed native tool request exceeds its size limit")
+        self.connection.request("POST", "/mcp", encoded, {
             "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
             "MCP-Protocol-Version": MCP_VERSION,
         })
         with self.connection.getresponse() as response:
-            body = response.read(MAX_RESPONSE_BYTES + 1)
+            body = response.read(limit + 1)
             if notification and response.status == 202 and not body:
                 return {}
-            if response.status != 200 or len(body) > MAX_RESPONSE_BYTES:
+            if response.status != 200 or len(body) > limit:
                 raise EdgeRefusal("managed edge invalid MCP response")
         try:
             result = json.loads(body)
@@ -734,7 +928,10 @@ class EdgeClient:
             exclude.add("oss_scope")
         if isinstance(payload, OssEffectRequest) and payload.session_start_completion_ms is None:
             exclude.add("session_start_completion_ms")
-        result = self._rpc("tools/call", {"name": name, "arguments": payload.model_dump(exclude=exclude)})
+        result = self._rpc(
+            "tools/call", {"name": name, "arguments": payload.model_dump(exclude=exclude)},
+            limit=MAX_PROJECT_TOOL_BYTES if name == PROJECT_TOOLS else MAX_RESPONSE_BYTES,
+        )
         content = result.get("structuredContent")
         if not isinstance(content, dict):
             raise EdgeRefusal("managed edge structured receipt unavailable")
@@ -761,6 +958,43 @@ class EdgeClient:
         result = EdgeReadResult.model_validate(self._tool(READ, request))
         result.check_scope(request)
         return result
+
+    def project_tools(self, request: NativeProjectRequest) -> NativeProjectResult:
+        self._require_proof_channel(request.proof)
+        if request.tool is None:
+            result = NativeProjectResult.model_validate(self._tool(PROJECT_TOOLS, request))
+            result.check_scope(request)
+            return result
+        window = request.window()
+        sock = self.connection.sock
+        now = self.clock()
+        remaining = window.completion_deadline_ms - now
+        if (
+            sock is None or not request.proof.issued_ms <= now < window.dispatch_deadline_ms
+            or not 0 < remaining <= PROJECT_TOOL_COMPLETION_MS
+        ):
+            raise EdgeRefusal("managed native tool cutoff expired")
+        previous_timeout = sock.gettimeout()
+        sock.settimeout(remaining / 1000)
+
+        def expire():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        deadline = Timer(max(0, (window.completion_deadline_ms - self.clock()) / 1000), expire)
+        deadline.start()
+        try:
+            result = NativeProjectResult.model_validate(self._tool(PROJECT_TOOLS, request))
+            result.check_scope(request)
+            if self.clock() >= window.completion_deadline_ms:
+                raise EdgeRefusal("managed native tool result is late")
+            return result
+        finally:
+            deadline.cancel()
+            deadline.join()
+            sock.settimeout(previous_timeout)
 
     def oss_effect(self, request: OssEffectRequest) -> OssEffectResult:
         self._require_proof_channel(request.proof)

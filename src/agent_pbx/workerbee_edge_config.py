@@ -12,7 +12,7 @@ import ssl
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, Field, StrictBool
 
 from .workerbee_edge_composition import ManagedEdgeConfig, ManagedEdgePeer
 from .workerbee_managed_edge import (
@@ -39,6 +39,7 @@ class _PeerFile(EdgeRecord):
     cert_file: PathString
     key_file: PathString
     scoped_oss_effects: bool = False
+    native_project_tools: Literal["off", "profile", "full"] = "off"
     oss_session_start_completion_ms: Annotated[
         int, BeforeValidator(validate_oss_session_start_completion_ms),
     ] = OSS_SESSION_COMPLETION_BUDGET_MS
@@ -59,6 +60,7 @@ class _PeerFile(EdgeRecord):
             self.endpoint, self.identity, self.server_sha256, ca, cert, key,
             scoped_oss_effects=self.scoped_oss_effects,
             oss_session_start_completion_ms=self.oss_session_start_completion_ms,
+            native_project_tools=self.native_project_tools,
         )
 
 
@@ -81,6 +83,7 @@ class _Manifest(EdgeRecord):
     oss: _PeerFile
     platform_debug: _PeerFile
     initial_backend: Literal["oss", "platform_debug"] = "oss"
+    manage_default: StrictBool = True
     projects: list[_ProjectFile] = Field(default_factory=list)
 
 
@@ -141,7 +144,9 @@ def load_managed_edge_manifest(path: Path | None) -> ManagedEdgeManifest:
         oss, debug = data.oss.resolve(), data.platform_debug.resolve()
         if oss.key == debug.key or oss.cert == debug.cert:
             raise ValueError
-        edge = ManagedEdgeConfig(oss, debug, initial_backend=data.initial_backend).validated()
+        edge = ManagedEdgeConfig(
+            oss, debug, initial_backend=data.initial_backend, manage_default=data.manage_default,
+        ).validated()
         return ManagedEdgeManifest(edge, tuple(project.resolve() for project in data.projects))
     except (OSError, RuntimeError, TypeError, ValueError):
         raise ValueError(EDGE_CONFIG_ERROR) from None
