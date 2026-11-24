@@ -12,6 +12,7 @@ from typing import Callable
 from .workerbee_backend_adapter import WorkerBeeSwitchBackend
 from .workerbee_cutover import WorkerBeeCutoverError, current_workerbee_operation
 from .workerbee_managed_edge import (
+    OSS_SESSION_COMPLETION_BUDGET_MS,
     EdgeClient,
     EdgeIdentity,
     EdgeObservation,
@@ -21,11 +22,13 @@ from .workerbee_managed_edge import (
     OssEffectRequest,
     OssEffectResult,
     OssEffectScope,
+    OssSessionStart,
     ReadOperation,
     RestoreRequest,
     RestoreReview,
     StageRequest,
     oss_completion_budget_ms,
+    validate_oss_session_start_completion_ms,
 )
 from .workerbee_modes import WORKERBEE_SOURCE_NATIVE_DIRECT, WORKERBEE_SOURCE_SNAPSHOT_IMPORT
 from .workerbee_runtime_identity import WorkerBeeRuntimeSelection, runtime_fingerprint
@@ -52,10 +55,12 @@ class ManagedEdgePeer:
     cert: Path
     key: Path
     scoped_oss_effects: bool = False
+    oss_session_start_completion_ms: int = OSS_SESSION_COMPLETION_BUDGET_MS
 
     def client(self) -> EdgeClient:
         return EdgeClient(
             self.endpoint, server_sha256=self.server_sha256, ca=self.ca, cert=self.cert, key=self.key,
+            oss_session_start_completion_ms=self.oss_session_start_completion_ms,
         )
 
 
@@ -72,10 +77,12 @@ class ManagedEdgeConfig:
             for backend, peer in (("oss", self.oss), ("platform_debug", self.platform_debug)):
                 if type(peer) is not ManagedEdgePeer or type(peer.identity) is not EdgeIdentity:
                     raise ValueError
+                session_budget_ms = validate_oss_session_start_completion_ms(peer.oss_session_start_completion_ms)
                 if (
                     peer.identity.backend != backend
                     or type(peer.scoped_oss_effects) is not bool
                     or (peer.scoped_oss_effects and backend != "oss")
+                    or (session_budget_ms != OSS_SESSION_COMPLETION_BUDGET_MS and not peer.scoped_oss_effects)
                     or (peer.identity.posture == "native") != (backend == "oss")
                     or len(peer.server_sha256) != 64
                     or bytes.fromhex(peer.server_sha256).hex() != peer.server_sha256
@@ -269,9 +276,16 @@ class ManagedEdgeAdapter:
                 now = client.clock()
                 if now >= proof.expires_ms:
                     raise _error("DRIFT", "Managed OSS proof expired before dispatch.")
+                session_budget_ms = peer.oss_session_start_completion_ms
                 request = OssEffectRequest(
                     proof=proof, scope=scope, call=call,
-                    completion_deadline_ms=now + oss_completion_budget_ms(call),
+                    completion_deadline_ms=now + oss_completion_budget_ms(
+                        call, oss_session_start_completion_ms=session_budget_ms,
+                    ),
+                    session_start_completion_ms=(
+                        session_budget_ms if isinstance(call, OssSessionStart)
+                        and session_budget_ms != OSS_SESSION_COMPLETION_BUDGET_MS else None
+                    ),
                 )
                 before_dispatch()
                 if not ticket.uncertain:

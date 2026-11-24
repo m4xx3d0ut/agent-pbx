@@ -112,10 +112,22 @@ read tools the verified peer advertises at issuance and at use.
 `workerbee_v1_project_status` accepts the lease's exact project, which the
 gateway supplies when omitted. Capability output identifies the narrowed
 surface and reports whether it covers the full requested profile. A tool that
-appears after issuance requires a new lease. Session start, interactive
-mutation, exec, logs, direct-bind, and controlled-run dispatch remain gated in
-managed mode. Managed workspace stage and reviewed rollback use their
-separate typed effects.
+appears after issuance requires a new lease. Managed Session Start and Exec
+require the exact scoped OSS lease and owner witnesses. Interactive mutation,
+logs, direct-bind, and controlled-run dispatch remain gated in managed mode.
+Managed workspace stage and reviewed rollback use their separate typed effects.
+
+For a reviewed scoped OSS effects owner, `oss.scoped_oss_effects` enables
+admission of the owner's tested effects. To allow up to 60 seconds for
+Session Start, set `oss.oss_session_start_completion_ms` to `60000` and
+construct the pinned OSS responder with
+`ManagedEdge(..., oss_session_start_completion_ms=60000)`. Omitting the
+setting uses the 2,500 ms limit. The client and responder require matching
+limits for Session Start. The one-use proof still allows 15 seconds from
+issuance for dispatch. Once dispatched, the same absolute completion cutoff
+bounds the native call and its positive retirement evidence. The owner must
+still allow for retirement and teardown within its own deadlines. Exec has
+its own 60-second completion limit.
 
 Qualification for this configuration and read surface uses disposable mTLS
 endpoints and a contained upstream executor. Host endpoint, production

@@ -12,10 +12,16 @@ import ssl
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
 from .workerbee_edge_composition import ManagedEdgeConfig, ManagedEdgePeer
-from .workerbee_managed_edge import Digest, EdgeIdentity, EdgeRecord
+from .workerbee_managed_edge import (
+    OSS_SESSION_COMPLETION_BUDGET_MS,
+    Digest,
+    EdgeIdentity,
+    EdgeRecord,
+    validate_oss_session_start_completion_ms,
+)
 from .workerbee_project_route import WorkerBeeProjectScope
 
 
@@ -33,6 +39,9 @@ class _PeerFile(EdgeRecord):
     cert_file: PathString
     key_file: PathString
     scoped_oss_effects: bool = False
+    oss_session_start_completion_ms: Annotated[
+        int, BeforeValidator(validate_oss_session_start_completion_ms),
+    ] = OSS_SESSION_COMPLETION_BUDGET_MS
 
     def resolve(self) -> ManagedEdgePeer:
         ca, cert, key = (
@@ -49,6 +58,7 @@ class _PeerFile(EdgeRecord):
         return ManagedEdgePeer(
             self.endpoint, self.identity, self.server_sha256, ca, cert, key,
             scoped_oss_effects=self.scoped_oss_effects,
+            oss_session_start_completion_ms=self.oss_session_start_completion_ms,
         )
 
 

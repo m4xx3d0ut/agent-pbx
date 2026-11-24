@@ -20,6 +20,7 @@ from agent_pbx.config import ServerConfig
 from agent_pbx.workerbee_backend_adapter import LegacyWorkerBeeBackendAdapter
 from agent_pbx.workerbee_cutover import WorkerBeeCutoverError
 from agent_pbx.workerbee_edge_composition import ManagedEdgeAdapter, ManagedEdgeConfig, ManagedEdgePeer
+from agent_pbx.workerbee_edge_config import load_managed_edge_manifest
 from agent_pbx.workerbee_managed_edge import (
     CAPABILITIES,
     PROJECT_STATUS,
@@ -522,6 +523,35 @@ def manifest_record(config):
 def write_manifest(path, payload):
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
         json.dump(payload, handle)
+
+
+def test_manifest_session_start_completion_is_a_scoped_oss_opt_in(tmp_path, qualified):
+    _, config, _ = qualified
+    payload = manifest_record(config)
+    path = tmp_path / "edge.json"
+
+    def load():
+        path.unlink(missing_ok=True)
+        write_manifest(path, payload)
+        return load_managed_edge_manifest(path).edge
+
+    assert load().oss.client().oss_session_start_completion_ms == 2_500
+    payload["oss"].update(scoped_oss_effects=True, oss_session_start_completion_ms=60_000)
+    edge = load()
+    assert edge.oss.client().oss_session_start_completion_ms == 60_000
+    assert edge.platform_debug.client().oss_session_start_completion_ms == 2_500
+    for invalid in ("60000", 60_000.0, 59_999):
+        payload["oss"]["oss_session_start_completion_ms"] = invalid
+        with pytest.raises(ValueError, match="invalid managed WorkerBee edge configuration"):
+            load()
+    payload["oss"]["oss_session_start_completion_ms"] = 60_000
+    payload["oss"]["scoped_oss_effects"] = False
+    with pytest.raises(ValueError, match="invalid managed WorkerBee edge configuration"):
+        load()
+    payload["oss"]["scoped_oss_effects"] = True
+    payload["platform_debug"]["oss_session_start_completion_ms"] = 60_000
+    with pytest.raises(ValueError, match="invalid managed WorkerBee edge configuration"):
+        load()
 
 
 def test_foreground_cli_and_managed_child_forward_only_the_manifest_path(tmp_path, qualified, monkeypatch):

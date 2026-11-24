@@ -32,6 +32,7 @@ OSS_EFFECT = "workerbee_edge_v1_oss_effect"
 SESSION_START = "workerbee_v1_session_start"
 EXEC = "workerbee_v1_exec"
 OSS_SESSION_COMPLETION_BUDGET_MS = 2_500
+OSS_SESSION_COMPLETION_OVERRIDE_MS = 60_000
 # The released helper lookup and Exec command allow 10s and 45s respectively.
 # Admission, result evidence and run retirement must also fit an owned window.
 OSS_EXEC_COMPLETION_BUDGET_MS = 60_000
@@ -174,10 +175,20 @@ class OssExec(EdgeRecord):
 OssCall = Annotated[OssSessionStart | OssExec, Field(discriminator="tool")]
 
 
-def oss_completion_budget_ms(call: OssCall) -> int:
+def validate_oss_session_start_completion_ms(value: int) -> int:
+    if type(value) is not int or value not in (
+        OSS_SESSION_COMPLETION_BUDGET_MS, OSS_SESSION_COMPLETION_OVERRIDE_MS,
+    ):
+        raise ValueError("invalid managed OSS Session Start completion budget")
+    return value
+
+
+def oss_completion_budget_ms(
+    call: OssCall, *, oss_session_start_completion_ms: int = OSS_SESSION_COMPLETION_BUDGET_MS,
+) -> int:
     if isinstance(call, OssExec):
         return OSS_EXEC_COMPLETION_BUDGET_MS
-    return OSS_SESSION_COMPLETION_BUDGET_MS
+    return oss_session_start_completion_ms
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +203,22 @@ class OssEffectRequest(EdgeRecord):
     scope: OssEffectScope
     call: OssCall
     completion_deadline_ms: Annotated[int, Field(ge=1)]
+    session_start_completion_ms: Annotated[int, Field(
+        ge=OSS_SESSION_COMPLETION_OVERRIDE_MS, le=OSS_SESSION_COMPLETION_OVERRIDE_MS,
+    )] | None = None
+
+    @model_validator(mode="after")
+    def check_session_start_completion(self):
+        if self.session_start_completion_ms is not None and not isinstance(self.call, OssSessionStart):
+            raise ValueError("completion override is only available for Session Start")
+        return self
+
+    def completion_budget_ms(self, configured_ms: int) -> int:
+        if isinstance(self.call, OssSessionStart):
+            declared_ms = self.session_start_completion_ms or OSS_SESSION_COMPLETION_BUDGET_MS
+            if declared_ms != configured_ms:
+                raise EdgeRefusal("managed OSS Session Start completion budget mismatch")
+        return oss_completion_budget_ms(self.call, oss_session_start_completion_ms=configured_ms)
 
     def window(self) -> OssEffectWindow:
         return OssEffectWindow(
@@ -334,7 +361,11 @@ class ManagedEdge:
         self, root: Path, *, client_sha256: str, server_sha256: str,
         upstream: Callable[[], ContextManager[FencedUpstream]],
         clock: Callable[[], int] = now_ms,
+        oss_session_start_completion_ms: int = OSS_SESSION_COMPLETION_BUDGET_MS,
     ) -> None:
+        self.oss_session_start_completion_ms = validate_oss_session_start_completion_ms(
+            oss_session_start_completion_ms,
+        )
         info = root.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise ValueError("managed-edge journal requires an owner-private directory")
@@ -492,7 +523,8 @@ class ManagedEdge:
                 or proof.channel_sha256 != channel or proof.peer_sha256 != self.server_sha256):
             raise EdgeRefusal("managed OSS effect requires the native proof channel")
         window = request.window()
-        if window.completion_deadline_ms > self.clock() + oss_completion_budget_ms(request.call):
+        budget_ms = request.completion_budget_ms(self.oss_session_start_completion_ms)
+        if window.completion_deadline_ms > self.clock() + budget_ms:
             raise EdgeRefusal("managed OSS effect cutoff differs from the admitted budget")
         scope = request.scope
         receipt = {"nonce": proof.nonce, "identity": identity, "scope": scope}
@@ -525,9 +557,11 @@ class ManagedEdge:
                 if changed != 1:
                     raise EdgeRefusal("managed edge proof already used or unknown")
                 try:
+                    exclude = {"session_start_completion_ms"} if request.session_start_completion_ms is None else None
+                    request_sha = sha256(request.model_dump_json(exclude=exclude).encode()).hexdigest()
                     db.execute(
                         "INSERT INTO oss_effect_intents VALUES (?, ?, ?)",
-                        (scope.project_id, proof.nonce, sha256(request.model_dump_json().encode()).hexdigest()),
+                        (scope.project_id, proof.nonce, request_sha),
                     )
                 except sqlite3.IntegrityError:
                     raise EdgeRefusal("managed OSS project requires effect recovery") from None
@@ -613,7 +647,11 @@ class EdgeClient:
     def __init__(
         self, endpoint: str, *, server_sha256: str, ca: Path, cert: Path, key: Path,
         clock: Callable[[], int] = now_ms,
+        oss_session_start_completion_ms: int = OSS_SESSION_COMPLETION_BUDGET_MS,
     ) -> None:
+        self.oss_session_start_completion_ms = validate_oss_session_start_completion_ms(
+            oss_session_start_completion_ms,
+        )
         url = urlsplit(endpoint)
         if (
             url.scheme != "https" or url.username or url.password or url.query or url.fragment
@@ -690,8 +728,12 @@ class EdgeClient:
         return result["result"]
 
     def _tool(self, name: str, payload: EdgeRecord) -> dict[str, Any]:
-        # Keep the original read wire shape unless the peer is explicitly opted in.
-        exclude = {"oss_scope"} if isinstance(payload, EdgeReadRequest) and payload.oss_scope is None else None
+        # Preserve the wire shape of peers using the default admission rules.
+        exclude = set()
+        if isinstance(payload, EdgeReadRequest) and payload.oss_scope is None:
+            exclude.add("oss_scope")
+        if isinstance(payload, OssEffectRequest) and payload.session_start_completion_ms is None:
+            exclude.add("session_start_completion_ms")
         result = self._rpc("tools/call", {"name": name, "arguments": payload.model_dump(exclude=exclude)})
         content = result.get("structuredContent")
         if not isinstance(content, dict):
@@ -726,9 +768,10 @@ class EdgeClient:
         now = self.clock()
         window = request.window()
         remaining_ms = window.completion_deadline_ms - now
+        budget_ms = request.completion_budget_ms(self.oss_session_start_completion_ms)
         if (
             sock is None or not request.proof.issued_ms <= now < window.dispatch_deadline_ms
-            or not 0 < remaining_ms <= oss_completion_budget_ms(request.call)
+            or not 0 < remaining_ms <= budget_ms
         ):
             raise EdgeRefusal("managed OSS effect cutoff expired")
         previous_timeout = sock.gettimeout()

@@ -1,7 +1,7 @@
 """Scoped effects through the real CP4 ASGI gateway, cutover and edge journal."""
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from types import SimpleNamespace
@@ -15,7 +15,7 @@ from agent_pbx.workerbee_edge_composition import ManagedEdgePeer
 from agent_pbx.workerbee_managed_edge import (
     CAPABILITIES, EXEC, OSS_EFFECT, PROJECT_STATUS, SESSION_START, EdgeClient, EdgeObservation,
     EdgeProjectStatus, EdgeReadResult, EdgeRefusal, ManagedEdge, OssEffectRequest,
-    OssEffectScope, OssExec, PROOF_TTL_MS, now_ms,
+    OssEffectScope, OssExec, OssSessionStart, PROOF_TTL_MS, now_ms,
 )
 from agent_pbx.workerbee_oss_effects import ReleasedOssEffects, ResidentWorkload, StockOssRetirement
 from agent_pbx.workerbee_project_route import project_namespace
@@ -153,12 +153,14 @@ class WireClient(EdgeClient):
         type(self).counter += 1
         self.channel = digest(f"private test channel {self.counter}")
         self.clock = owner.clock
+        self.oss_session_start_completion_ms = peer.oss_session_start_completion_ms
         sock = SimpleNamespace(peer=responder.client_sha256, channel=self.channel, timeout=3)
         sock.gettimeout = lambda: sock.timeout
         sock.settimeout = lambda seconds: setattr(sock, "timeout", seconds)
         sock.shutdown = lambda _: None
         self.connection = SimpleNamespace(sock=sock)
         self.responder = responder
+        self.sent = []
 
     def __enter__(self):
         return self
@@ -168,23 +170,27 @@ class WireClient(EdgeClient):
 
     def _rpc(self, method, params, **kwargs):
         assert method == "tools/call"
+        self.sent.append(params)
         payload = self.responder.handle_tool(params["name"], params["arguments"], self.connection.sock)
         return {"structuredContent": payload}
 
 
 @pytest.fixture
-def lab(tmp_path, monkeypatch):
+def lab(tmp_path, monkeypatch, request):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AGENT_PBX_WORKERBEE_ACCESS_PROFILE_CEILING", "trusted-workbench")
     fixture = Lab(tmp_path, monkeypatch)
-    fixture.edge = replace(fixture.edge, oss=replace(fixture.edge.oss, scoped_oss_effects=True))
+    client_budget, server_budget = getattr(request, "param", (2_500, 2_500))
+    fixture.edge = replace(fixture.edge, oss=replace(
+        fixture.edge.oss, scoped_oss_effects=True, oss_session_start_completion_ms=client_budget,
+    ))
     fixture.scopes = (fixture.scopes[0], replace(fixture.scopes[1], initial_backend="oss"))
     owner = StockFixture(fixture.edge.oss.identity)
     peer_root = tmp_path / "private-edge"
     peer_root.mkdir(mode=0o700)
     responder = ManagedEdge(
         peer_root, client_sha256=digest("client"), server_sha256=fixture.edge.oss.server_sha256,
-        upstream=owner.fence, clock=owner.clock,
+        upstream=owner.fence, clock=owner.clock, oss_session_start_completion_ms=server_budget,
     )
     monkeypatch.setattr(wire, "tls_peer", lambda sock, **_: (sock.peer, sock.channel))
     monkeypatch.setattr(ManagedEdgePeer, "client", lambda peer:
@@ -456,3 +462,87 @@ async def test_exec_completes_after_proof_expiry_under_same_owner(lab):
         assert owner.retirements == [(scope, window)]
         assert not responder._oss_scope_held(scope)
         assert app.state.workerbee_projects.by_id[A].cutover.posture()["admission"] == "open"
+
+
+@pytest.mark.parametrize("lab", [(2_500, 2_500), (60_000, 60_000)], indirect=True)
+async def test_session_start_uses_owner_configured_completion(lab):
+    fixture, owner, responder = lab
+    budget = fixture.edge.oss.oss_session_start_completion_ms
+    async with fixture.serve() as (client, app):
+        await register(client, app, fixture, "a")
+        scope, lease = await bind(client, owner, "a", fixture.sources["a"], A)
+
+        def stock_completion():
+            window = owner.windows[-1]
+            assert 0 < window.completion_deadline_ms - owner.clock() <= budget
+            owner.offset_ms += 20_000 if budget == 60_000 else 100
+
+        owner.in_call = stock_completion
+        result = await call(client, lease, SESSION_START)
+        assert result["structuredContent"]["data"]["running"] is False
+        window, = owner.windows
+        assert (owner.clock() > window.dispatch_deadline_ms) == (budget == 60_000)
+        assert owner.clock() < window.completion_deadline_ms
+        assert owner.retirements == [(scope, window)]
+        assert not responder._oss_scope_held(scope)
+        assert app.state.workerbee_projects.by_id[A].cutover.posture()["admission"] == "open"
+
+
+@pytest.mark.parametrize("lab", [(2_500, 60_000), (60_000, 2_500), (60_000, 60_000)], indirect=True)
+async def test_session_start_requires_matching_caps_and_fresh_dispatch(lab):
+    fixture, owner, responder = lab
+    async with fixture.serve() as (client, app):
+        await register(client, app, fixture, "a")
+        scope, _ = await bind(client, owner, "a", fixture.sources["a"], A)
+    budget = fixture.edge.oss.oss_session_start_completion_ms
+    matching = budget == responder.oss_session_start_completion_ms
+    with fixture.edge.oss.client() as client:
+        proof = client.verify(owner.identity)
+        assert proof.expires_ms - proof.issued_ms == 15_000
+        request = OssEffectRequest(
+            proof=proof, scope=scope, call=OssSessionStart(goal="inert"),
+            completion_deadline_ms=proof.issued_ms + (60_000 if matching else 2_500),
+            session_start_completion_ms=60_000 if budget == 60_000 else None,
+        )
+        if matching:
+            owner.offset_ms += PROOF_TTL_MS
+            with pytest.raises(EdgeRefusal, match="cutoff expired"):
+                client.oss_effect(request)
+            assert len(client.sent) == 1  # Only Verify was sent.
+            with pytest.raises(EdgeRefusal, match="dispatch expired"):
+                client._tool(OSS_EFFECT, request)
+        else:
+            with pytest.raises(EdgeRefusal, match="completion budget mismatch"):
+                client.oss_effect(request.model_copy(update={
+                    "session_start_completion_ms": None if budget == 60_000 else 60_000,
+                }))
+            assert len(client.sent) == 1
+            with pytest.raises(EdgeRefusal, match="completion budget mismatch"):
+                client.oss_effect(request)
+        args = client.sent[-1]["arguments"]
+        assert ("session_start_completion_ms" in args) == (budget == 60_000)
+        with closing(responder._connect()) as db:
+            assert db.execute("SELECT state FROM proofs WHERE nonce=?", (proof.nonce,)).fetchone() == ("issued",)
+        assert not owner.calls and not owner.retirements and not responder._oss_scope_held(scope)
+
+
+@pytest.mark.parametrize("lab", [(60_000, 60_000)], indirect=True)
+async def test_session_start_timeout_after_send_holds_uncertain_project(lab):
+    fixture, owner, responder = lab
+    async with fixture.serve() as (client, app):
+        await register(client, app, fixture, "a")
+        scope, lease = await bind(client, owner, "a", fixture.sources["a"], A)
+
+        def lost_stock_response():
+            owner.offset_ms += owner.windows[-1].completion_deadline_ms - owner.clock()
+            raise TimeoutError("modeled response timeout after stock dispatch")
+
+        owner.in_call = lost_stock_response
+        owner.fault = "transport"
+        assert (await call(client, lease, SESSION_START))["isError"]
+        assert len(owner.calls) == 1 and owner.calls[0][0] == SESSION_START
+        assert owner.retirements == [(scope, owner.windows[0])]
+        assert responder._oss_scope_held(scope)
+        assert app.state.workerbee_projects.by_id[A].cutover.posture()["admission"] == "recovery_required"
+        expect(await gateway(client, lease, "tools/call", name=SESSION_START, arguments={}), 409)
+        assert len(owner.calls) == 1
