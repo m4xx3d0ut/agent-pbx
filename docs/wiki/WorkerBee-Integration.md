@@ -86,10 +86,11 @@ certificate; live verification also checks the certificate and upstream on
 the authenticated connection. If the option is absent, the daemon uses the
 legacy adapter and holds an existing managed selection for recovery.
 
-The managed edge requires `AGENT_PBX_WORKERBEE_DEVELOPMENT_RESOURCES_ENABLED`
-to be unset or disabled in the daemon environment and its local defaults.
-Use a separate configuration and state root for a managed-edge trial if the
-workstation uses the legacy WorkerBee development-resource providers.
+The stock daemon accepts `AGENT_PBX_WORKERBEE_DEVELOPMENT_RESOURCES_ENABLED`
+alongside the managed edge. Registering a WorkerBee development-resource
+provider also requires a private adapter. Deployments that supply such an
+adapter use a separate daemon configuration and state root for managed-edge
+trials.
 
 The manifest schema is `agent-pbx.workerbee-managed-edge-config/v1`. Its
 top-level fields are `schema_version`, `oss`, `platform_debug`, optional

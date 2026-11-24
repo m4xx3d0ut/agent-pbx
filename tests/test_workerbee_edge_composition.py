@@ -267,7 +267,7 @@ def test_opt_in_daemon_switch_stage_issue_and_restore(tmp_path, qualified, monke
         assert [name for name, _ in owner.effects] == ["stage", "restore"]
 
 
-@pytest.mark.parametrize("invalid", ["missing-peer", "same-peer", "unknown-type", "bad-key", "legacy-resources"])
+@pytest.mark.parametrize("invalid", ["missing-peer", "same-peer", "unknown-type", "bad-key", "private-adapter"])
 def test_invalid_opt_in_fails_before_daemon_state(tmp_path, qualified, invalid):
     _, config, _ = qualified
     if invalid == "missing-peer":
@@ -280,10 +280,10 @@ def test_invalid_opt_in_fails_before_daemon_state(tmp_path, qualified, invalid):
         config = replace(config, oss=replace(config.oss, key=tmp_path / "missing.key"))
     db = tmp_path / "invalid.sqlite"
     with pytest.raises(ValueError, match="^invalid managed WorkerBee edge configuration$"):
-        create_app(ServerConfig(
-            db_path=db, workerbee_managed_edge=config,
-            workerbee_development_resources_enabled=invalid == "legacy-resources",
-        ))
+        create_app(
+            ServerConfig(db_path=db, workerbee_managed_edge=config),
+            workerbee_development_adapter=object() if invalid == "private-adapter" else None,
+        )
     assert not db.exists()
 
 
@@ -567,13 +567,21 @@ def test_cli_project_manifest_binds_durable_scopes_and_guards_restart(tmp_path, 
         project_entry(other, 102, "scoped-b", "platform_debug"),
     ]
     write_manifest(manifest, payload)
+    monkeypatch.setenv("AGENT_PBX_DYNAMIC_RESOURCES_ENABLED", "true")
+    monkeypatch.setenv("AGENT_PBX_WORKERBEE_DEVELOPMENT_RESOURCES_ENABLED", "true")
     args = ["--db", str(db), "--workerbee-managed-edge-config", str(manifest)]
     parent = cli._daemon_config(cli.build_parser().parse_args(["mcp", "start", *args]))
+    assert parent.dynamic_resources_enabled
+    assert parent.workerbee_development_resources_enabled
     assert mcp_daemon._managed_edge_preflight(parent) is None
     launched = []
     monkeypatch.setattr(cli.uvicorn, "run", lambda app, **kwargs: launched.append(app))
     assert cli.main(mcp_daemon._serve_argv(parent)[3:]) == 0
     with TestClient(launched.pop()) as client:
+        assert client.app.state.workerbee_development_resources == {
+            "enabled": True, "provider_configured": False,
+        }
+        assert "workerbee-development/v1" not in client.app.state.dynamic_resources.providers
         for project in payload["projects"]:
             agent, backend = project["agent_ids"][0], project["initial_backend"]
             register(client, Path(project["source_root"]), agent, "native-direct")
@@ -592,6 +600,11 @@ def test_cli_project_manifest_binds_durable_scopes_and_guards_restart(tmp_path, 
         lease = handled(issue(client, prepared, agent="not-scoped"))["lease"]
         assert "project_id" not in lease and lease["backend"] == "oss"
     assert mcp_daemon._managed_edge_preflight(parent) is None
+    with monkeypatch.context() as restart:
+        restart.setattr(mcp_daemon, "stop_mcp_daemon", lambda *_args, **_kwargs: {"stopped": True})
+        restart.setattr(mcp_daemon, "_wait_for_port_release", lambda *_args, **_kwargs: {"ok": True})
+        restart.setattr(mcp_daemon, "start_mcp_daemon", lambda *_args, **_kwargs: {"ok": True})
+        assert mcp_daemon.restart_mcp_daemon(parent)["ok"]
 
     def forbidden(*args, **kwargs):
         pytest.fail("invalid declaration reached SQLite admission or a child")

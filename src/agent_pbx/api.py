@@ -200,7 +200,6 @@ def create_app(
         if (
             type(edge_config) is not ManagedEdgeConfig
             or workerbee_development_adapter is not None
-            or resolved_config.workerbee_development_resources_enabled
         ):
             raise ValueError("invalid managed WorkerBee edge configuration")
         edge_config.validated()

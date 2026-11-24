@@ -904,8 +904,6 @@ def load_daemon_managed_edge(config: MCPDaemonConfig) -> ManagedEdgeManifest:
     """Apply the same local admission to standalone startup and the managed parent."""
     try:
         manifest = load_managed_edge_manifest(config.workerbee_managed_edge_config)
-        if manifest.edge is not None and config.workerbee_development_resources_enabled:
-            raise ValueError
         require_configured_project_scopes(
             config.resolved_db_path.parent / "workerbee-runtime" / "projects",
             manifest.project_scopes,
