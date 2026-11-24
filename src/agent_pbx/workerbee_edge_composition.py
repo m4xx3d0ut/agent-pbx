@@ -17,7 +17,6 @@ from .workerbee_managed_edge import (
     EdgeObservation,
     EdgeReadRequest,
     EdgeReadResult,
-    OSS_EFFECT_BUDGET_MS,
     OssCall,
     OssEffectRequest,
     OssEffectResult,
@@ -26,6 +25,7 @@ from .workerbee_managed_edge import (
     RestoreRequest,
     RestoreReview,
     StageRequest,
+    oss_completion_budget_ms,
 )
 from .workerbee_modes import WORKERBEE_SOURCE_NATIVE_DIRECT, WORKERBEE_SOURCE_SNAPSHOT_IMPORT
 from .workerbee_runtime_identity import WorkerBeeRuntimeSelection, runtime_fingerprint
@@ -266,13 +266,19 @@ class ManagedEdgeAdapter:
                 proof = client.verify(self._expected(peer, runtime.generation))
                 if runtime_fingerprint(self._runtime(peer, proof.observation.identity)) != runtime.fingerprint:
                     raise _error("DRIFT", "Managed OSS peer differs from the admitted runtime.")
-                deadline_ms = min(proof.expires_ms, client.clock() + OSS_EFFECT_BUDGET_MS)
-                if client.clock() >= deadline_ms:
+                now = client.clock()
+                if now >= proof.expires_ms:
                     raise _error("DRIFT", "Managed OSS proof expired before dispatch.")
-                request = OssEffectRequest(proof=proof, scope=scope, call=call, deadline_ms=deadline_ms)
+                request = OssEffectRequest(
+                    proof=proof, scope=scope, call=call,
+                    completion_deadline_ms=now + oss_completion_budget_ms(call),
+                )
                 before_dispatch()
                 if not ticket.uncertain:
                     raise _error("ADMISSION_REQUIRED", "Project owner did not authorize OSS dispatch.")
+                if client.clock() >= request.window().dispatch_deadline_ms:
+                    ticket.terminal()  # The client has sent no effect request.
+                    raise _error("DRIFT", "Managed OSS proof expired before dispatch.")
                 result = client.oss_effect(request)
                 ticket.terminal()
                 return result

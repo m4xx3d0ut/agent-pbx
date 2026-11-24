@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from dataclasses import dataclass
 from http.client import HTTPSConnection
 from ipaddress import ip_address
 import json
@@ -30,7 +31,10 @@ READ = "workerbee_edge_v1_read"
 OSS_EFFECT = "workerbee_edge_v1_oss_effect"
 SESSION_START = "workerbee_v1_session_start"
 EXEC = "workerbee_v1_exec"
-OSS_EFFECT_BUDGET_MS = 2_500
+OSS_SESSION_COMPLETION_BUDGET_MS = 2_500
+# The released helper lookup and Exec command allow 10s and 45s respectively.
+# Admission, result evidence and run retirement must also fit an owned window.
+OSS_EXEC_COMPLETION_BUDGET_MS = 60_000
 CAPABILITIES = "workerbee_v1_capabilities"
 PROJECT_STATUS = "workerbee_v1_project_status"
 PROOF_TTL_MS = 15_000
@@ -170,23 +174,47 @@ class OssExec(EdgeRecord):
 OssCall = Annotated[OssSessionStart | OssExec, Field(discriminator="tool")]
 
 
+def oss_completion_budget_ms(call: OssCall) -> int:
+    if isinstance(call, OssExec):
+        return OSS_EXEC_COMPLETION_BUDGET_MS
+    return OSS_SESSION_COMPLETION_BUDGET_MS
+
+
+@dataclass(frozen=True, slots=True)
+class OssEffectWindow:
+    nonce: str
+    dispatch_deadline_ms: int
+    completion_deadline_ms: int
+
+
 class OssEffectRequest(EdgeRecord):
     proof: EdgeProof
     scope: OssEffectScope
     call: OssCall
-    deadline_ms: Annotated[int, Field(ge=1)]
+    completion_deadline_ms: Annotated[int, Field(ge=1)]
+
+    def window(self) -> OssEffectWindow:
+        return OssEffectWindow(
+            self.proof.nonce,
+            min(self.proof.expires_ms, self.completion_deadline_ms),
+            self.completion_deadline_ms,
+        )
 
 
 class OssSessionResult(EdgeRecord):
     tool: Literal[SESSION_START] = SESSION_START
     running: bool
+    retirement_sha256: Digest
 
 
 class OssExecResult(EdgeRecord):
     tool: Literal[EXEC] = EXEC
     workload_sha256: Digest
+    retirement_sha256: Digest
+    returncode: Annotated[int, Field(ge=-255, le=255)]
     stdout: Annotated[str, Field(max_length=2048)]
     stderr: Annotated[str, Field(max_length=2048)]
+    output_truncated: bool
 
 
 OssToolResult = Annotated[OssSessionResult | OssExecResult, Field(discriminator="tool")]
@@ -215,9 +243,9 @@ class OssEffectHandlers(Protocol):
     def catalog(self, scope: OssEffectScope) -> tuple[OssTool, ...]: ...
 
     def prepare(
-        self, scope: OssEffectScope, call: OssCall, deadline_ms: int,
-    ) -> Callable[[], OssToolResult]:
-        """Read and pin scope/workload before journal intent. Returned action executes once."""
+        self, scope: OssEffectScope, call: OssCall, window: OssEffectWindow,
+    ) -> Callable[[], OssToolResult | None]:
+        """Prepare under the fence. Action returns None only for confirmed non-dispatch."""
         ...
 
 
@@ -463,21 +491,23 @@ class ManagedEdge:
         if (identity.backend != "oss" or identity.posture != "native"
                 or proof.channel_sha256 != channel or proof.peer_sha256 != self.server_sha256):
             raise EdgeRefusal("managed OSS effect requires the native proof channel")
-        if request.deadline_ms > min(proof.expires_ms, self.clock() + OSS_EFFECT_BUDGET_MS):
+        window = request.window()
+        if window.completion_deadline_ms > self.clock() + oss_completion_budget_ms(request.call):
             raise EdgeRefusal("managed OSS effect cutoff differs from the admitted budget")
         scope = request.scope
         receipt = {"nonce": proof.nonce, "identity": identity, "scope": scope}
         with self.upstream() as upstream:
+            if not proof.issued_ms <= self.clock() < window.dispatch_deadline_ms:
+                raise EdgeRefusal("managed OSS effect dispatch expired")
             if upstream.observe() != proof.observation:
                 raise EdgeRefusal("managed edge observed upstream or inventory changed")
             if self._oss_scope_held(scope):
                 raise EdgeRefusal("managed OSS project requires effect recovery")
             handlers = getattr(upstream, "oss_effects", None)
             try:
-                if (self.clock() >= request.deadline_ms or handlers is None
-                        or request.call.tool not in handlers.catalog(scope)):
+                if handlers is None or request.call.tool not in handlers.catalog(scope):
                     raise EdgeRefusal("managed OSS effect is unavailable for this scope")
-                action = handlers.prepare(scope, request.call, request.deadline_ms)
+                action = handlers.prepare(scope, request.call, window)
             except EdgeRefusal:
                 self._consume(proof, effect=False)
                 return OssEffectResult(**receipt, outcome="refused")
@@ -486,7 +516,7 @@ class ManagedEdge:
             with closing(self._connect()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 self._require_open(db)
-                if not proof.issued_ms <= self.clock() < min(proof.expires_ms, request.deadline_ms):
+                if not proof.issued_ms <= self.clock() < window.dispatch_deadline_ms:
                     raise EdgeRefusal("managed OSS effect dispatch expired")
                 changed = db.execute(
                     "UPDATE proofs SET state='done' WHERE nonce=? AND proof=? AND state='issued'",
@@ -502,13 +532,16 @@ class ManagedEdge:
                 except sqlite3.IntegrityError:
                     raise EdgeRefusal("managed OSS project requires effect recovery") from None
 
-            # A lost response or exception after this boundary never retries the effect.
-            if self.clock() >= request.deadline_ms:
-                raise EdgeRefusal("managed OSS effect dispatch expired after intent")
-            result = OssEffectResult(**receipt, outcome="completed", result=action())
+            # If the proof expires during the commit, the journal can settle
+            # a known refusal. After calling the owner, require its terminal evidence.
+            outcome = action() if self.clock() < window.dispatch_deadline_ms else None
+            if outcome is None:
+                result = OssEffectResult(**receipt, outcome="refused")
+            else:
+                if upstream.observe().identity != identity or self.clock() >= window.completion_deadline_ms:
+                    raise EdgeRefusal("managed OSS effect result is late or the owner changed")
+                result = OssEffectResult(**receipt, outcome="completed", result=outcome)
             result.check_scope(request)
-            if upstream.observe().identity != identity or self.clock() >= request.deadline_ms:
-                raise EdgeRefusal("managed OSS effect result is late or the owner changed")
             with closing(self._connect()) as db, db:
                 changed = db.execute(
                     "DELETE FROM oss_effect_intents WHERE project_id=? AND nonce=?",
@@ -690,12 +723,18 @@ class EdgeClient:
     def oss_effect(self, request: OssEffectRequest) -> OssEffectResult:
         self._require_proof_channel(request.proof)
         sock = self.connection.sock
-        remaining_ms = request.deadline_ms - self.clock()
-        if sock is None or not 0 < remaining_ms <= OSS_EFFECT_BUDGET_MS:
+        now = self.clock()
+        window = request.window()
+        remaining_ms = window.completion_deadline_ms - now
+        if (
+            sock is None or not request.proof.issued_ms <= now < window.dispatch_deadline_ms
+            or not 0 < remaining_ms <= oss_completion_budget_ms(request.call)
+        ):
             raise EdgeRefusal("managed OSS effect cutoff expired")
         previous_timeout = sock.gettimeout()
-        sock.settimeout(min(previous_timeout, remaining_ms / 1000) if previous_timeout is not None
-                        else remaining_ms / 1000)
+        # Only this same-channel effect may wait for the stock completion.
+        # The owner still has to prove retirement while holding its fence.
+        sock.settimeout(remaining_ms / 1000)
 
         def expire():
             # The stock HTTP call can make several reads. Revoke only this bound
@@ -705,12 +744,12 @@ class EdgeClient:
             except OSError:
                 pass
 
-        deadline = Timer(max(0, (request.deadline_ms - self.clock()) / 1000), expire)
+        deadline = Timer(max(0, (window.completion_deadline_ms - self.clock()) / 1000), expire)
         deadline.start()
         try:
             result = OssEffectResult.model_validate(self._tool(OSS_EFFECT, request))
             result.check_scope(request)
-            if self.clock() >= request.deadline_ms:
+            if self.clock() >= window.completion_deadline_ms:
                 raise EdgeRefusal("managed OSS effect result is late")
             return result
         finally:

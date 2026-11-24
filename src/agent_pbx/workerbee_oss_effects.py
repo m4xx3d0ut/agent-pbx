@@ -4,11 +4,11 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import re
-from typing import Callable, Mapping, Protocol
+from typing import Callable, Literal, Mapping, Protocol
 
 from .workerbee_managed_edge import (
-    EXEC, SESSION_START, EdgeRefusal, OssCall, OssEffectScope, OssExec,
-    OssExecResult, OssSessionResult, OssTool, OssToolResult, now_ms,
+    EXEC, SESSION_START, EdgeRefusal, OssCall, OssEffectScope, OssEffectWindow,
+    OssExec, OssExecResult, OssSessionResult, OssTool, OssToolResult, now_ms,
 )
 
 
@@ -50,6 +50,17 @@ class ResidentWorkload:
         return sha256(json.dumps(record, separators=(",", ":")).encode()).hexdigest()
 
 
+@dataclass(frozen=True, slots=True)
+class StockOssRetirement:
+    """Readback of the exact stock call and its owned helper/runtime work."""
+
+    nonce: str
+    scope: OssEffectScope
+    state: Literal["completed", "drained"]
+    observed_ms: int
+    witness_sha256: str
+
+
 class ReleasedOssOwner(Protocol):
     """Supplied by the named owner under the edge's existing upstream fence.
 
@@ -71,14 +82,24 @@ class ReleasedOssOwner(Protocol):
 
     def resident_workload(self, project: str, app: str, deadline_ms: int) -> ResidentWorkload: ...
 
-    def call_stock(self, tool: OssTool, arguments: dict, deadline_ms: int) -> Mapping:
-        """Run the exact WorkerBee 1.0.2 handler, within the deadline.
+    def require_stock_window(self, scope: OssEffectScope, window: OssEffectWindow) -> None:
+        """Refuse unless the live held owner can fit the window and its reserved teardown."""
+        ...
 
-        The isolated owner must retain custody through completion or abort
-        and reap, including subprocesses and any work sent to containerd.
-        Return the native method result, after validating the stock envelope.
-        Session Start may only operate within the exact private project scope.
-        A client-only timeout or a shared runtime does not qualify.
+    def call_stock(self, tool: OssTool, arguments: dict, window: OssEffectWindow) -> Mapping:
+        """Dispatch before the short cutoff while holding the existing owner fence.
+
+        Return the unwrapped MCP structuredContent stock envelope. Keep the
+        operation bound to window.nonce and enforce its completion deadline.
+        """
+        ...
+
+    def retire_stock(self, scope: OssEffectScope, window: OssEffectWindow) -> StockOssRetirement:
+        """Independently witness the same run's completion or abort and drain.
+
+        Called even on transport and stock-handler failure. Retain custody
+        through the bounded owner teardown if the completion deadline expires.
+        Check helper and containerd work, not just an SDK response or cancel.
         """
         ...
 
@@ -107,25 +128,60 @@ class ReleasedOssEffects:
             raise EdgeRefusal("managed OSS scope changed or expired")
 
     def prepare(self, scope: OssEffectScope, call: OssCall,
-                deadline_ms: int) -> Callable[[], OssToolResult]:
-        self._check_scope(scope, deadline_ms)
+                window: OssEffectWindow) -> Callable[[], OssToolResult | None]:
+        self._check_scope(scope, window.dispatch_deadline_ms)
         if call.tool not in self.tested:
             raise EdgeRefusal("managed OSS effect handler is unavailable")
+        self.owner.require_stock_window(scope, window)
         if isinstance(call, OssExec):
-            before = self.owner.resident_workload(scope.project, call.app, deadline_ms)
+            before = self.owner.resident_workload(scope.project, call.app, window.dispatch_deadline_ms)
             before.require(scope.project, call.app, self.owner.runtime_namespace(scope.project))
-            return lambda: self._exec(scope, call, before, deadline_ms)
+            return lambda: self._exec(scope, call, before, window)
         if self.owner.session_mode(scope.project) != "lazy":
             raise EdgeRefusal("managed OSS Session Start requires lazy project mode")
-        return lambda: self._session_start(scope, call.goal, deadline_ms)
+        return lambda: self._session_start(scope, call.goal, window)
 
-    def _session_start(self, scope: OssEffectScope, goal: str, deadline_ms: int) -> OssSessionResult:
-        self._check_scope(scope, deadline_ms)
+    def _call_stock(self, scope: OssEffectScope, tool: OssTool, arguments: dict,
+                    window: OssEffectWindow) -> tuple[Mapping, str] | None:
+        try:
+            self._check_scope(scope, window.dispatch_deadline_ms)
+        except EdgeRefusal:
+            return None
+        started_ms = self.clock()
+        if started_ms >= window.dispatch_deadline_ms:
+            return None
+        try:
+            envelope = self.owner.call_stock(tool, arguments, window)
+        finally:
+            retirement = self.owner.retire_stock(scope, window)
+        now = self.clock()
+        if (
+            not isinstance(retirement, StockOssRetirement)
+            or (retirement.nonce, retirement.scope, retirement.state) != (window.nonce, scope, "completed")
+            or not started_ms <= retirement.observed_ms <= now < window.completion_deadline_ms
+            or not re.fullmatch(r"[0-9a-f]{64}", retirement.witness_sha256)
+        ):
+            raise EdgeRefusal("managed OSS stock call lacks positive retirement")
+        if (
+            not isinstance(envelope, Mapping) or envelope.get("api_version") != "workerbee.mcp/v1"
+            or envelope.get("kind") != ("Exec" if tool == EXEC else "SessionStart")
+            or envelope.get("project") != scope.project
+        ):
+            raise EdgeRefusal("managed OSS stock envelope is unavailable or mismatched")
+        return envelope, retirement.witness_sha256
+
+    def _session_start(self, scope: OssEffectScope, goal: str, window: OssEffectWindow) -> OssSessionResult | None:
         if self.owner.session_mode(scope.project) != "lazy":
-            raise EdgeRefusal("managed OSS Session Start requires lazy project mode")
-        result = self.owner.call_stock(SESSION_START, {
+            return None
+        response = self._call_stock(scope, SESSION_START, {
             "cwd": scope.cwd, "goal": goal, "project": scope.project, "open_dashboard": False,
-        }, deadline_ms)
+        }, window)
+        if response is None:
+            return None
+        envelope, retirement_sha = response
+        result = envelope.get("data")
+        if envelope.get("ok") is not True or envelope.get("error") is not None or not isinstance(result, Mapping):
+            raise EdgeRefusal("managed OSS Session Start result is unknown")
         binding, status = result.get("source_binding"), result.get("project_status")
         if (
             result.get("project") != scope.project or result.get("cwd") != scope.cwd
@@ -142,28 +198,49 @@ class ReleasedOssEffects:
             raise EdgeRefusal("managed OSS session readback differs from the scoped checkout")
         if self.owner.session_mode(scope.project) != "lazy":
             raise EdgeRefusal("managed OSS Session Start changed project mode")
-        self._check_scope(scope, deadline_ms)
-        return OssSessionResult(running=status["running"])
+        self._check_scope(scope, window.completion_deadline_ms)
+        return OssSessionResult(running=status["running"], retirement_sha256=retirement_sha)
 
     def _exec(self, scope: OssEffectScope, call: OssExec, before: ResidentWorkload,
-              deadline_ms: int) -> OssExecResult:
-        self._check_scope(scope, deadline_ms)
+              window: OssEffectWindow) -> OssExecResult | None:
         expected_argv = [*before.exec_prefix, *call.command]
-        result = self.owner.call_stock(EXEC, {
+        response = self._call_stock(scope, EXEC, {
             "project": scope.project, "namespace": scope.project,
             "app": call.app, "command": list(call.command),
-        }, deadline_ms)
-        self._check_scope(scope, deadline_ms)
-        after = self.owner.resident_workload(scope.project, call.app, deadline_ms)
-        if before != after or (
-            result.get("source") != "containerd" or result.get("resolved_app") != call.app
-            or result.get("resolved_namespace") != scope.project
-            or result.get("cmd") != expected_argv
-            or type(result.get("returncode")) is not int or result["returncode"] != 0
-            or any(type(result.get(name)) is not str or len(result[name].encode()) > 2048
-                   for name in ("stdout", "stderr"))
+        }, window)
+        if response is None:
+            return None
+        envelope, retirement_sha = response
+        error = envelope.get("error")
+        if envelope.get("ok") is True and error is None:
+            result, successful = envelope.get("data"), True
+        elif (envelope.get("ok") is False and isinstance(error, Mapping)
+              and error.get("code") == "EXEC_COMMAND_FAILED" and error.get("retryable") is False):
+            result, successful = error.get("details"), False
+        else:
+            raise EdgeRefusal("managed OSS Exec has no confirmed command result")
+        self._check_scope(scope, window.completion_deadline_ms)
+        after = self.owner.resident_workload(scope.project, call.app, window.completion_deadline_ms)
+        if (
+            before != after or not isinstance(result, Mapping)
+            or result.get("source") != "containerd" or result.get("resolved_app") != call.app
+            or result.get("resolved_namespace") != scope.project or result.get("cmd") != expected_argv
+            or type(result.get("returncode")) is not int or (result["returncode"] == 0) != successful
+            or any(type(result.get(name)) is not str for name in ("stdout", "stderr"))
         ):
             raise EdgeRefusal("managed OSS Exec result lacks the same resident workload readback")
-        self._check_scope(scope, deadline_ms)
-        return OssExecResult(workload_sha256=before.digest(),
-                             stdout=result["stdout"], stderr=result["stderr"])
+        stdout, stdout_truncated = _bounded_output(result["stdout"])
+        stderr, stderr_truncated = _bounded_output(result["stderr"])
+        self._check_scope(scope, window.completion_deadline_ms)
+        return OssExecResult(
+            workload_sha256=before.digest(), retirement_sha256=retirement_sha,
+            returncode=result["returncode"], stdout=stdout, stderr=stderr,
+            output_truncated=stdout_truncated or stderr_truncated,
+        )
+
+
+def _bounded_output(text: str) -> tuple[str, bool]:
+    limit = 2048
+    # Bound the encoding work even if an in-process stock handler returns a large buffer.
+    head = text[:limit].encode("utf-8")
+    return head[:limit].decode("utf-8", errors="ignore"), len(text) > limit or len(head) > limit

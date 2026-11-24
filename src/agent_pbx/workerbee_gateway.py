@@ -1627,12 +1627,17 @@ class WorkerBeeGatewayProxy:
                 raise WorkerBeeGatewayError(
                     "WORKERBEE_EDGE_EFFECT_REFUSED", "The managed OSS peer refused before dispatch.",
                 )
-            data = result.result.model_dump(exclude={"tool"})
+            data = result.result.model_dump(exclude={"tool", "retirement_sha256"})
             data["project"] = current.project
             if name == SESSION_START:
                 data.update(cwd=result.scope.cwd, source_mode=WORKERBEE_SOURCE_NATIVE_DIRECT)
             else:
-                data.update(namespace=current.project, app=supplied["app"], returncode=0)
+                data.update(namespace=current.project, app=supplied["app"])
+                if result.result.returncode:
+                    return types.CallToolResult(content=[], isError=True, structuredContent={
+                        "ok": False, "data": data,
+                        "error": {"code": "EXEC_COMMAND_FAILED", "retryable": False},
+                    })
             return types.CallToolResult(content=[], structuredContent={"ok": True, "data": data})
         if name not in _MANAGED_READ_TOOLS or name not in current.allowed_tools:
             raise WorkerBeeGatewayError(

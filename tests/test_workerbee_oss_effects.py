@@ -15,9 +15,9 @@ from agent_pbx.workerbee_edge_composition import ManagedEdgePeer
 from agent_pbx.workerbee_managed_edge import (
     CAPABILITIES, EXEC, OSS_EFFECT, PROJECT_STATUS, SESSION_START, EdgeClient, EdgeObservation,
     EdgeProjectStatus, EdgeReadResult, EdgeRefusal, ManagedEdge, OssEffectRequest,
-    OssEffectScope, OssExec, now_ms,
+    OssEffectScope, OssExec, PROOF_TTL_MS, now_ms,
 )
-from agent_pbx.workerbee_oss_effects import ReleasedOssEffects, ResidentWorkload
+from agent_pbx.workerbee_oss_effects import ReleasedOssEffects, ResidentWorkload, StockOssRetirement
 from agent_pbx.workerbee_project_route import project_namespace
 from test_workerbee_project_cutover import A, B, Lab, apply, idle, preview, status
 from test_workerbee_project_routes import FixedPeerClient, digest
@@ -33,6 +33,8 @@ class StockFixture:
         self.scopes = {}
         self.tested = frozenset((SESSION_START, EXEC))
         self.calls = []
+        self.windows = []
+        self.retirements = []
         self.fault = None
         self.offset_ms = 0
         self.in_call = None
@@ -80,13 +82,22 @@ class StockFixture:
             self.fault != "unhealthy", prefix, container_id[:12],
         )
 
-    def call_stock(self, tool, arguments, deadline_ms):
-        assert self.clock() < deadline_ms
+    def require_stock_window(self, scope, window):
+        assert self.lock._is_owned() and self.clock() < window.dispatch_deadline_ms
+        assert self.scopes[scope.project_id] == scope
+        if self.fault == "owner-window":
+            raise EdgeRefusal("modeled owner teardown reserve unavailable")
+
+    def call_stock(self, tool, arguments, window):
+        assert self.clock() < window.dispatch_deadline_ms
         self.calls.append((tool, dict(arguments)))
+        self.windows.append(window)
         if self.in_call is not None:
             self.in_call()
+        kind = "Exec" if tool == EXEC else "SessionStart"
+        envelope = {"api_version": "workerbee.mcp/v1", "kind": kind, "project": arguments["project"]}
         if tool == SESSION_START:
-            return {
+            return dict(envelope, ok=True, error=None, data={
                 "project": arguments["project"], "cwd": arguments["cwd"], "browser_opened": False,
                 "explicit_project": True, "mode": "lazy", "git_root": arguments["cwd"],
                 "source_binding": {
@@ -96,16 +107,40 @@ class StockFixture:
                     "checkout": {"path_sha256": sha256(arguments["cwd"].encode()).hexdigest()},
                 },
                 "project_status": {"running": False},
-            }
-        workload = self.resident_workload(arguments["project"], arguments["app"], deadline_ms)
+            })
+        workload = self.resident_workload(arguments["project"], arguments["app"], window.completion_deadline_ms)
         if self.fault == "late":
-            self.offset_ms += 3_000
-        return {
+            self.offset_ms += window.completion_deadline_ms - self.clock() + 1
+        elif self.fault == "long":
+            self.offset_ms += 52_000
+        elif self.fault == "transport":
+            raise TimeoutError("modeled stock response lost")
+        nonzero = self.fault in {"nonzero", "nonzero-large", "nonzero-mismatch"}
+        result = {
             "source": "containerd", "resolved_app": arguments["app"],
             "resolved_namespace": arguments["namespace"],
             "cmd": [*workload.exec_prefix, *arguments["command"]],
-            "returncode": 0, "stdout": "fixture-marker", "stderr": "",
+            "returncode": 17 if nonzero else 0,
+            "stdout": "fixture-marker", "stderr": "fixture-error" if nonzero else "",
         }
+        if self.fault == "nonzero-large":
+            result.update(stdout="é" * 1200, stderr="a" * 2047 + "€")
+        if self.fault == "nonzero-mismatch":
+            result["cmd"] = ["different-helper"]
+        if nonzero:
+            return dict(envelope, ok=False, data={"agent_feedback": {}}, error={
+                "code": "EXEC_COMMAND_FAILED", "details": result, "retryable": False,
+            })
+        return dict(envelope, ok=True, data=result, error=None)
+
+    def retire_stock(self, scope, window):
+        assert self.lock._is_owned()
+        self.retirements.append((scope, window))
+        return StockOssRetirement(
+            nonce=digest("different run") if self.fault == "bad-retirement" else window.nonce,
+            scope=scope, state="drained" if self.fault in {"late", "transport"} else "completed",
+            observed_ms=self.clock(), witness_sha256=digest("measured independent retirement"),
+        )
 
 
 class WireClient(EdgeClient):
@@ -252,7 +287,7 @@ async def test_crossed_route_and_current_policy_held_before_stock(lab):
         idle(await status(client, lease_b, b.project), b.project)
 
 
-@pytest.mark.parametrize("fault", ["namespace", "unhealthy", "multiple", "scope-drift", "non-lazy"])
+@pytest.mark.parametrize("fault", ["namespace", "unhealthy", "multiple", "scope-drift", "non-lazy", "owner-window"])
 async def test_pre_dispatch_refusal_releases_project_reservation(lab, fault):
     fixture, owner, _ = lab
     async with fixture.serve() as (client, app):
@@ -268,12 +303,12 @@ async def test_pre_dispatch_refusal_releases_project_reservation(lab, fault):
         else:
             result = await call(client, lease, EXEC, app="marker", command=["/bin/echo"])
         assert result["isError"]
-        assert not owner.calls
+        assert not owner.calls and not owner.retirements
         service = app.state.workerbee_projects.by_id[A]
         assert service.cutover.posture()["admission"] == "open"
 
 
-@pytest.mark.parametrize("fault", ["task-replaced", "late"])
+@pytest.mark.parametrize("fault", ["task-replaced", "late", "nonzero-mismatch", "bad-retirement", "transport"])
 async def test_uncertain_effect_holds_only_A_across_restart(lab, fault):
     fixture, owner, responder = lab
     async with fixture.serve() as (client, app):
@@ -285,7 +320,7 @@ async def test_uncertain_effect_holds_only_A_across_restart(lab, fault):
         result = await call(client, lease_a, EXEC, app="marker", command=["/bin/echo"])
         assert result["isError"]
         assert responder._oss_scope_held(a) and not responder._oss_scope_held(b)
-        assert len(owner.calls) == 1
+        assert len(owner.calls) == len(owner.retirements) == 1
         assert app.state.workerbee_projects.by_id[A].cutover.posture()["admission"] == "recovery_required"
         idle(await status(client, lease_b, b.project), b.project)
     owner.fault = None
@@ -304,13 +339,19 @@ async def test_proof_is_same_channel_and_consumed_once(lab):
     with fixture.edge.oss.client() as first, fixture.edge.oss.client() as second:
         request = OssEffectRequest(
             proof=first.verify(owner.identity), scope=a,
-            call=OssExec(app="marker", command=["/bin/echo"]), deadline_ms=owner.clock() + 2000,
+            call=OssExec(app="marker", command=["/bin/echo"]), completion_deadline_ms=owner.clock() + 60_000,
         )
         with pytest.raises(EdgeRefusal, match="native proof channel"):
             second._tool(OSS_EFFECT, request)  # Peer independently rejects the wrong transport.
         assert first.oss_effect(request).outcome == "completed"
         with pytest.raises(EdgeRefusal, match="already used"):
             first.oss_effect(request)
+        stale = request.model_copy(update={"proof": second.verify(owner.identity)})
+        owner.offset_ms += PROOF_TTL_MS
+        with pytest.raises(EdgeRefusal, match="cutoff expired"):
+            second.oss_effect(stale)
+        with pytest.raises(EdgeRefusal, match="dispatch expired"):
+            second._tool(OSS_EFFECT, stale)
     assert len(owner.calls) == 1
     assert not responder._oss_scope_held(a)
 
@@ -361,7 +402,7 @@ def test_absolute_cutoff_revokes_only_the_effect_socket(lab):
             )
             request = OssEffectRequest(proof=proof, scope=scope,
                                        call=OssExec(app="marker", command=["/bin/echo"]),
-                                       deadline_ms=now_ms() + 80)
+                                       completion_deadline_ms=now_ms() + 80)
 
             def incomplete_reply(name, payload):
                 assert name == OSS_EFFECT and payload == request
@@ -374,5 +415,44 @@ def test_absolute_cutoff_revokes_only_the_effect_socket(lab):
             held_peer.sendall(b"x")
             with pytest.raises(EdgeRefusal, match="effect channel cutoff"):
                 client.oss_effect(request)
-            assert now_ms() >= request.deadline_ms - 1
+            assert now_ms() >= request.completion_deadline_ms - 1
             assert held_peer.recv(1) == b""
+
+
+@pytest.mark.parametrize("fault", ["nonzero", "nonzero-large"])
+async def test_confirmed_nonzero_settles_with_actual_exit_status(lab, fault):
+    fixture, owner, responder = lab
+    async with fixture.serve() as (client, app):
+        await register(client, app, fixture, "a")
+        scope, lease = await bind(client, owner, "a", fixture.sources["a"], A)
+        owner.fault = fault
+        result = await call(client, lease, EXEC, app="marker", command=["/bin/echo"])
+        payload = result["structuredContent"]
+        assert result["isError"] and payload["ok"] is False
+        assert payload["error"] == {"code": "EXEC_COMMAND_FAILED", "retryable": False}
+        data = payload["data"]
+        assert data["returncode"] == 17 and data["project"] == scope.project
+        if fault == "nonzero-large":
+            assert data["output_truncated"] is True
+            assert data["stdout"] == "é" * 1024 and data["stderr"] == "a" * 2047
+        else:
+            assert data["output_truncated"] is False
+            assert data["stdout"] == "fixture-marker" and data["stderr"] == "fixture-error"
+        assert len(owner.calls) == len(owner.retirements) == 1
+        assert not responder._oss_scope_held(scope)
+        assert app.state.workerbee_projects.by_id[A].cutover.posture()["admission"] == "open"
+
+
+async def test_exec_completes_after_proof_expiry_under_same_owner(lab):
+    fixture, owner, responder = lab
+    async with fixture.serve() as (client, app):
+        await register(client, app, fixture, "a")
+        scope, lease = await bind(client, owner, "a", fixture.sources["a"], A)
+        owner.fault = "long"
+        result = await call(client, lease, EXEC, app="marker", command=["/bin/echo"])
+        assert result["structuredContent"]["data"]["returncode"] == 0
+        window, = owner.windows
+        assert window.dispatch_deadline_ms < owner.clock() < window.completion_deadline_ms
+        assert owner.retirements == [(scope, window)]
+        assert not responder._oss_scope_held(scope)
+        assert app.state.workerbee_projects.by_id[A].cutover.posture()["admission"] == "open"
