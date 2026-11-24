@@ -22,13 +22,19 @@ from mcp.client.streamable_http import streamablehttp_client
 from mcp.server.fastmcp.server import StreamableHTTPASGIApp
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from pydantic import ValidationError
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .security import constant_time_equal, generate_token, hash_secret
+from .workerbee_access import WorkerBeeAccessPolicyError
 from .workerbee_cutover import WorkerBeeCutoverError, wait_workerbee_thread
 from .workerbee_edge_composition import ManagedEdgeWorkspaceService
-from .workerbee_managed_edge import CAPABILITIES, PROJECT_STATUS, EdgeReadResult, ReadOperation
+from .workerbee_managed_edge import (
+    CAPABILITIES, EXEC, PROJECT_STATUS, SESSION_START, EdgeReadResult, OssEffectScope,
+    OssExec, OssSessionStart, ReadOperation,
+)
+from .workerbee_profile import WorkerBeeProfileIntentError, resolve_workerbee_profile_intent
 from .workerbee_project_route import WorkerBeeProjectRoute
 from .workerbee_runtime import (
     WORKERBEE_WORKSPACE_DIRECT_HOST,
@@ -60,6 +66,7 @@ from .workerbee_modes import (
     WORKERBEE_PROFILE_OBSERVE,
     WORKERBEE_PROFILE_REVIEW,
     WORKERBEE_PROFILE_TRUSTED_WORKBENCH,
+    WORKERBEE_SOURCE_NATIVE_DIRECT,
     WORKERBEE_SOURCE_TRUSTED_DIRECT_BIND,
     WORKERBEE_TOOL_K1S_PROFILE_EVIDENCE,
     WorkerBeeModeError,
@@ -123,6 +130,8 @@ WORKERBEE_PROJECT_SCOPED_TOOLS = frozenset(
         WORKERBEE_TOOL_K1S_PROFILE_EVIDENCE,
     }
 )
+_MANAGED_READ_TOOLS = (CAPABILITIES, PROJECT_STATUS)
+_MANAGED_OSS_TOOLS = (SESSION_START, EXEC)
 _LEASE_ID = re.compile(r"^[a-f0-9]{32}$")
 _CURRENT_LEASE: ContextVar[WorkerBeeGatewayLease | None] = ContextVar(
     "agent_pbx_workerbee_gateway_lease", default=None
@@ -268,6 +277,7 @@ class WorkerBeeGatewayService:
         self.project_id = project_id
         self.project_route = project_route
         self.binding_scope = binding_scope
+        self.effect_access = None
         self._lease_lock = threading.RLock()
         self._mutation_lock = threading.Lock()
         self._active_mutations: dict[str, int] = {}
@@ -313,8 +323,13 @@ class WorkerBeeGatewayService:
         try:
             self.workspace_service.verify_runtime(binding, runtime)
             if isinstance(self.workspace_service, ManagedEdgeWorkspaceService):
-                observed = self.workspace_service.edge.read(runtime, operation="catalog")
-                allowed_tools = tuple(tool for tool in allowed_tools if tool in observed.tools)
+                scope = self._oss_effect_scope(
+                    route, binding, agent_id=agent_id, profile=selected_profile, working_subpath=".",
+                )
+                options = {"oss_scope": scope} if scope is not None else {}
+                observed = self.workspace_service.edge.read(runtime, operation="catalog", **options)
+                advertised = (*observed.tools, *observed.oss_effects)
+                allowed_tools = tuple(tool for tool in allowed_tools if tool in advertised)
                 if not allowed_tools:
                     raise WorkerBeeGatewayError(
                         "WORKERBEE_EDGE_TOOL_UNAVAILABLE",
@@ -729,6 +744,107 @@ class WorkerBeeGatewayService:
             supplied.setdefault("project", lease.project)
         return supplied
 
+    def _oss_effect_scope(self, route, binding, *, agent_id, profile, working_subpath):
+        workspace = self.workspace_service
+        if (
+            not isinstance(workspace, ManagedEdgeWorkspaceService) or self.effect_access is None
+            or route is None or route.runtime.backend != "oss"
+            or route.transport_identity_sha256 != workspace.edge.config.oss.server_sha256
+            or not workspace.edge.config.oss.scoped_oss_effects
+            or profile not in (WORKERBEE_PROFILE_LOCAL_DEPLOY, WORKERBEE_PROFILE_TRUSTED_WORKBENCH)
+            or binding.source_mode != WORKERBEE_SOURCE_NATIVE_DIRECT
+            or binding.source_root != binding.runtime_workspace_path
+        ):
+            return None
+        try:
+            access = self.effect_access.get_profile(agent_id, selected_backend="oss")
+            if (
+                access["effective_profile"] != profile or access["source_mode_constrained"]
+                or access["source_mode"] != WORKERBEE_SOURCE_NATIVE_DIRECT
+                or access["execution_lane"] != WORKERBEE_EXECUTION_INTERACTIVE
+            ):
+                return None
+            if profile == WORKERBEE_PROFILE_TRUSTED_WORKBENCH:
+                entity = self.effect_access.store.get_agent(agent_id)
+                if entity is None:
+                    return None
+                metadata = dict(entity.get("metadata") or {})
+                metadata["agent_type"] = entity["agent_type"]
+                intent = resolve_workerbee_profile_intent(agent_id, metadata)
+                if intent.profile != profile or intent.workspace_policy_digest != binding.path_domain.workspace_policy_digest:
+                    return None
+            root = Path(binding.source_root)
+            cwd = root / working_subpath
+            if not cwd.is_dir() or cwd.resolve(strict=True) != cwd:
+                return None
+            return OssEffectScope(
+                project_id=str(route.project_id), route_revision=route.revision,
+                project=route.runtime_project, binding_id=binding.binding_id,
+                path_domain_sha256=binding.path_domain.receipt_sha256,
+                checkout=str(root), cwd=str(cwd),
+            )
+        except (OSError, ValidationError, WorkerBeeAccessPolicyError, WorkerBeeProfileIntentError):
+            return None
+
+    def _lease_oss_effect_scope(self, lease, runtime, binding):
+        if not any(tool in lease.allowed_tools for tool in _MANAGED_OSS_TOOLS):
+            return None
+        return self._oss_effect_scope(
+            self._current_project_route(runtime, binding.project), binding,
+            agent_id=lease.agent_id, profile=lease.profile, working_subpath=lease.working_subpath,
+        )
+
+    def run_managed_oss_effect(self, lease, runtime, name, arguments):
+        unavailable = WorkerBeeGatewayError(
+            "WORKERBEE_EDGE_TOOL_UNAVAILABLE", "This managed OSS effect is unavailable for the current lease.",
+        )
+        with self._lease_lock:
+            current, binding = self.current_binding(lease.lease_id, reconcile_metadata=False)
+            if current != lease or name not in self._profile_surface(lease, [name]).effective_tools:
+                raise unavailable
+            scope = self._lease_oss_effect_scope(lease, runtime, binding)
+            if scope is None or name not in lease.allowed_tools:
+                raise unavailable
+            supplied = dict(arguments or {})
+            for key, value in (("project", scope.project), ("namespace", scope.project), ("cwd", scope.cwd)):
+                if key in supplied:
+                    if supplied[key] != value or (key == "namespace" and name != EXEC) or (
+                        key == "cwd" and name != SESSION_START
+                    ):
+                        raise WorkerBeeGatewayError(
+                            "WORKERBEE_PROJECT_SCOPE_MISMATCH", "Managed OSS effect is outside the lease scope.",
+                        )
+                    del supplied[key]
+            try:
+                if name == SESSION_START:
+                    if supplied.pop("open_dashboard", False) is not False or supplied.keys() - {"goal"}:
+                        raise ValueError
+                    call = OssSessionStart(goal=supplied.get("goal", "Agent PBX managed session"))
+                else:
+                    if supplied.keys() != {"app", "command"}:
+                        raise ValueError
+                    call = OssExec(app=supplied["app"], command=supplied["command"])
+            except (TypeError, ValueError):
+                raise WorkerBeeGatewayError(
+                    "WORKERBEE_EDGE_ARGUMENT_INVALID", "Managed OSS effect received unsupported arguments.",
+                ) from None
+
+            def validate_dispatch():
+                self.require_scope(lease.agent_id, lease.workspace_binding_id)
+                if (
+                    self.load(lease.lease_id) != lease
+                    or self.workspace_service.load(binding.binding_id) != binding
+                    or (lease.expires_at is not None and self.clock() >= lease.expires_at)
+                    or self._lease_oss_effect_scope(lease, runtime, binding) != scope
+                ):
+                    raise unavailable
+                self._validate_current_path_policy(lease, binding)
+                self.runtime_registry.cutover.authorize_oss_effect(scope, lease.lease_id)
+
+            return self.workspace_service.edge.oss_effect(
+                runtime, scope=scope, call=call, lease_id=lease.lease_id, before_dispatch=validate_dispatch,
+            )
+
     def read_managed_tool(
         self, lease: WorkerBeeGatewayLease, runtime: WorkerBeeRuntimeSelection,
         operation: ReadOperation, *, project: str | None = None,
@@ -749,10 +865,16 @@ class WorkerBeeGatewayService:
                 if lease.expires_at is not None and self.clock() >= lease.expires_at:
                     raise WorkerBeeCutoverError("WORKERBEE_GATEWAY_LEASE_EXPIRED", "WorkerBee gateway lease expired.")
                 self._validate_current_path_policy(lease, binding)
+                if scope is not None and self._lease_oss_effect_scope(lease, runtime, binding) != scope:
+                    raise WorkerBeeGatewayError(
+                        "WORKERBEE_EDGE_TOOL_UNAVAILABLE", "Managed OSS catalog scope changed before dispatch.",
+                    )
 
+            scope = self._lease_oss_effect_scope(lease, runtime, binding) if operation == "catalog" else None
+            options = {"oss_scope": scope} if scope is not None else {}
             return workspace.edge.read(
                 runtime, operation=operation, project=project, lease_id=lease.lease_id,
-                binding_id=lease.workspace_binding_id, before_dispatch=validate_dispatch,
+                binding_id=lease.workspace_binding_id, before_dispatch=validate_dispatch, **options,
             )
 
     def _profile_surface(
@@ -1472,11 +1594,10 @@ class WorkerBeeGatewayProxy:
             yield current, runtime, ticket
 
     def _managed_catalog(self, lease: WorkerBeeGatewayLease, tools: list[str]) -> tuple[str, ...]:
-        # The full requested profile remains visible. Managed edge publishes
-        # only its intentional narrow intersection, even for a broader lease.
+        # An old lease cannot gain permissions from a newly capable peer.
         surface = self.service._profile_surface(lease, tools)
         return tuple(
-            tool for tool in (CAPABILITIES, PROJECT_STATUS)
+            tool for tool in (*_MANAGED_READ_TOOLS, *_MANAGED_OSS_TOOLS)
             if tool in lease.allowed_tools and tool in surface.effective_tools
         )
 
@@ -1490,7 +1611,30 @@ class WorkerBeeGatewayProxy:
 
     async def _managed_call(self, current, runtime, name, arguments):
         supplied = dict(arguments or {})
-        if name not in (CAPABILITIES, PROJECT_STATUS) or name not in current.allowed_tools:
+        if name in _MANAGED_OSS_TOOLS:
+            if name not in current.allowed_tools:
+                raise WorkerBeeGatewayError(
+                    "WORKERBEE_EDGE_TOOL_UNAVAILABLE", "This managed OSS effect is unavailable for the current lease.",
+                )
+            try:
+                async with self.service.mutation(current, name):
+                    result = await wait_workerbee_thread(
+                        self.service.run_managed_oss_effect, current, runtime, name, supplied,
+                    )
+            except WorkerBeeCutoverError as exc:
+                raise WorkerBeeGatewayError(exc.code, str(exc)) from None
+            if result.outcome != "completed":
+                raise WorkerBeeGatewayError(
+                    "WORKERBEE_EDGE_EFFECT_REFUSED", "The managed OSS peer refused before dispatch.",
+                )
+            data = result.result.model_dump(exclude={"tool"})
+            data["project"] = current.project
+            if name == SESSION_START:
+                data.update(cwd=result.scope.cwd, source_mode=WORKERBEE_SOURCE_NATIVE_DIRECT)
+            else:
+                data.update(namespace=current.project, app=supplied["app"], returncode=0)
+            return types.CallToolResult(content=[], structuredContent={"ok": True, "data": data})
+        if name not in _MANAGED_READ_TOOLS or name not in current.allowed_tools:
             raise WorkerBeeGatewayError(
                 "WORKERBEE_EDGE_TOOL_UNAVAILABLE", "This tool is outside the reviewed managed read surface.",
             )
@@ -1512,8 +1656,11 @@ class WorkerBeeGatewayProxy:
             raise WorkerBeeGatewayError(
                 "WORKERBEE_EDGE_TOOL_UNAVAILABLE", "This tool is unavailable under the current WorkerBee profile.",
             )
-        result = await self._managed_read(current, runtime, name, project=project)
-        effective = self._managed_catalog(current, result.tools)
+        operation = "catalog" if name == CAPABILITIES and any(
+            tool in current.allowed_tools for tool in _MANAGED_OSS_TOOLS
+        ) else name
+        result = await self._managed_read(current, runtime, operation, project=project)
+        effective = self._managed_catalog(current, [*result.tools, *result.oss_effects])
         if name not in effective:
             raise WorkerBeeGatewayError(
                 "WORKERBEE_EDGE_TOOL_UNAVAILABLE", "The verified peer does not advertise this read tool.",
@@ -1521,7 +1668,8 @@ class WorkerBeeGatewayProxy:
         if name == CAPABILITIES:
             data = {
                 "mcp_tools": list(effective),
-                "surface": "managed-edge-read-only",
+                "surface": "managed-edge-scoped-oss" if any(tool in effective for tool in _MANAGED_OSS_TOOLS)
+                else "managed-edge-read-only",
                 "access_profile": current.profile,
                 "profile_complete": set(current.requested_tools).issubset(effective),
             }
@@ -1529,6 +1677,25 @@ class WorkerBeeGatewayProxy:
             assert result.status is not None
             data = result.status.model_dump()
         return types.CallToolResult(content=[], structuredContent={"ok": True, "data": data})
+
+    @staticmethod
+    def _managed_tool_schema(name, project):
+        properties = {"project": {"type": "string", "enum": [project]}}
+        required = []
+        if name == SESSION_START:
+            properties.update(goal={"type": "string", "maxLength": 512})
+        elif name == EXEC:
+            schema = OssExec.model_json_schema()["properties"]
+            properties.update(
+                app=schema["app"],
+                command=schema["command"],
+                namespace={"type": "string", "enum": [project]},
+            )
+            required = ["app", "command"]
+        elif name != PROJECT_STATUS:
+            properties = {}
+        return {"type": "object", "properties": properties, "additionalProperties": False,
+                **({"required": required} if required else {})}
 
     async def list_tools(self, lease: WorkerBeeGatewayLease) -> list[types.Tool]:
         lock = self._lease_locks.setdefault(lease.lease_id, asyncio.Lock())
@@ -1540,16 +1707,9 @@ class WorkerBeeGatewayProxy:
                     observed = await self._managed_read(current, runtime, "catalog")
                     return [
                         types.Tool(
-                            name=name, inputSchema={
-                                "type": "object",
-                                "properties": (
-                                    {"project": {"type": "string", "enum": [current.project]}}
-                                    if name == PROJECT_STATUS else {}
-                                ),
-                                "additionalProperties": False,
-                            },
+                            name=name, inputSchema=self._managed_tool_schema(name, current.project),
                         )
-                        for name in self._managed_catalog(current, observed.tools)
+                        for name in self._managed_catalog(current, [*observed.tools, *observed.oss_effects])
                     ]
                 transport = {"httpx_client_factory": pinned_workerbee_http_client} if ticket else {}
                 async with streamablehttp_client(runtime.endpoint, **transport) as (read, write, _):

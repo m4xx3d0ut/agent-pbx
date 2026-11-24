@@ -110,6 +110,29 @@ class WorkerBeeProjectCutover(WorkerBeeCutover):
         with self._connection() as db:
             return self._snapshot(db)
 
+    def authorize_oss_effect(self, scope, lease_id: str) -> None:
+        """Fence one dispatch against the durable route and its pinned admission."""
+        ticket = self.current_operation()
+        with self._condition, self._connection() as db:
+            state, route = self._snapshot(db)
+            if (
+                not self._serving or state["gate"] not in {"open", "draining"}
+                or route is None or ticket is None or ticket.closed or ticket.uncertain
+                or ticket.kind != "gateway_call" or route.runtime.backend != "oss"
+                or (str(route.project_id), route.revision, route.runtime_project, str(self.source_root))
+                != (scope.project_id, scope.route_revision, scope.project, scope.checkout)
+                or (ticket.runtime, ticket.transport_identity, ticket.lease_id, ticket.binding_id)
+                != (route.runtime, route.transport_identity_sha256, lease_id, scope.binding_id)
+            ):
+                raise _refuse("The admitted project effect no longer matches its committed route.")
+            row = db.execute(
+                "SELECT identity FROM admitted WHERE operation_id=? AND epoch=?",
+                (ticket.operation_id, self._epoch),
+            ).fetchone()
+            if row is None or json.loads(row["identity"]).get("path_domain_receipt_sha256") != scope.path_domain_sha256:
+                raise _refuse("The admitted project effect lost its durable checkout pin.")
+            ticket.dispatch()
+
     def observe(self, provenance, *, reason):
         raise _refuse("Discovery cannot publish a project route.")
 

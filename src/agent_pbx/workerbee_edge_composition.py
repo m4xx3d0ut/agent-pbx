@@ -17,6 +17,11 @@ from .workerbee_managed_edge import (
     EdgeObservation,
     EdgeReadRequest,
     EdgeReadResult,
+    OSS_EFFECT_BUDGET_MS,
+    OssCall,
+    OssEffectRequest,
+    OssEffectResult,
+    OssEffectScope,
     ReadOperation,
     RestoreRequest,
     RestoreReview,
@@ -46,6 +51,7 @@ class ManagedEdgePeer:
     ca: Path
     cert: Path
     key: Path
+    scoped_oss_effects: bool = False
 
     def client(self) -> EdgeClient:
         return EdgeClient(
@@ -68,6 +74,8 @@ class ManagedEdgeConfig:
                     raise ValueError
                 if (
                     peer.identity.backend != backend
+                    or type(peer.scoped_oss_effects) is not bool
+                    or (peer.scoped_oss_effects and backend != "oss")
                     or (peer.identity.posture == "native") != (backend == "oss")
                     or len(peer.server_sha256) != 64
                     or bytes.fromhex(peer.server_sha256).hex() != peer.server_sha256
@@ -217,6 +225,7 @@ class ManagedEdgeAdapter:
         self, runtime: WorkerBeeRuntimeSelection, *, operation: ReadOperation,
         project: str | None = None, lease_id: str = "", binding_id: str = "",
         before_dispatch: Callable[[], None] | None = None,
+        oss_scope: OssEffectScope | None = None,
     ) -> EdgeReadResult:
         ticket = self.require_operation(runtime)
         if (lease_id or binding_id) and (ticket.lease_id, ticket.binding_id) != (lease_id, binding_id):
@@ -224,12 +233,14 @@ class ManagedEdgeAdapter:
         if not (lease_id and binding_id) and operation != "catalog":
             raise _error("ADMISSION_REQUIRED", "Managed WorkerBee tool reads require a current lease.")
         peer = self._peer(runtime.backend)
+        if oss_scope is not None and (not peer.scoped_oss_effects or operation != "catalog"):
+            raise _error("ADMISSION_REQUIRED", "Scoped OSS catalog is outside this peer admission.")
         try:
             with peer.client() as client:
                 proof = client.verify(self._expected(peer, runtime.generation))
                 if runtime_fingerprint(self._runtime(peer, proof.observation.identity)) != runtime.fingerprint:
                     raise _error("DRIFT", "Managed WorkerBee observation differs from the admitted runtime.")
-                request = EdgeReadRequest(proof=proof, operation=operation, project=project)
+                request = EdgeReadRequest(proof=proof, operation=operation, project=project, oss_scope=oss_scope)
                 if before_dispatch is not None:
                     before_dispatch()
                 return client.read(request)
@@ -237,6 +248,40 @@ class ManagedEdgeAdapter:
             raise
         except (HTTPException, OSError, RuntimeError, ValueError):
             raise _error("DRIFT", "Managed WorkerBee peer or read evidence failed verification.") from None
+
+    def oss_effect(
+        self, runtime: WorkerBeeRuntimeSelection, *, scope: OssEffectScope, call: OssCall,
+        lease_id: str, before_dispatch: Callable[[], None],
+    ) -> OssEffectResult:
+        ticket = self.require_operation(runtime)
+        peer = self._peer(runtime.backend)
+        if (
+            runtime.backend != "oss" or not peer.scoped_oss_effects
+            or ticket.kind != "gateway_call" or ticket.lease_id != lease_id
+            or ticket.binding_id != scope.binding_id or ticket.transport_identity != peer.server_sha256
+        ):
+            raise _error("ADMISSION_REQUIRED", "Managed OSS effects require the exact scoped reservation.")
+        try:
+            with peer.client() as client:
+                proof = client.verify(self._expected(peer, runtime.generation))
+                if runtime_fingerprint(self._runtime(peer, proof.observation.identity)) != runtime.fingerprint:
+                    raise _error("DRIFT", "Managed OSS peer differs from the admitted runtime.")
+                deadline_ms = min(proof.expires_ms, client.clock() + OSS_EFFECT_BUDGET_MS)
+                if client.clock() >= deadline_ms:
+                    raise _error("DRIFT", "Managed OSS proof expired before dispatch.")
+                request = OssEffectRequest(proof=proof, scope=scope, call=call, deadline_ms=deadline_ms)
+                before_dispatch()
+                if not ticket.uncertain:
+                    raise _error("ADMISSION_REQUIRED", "Project owner did not authorize OSS dispatch.")
+                result = client.oss_effect(request)
+                ticket.terminal()
+                return result
+        except WorkerBeeCutoverError:
+            raise
+        except (HTTPException, OSError, RuntimeError, ValueError):
+            if ticket.uncertain:
+                raise _error("EFFECT_RECOVERY", "Managed OSS effect outcome requires recovery.") from None
+            raise _error("DRIFT", "Managed OSS peer or proof failed verification.") from None
 
     def stage(self, runtime: WorkerBeeRuntimeSelection, *, binding: str, source: str) -> str:
         ticket = self.require_operation(runtime)

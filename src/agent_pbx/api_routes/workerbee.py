@@ -55,6 +55,10 @@ def register_workerbee_routes(
     call_workerbee_mcp_tool: Any,
 ) -> None:
     register_workerbee_switch_routes(app, workerbee_application)
+    projects = getattr(app.state, "workerbee_projects", None)
+    if projects is not None:
+        for scoped in projects.by_id.values():
+            scoped.gateway.effect_access = app.state.workerbee_access_policy
     admitted = workerbee_admission(workerbee_application)
 
     async def workerbee_controlled_run_preflight(

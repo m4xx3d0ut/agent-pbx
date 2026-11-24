@@ -32,6 +32,7 @@ class _PeerFile(EdgeRecord):
     ca_file: PathString
     cert_file: PathString
     key_file: PathString
+    scoped_oss_effects: bool = False
 
     def resolve(self) -> ManagedEdgePeer:
         ca, cert, key = (
@@ -45,7 +46,10 @@ class _PeerFile(EdgeRecord):
         certificate = ssl.PEM_cert_to_DER_cert(raw_certificate.decode("ascii"))
         if sha256(certificate).hexdigest() != self.server_sha256:
             raise ValueError
-        return ManagedEdgePeer(self.endpoint, self.identity, self.server_sha256, ca, cert, key)
+        return ManagedEdgePeer(
+            self.endpoint, self.identity, self.server_sha256, ca, cert, key,
+            scoped_oss_effects=self.scoped_oss_effects,
+        )
 
 
 class _ProjectFile(EdgeRecord):

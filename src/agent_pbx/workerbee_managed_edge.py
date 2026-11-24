@@ -7,17 +7,19 @@ from http.client import HTTPSConnection
 from ipaddress import ip_address
 import json
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Callable, ContextManager, Literal, Protocol
 import os
 import secrets
+import socket
 import sqlite3
 import ssl
 import stat
+from threading import Timer
 import time
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 
 SCHEMA = "agent-pbx.workerbee-managed-edge/v1"
@@ -25,6 +27,10 @@ VERIFY = "workerbee_edge_v1_verify"
 STAGE = "workerbee_edge_v1_workspace_stage"
 RESTORE = "workerbee_edge_v1_restore"
 READ = "workerbee_edge_v1_read"
+OSS_EFFECT = "workerbee_edge_v1_oss_effect"
+SESSION_START = "workerbee_v1_session_start"
+EXEC = "workerbee_v1_exec"
+OSS_EFFECT_BUDGET_MS = 2_500
 CAPABILITIES = "workerbee_v1_capabilities"
 PROJECT_STATUS = "workerbee_v1_project_status"
 PROOF_TTL_MS = 15_000
@@ -113,10 +119,113 @@ ReadOperation = Literal["catalog", CAPABILITIES, PROJECT_STATUS]
 ProjectName = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
 
 
+OssTool = Literal[SESSION_START, EXEC]
+BoundPath = Annotated[str, Field(min_length=2, max_length=4096)]
+AppName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
+ProjectId = Annotated[str, Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")]
+
+
+class OssEffectScope(EdgeRecord):
+    project_id: ProjectId
+    route_revision: Annotated[int, Field(ge=1, lt=2**63 - 1)]
+    project: ProjectName
+    binding_id: Annotated[str, Field(pattern=r"^wb-[0-9a-f]{32}$")]
+    path_domain_sha256: Digest
+    checkout: BoundPath
+    cwd: BoundPath
+
+    @model_validator(mode="after")
+    def check_coordinates(self):
+        checkout, cwd = PurePosixPath(self.checkout), PurePosixPath(self.cwd)
+        if (
+            self.project != "pbx-" + self.project_id.replace("-", "")
+            or not checkout.is_absolute() or checkout.anchor != "/"
+            or checkout.as_posix() != self.checkout or cwd.as_posix() != self.cwd
+            or ".." in cwd.parts or not cwd.is_relative_to(checkout)
+            or any(ord(char) < 32 or ord(char) == 127 for char in self.checkout + self.cwd)
+        ):
+            raise ValueError("invalid native project and checkout scope")
+        return self
+
+
+class OssSessionStart(EdgeRecord):
+    tool: Literal[SESSION_START] = SESSION_START
+    goal: Annotated[str, Field(min_length=1, max_length=512)]
+
+
+class OssExec(EdgeRecord):
+    tool: Literal[EXEC] = EXEC
+    app: AppName
+    command: Annotated[list[Annotated[str, Field(max_length=512)]], Field(min_length=1, max_length=16)]
+
+    @model_validator(mode="after")
+    def check_command(self):
+        if (not self.command[0] or self.command[0].startswith("-")
+                or any("\x00" in arg for arg in self.command)
+                or sum(len(arg.encode("utf-8")) for arg in self.command) > 4096):
+            raise ValueError("invalid in-workload command")
+        return self
+
+
+OssCall = Annotated[OssSessionStart | OssExec, Field(discriminator="tool")]
+
+
+class OssEffectRequest(EdgeRecord):
+    proof: EdgeProof
+    scope: OssEffectScope
+    call: OssCall
+    deadline_ms: Annotated[int, Field(ge=1)]
+
+
+class OssSessionResult(EdgeRecord):
+    tool: Literal[SESSION_START] = SESSION_START
+    running: bool
+
+
+class OssExecResult(EdgeRecord):
+    tool: Literal[EXEC] = EXEC
+    workload_sha256: Digest
+    stdout: Annotated[str, Field(max_length=2048)]
+    stderr: Annotated[str, Field(max_length=2048)]
+
+
+OssToolResult = Annotated[OssSessionResult | OssExecResult, Field(discriminator="tool")]
+
+
+class OssEffectResult(EdgeRecord):
+    nonce: Digest
+    identity: EdgeIdentity
+    scope: OssEffectScope
+    outcome: Literal["completed", "refused"]
+    result: OssToolResult | None = None
+
+    def check_scope(self, request: OssEffectRequest) -> None:
+        if (
+            (self.nonce, self.identity, self.scope)
+            != (request.proof.nonce, request.proof.observation.identity, request.scope)
+            or (self.outcome == "completed") != (self.result is not None)
+            or (self.result is not None and self.result.tool != request.call.tool)
+        ):
+            raise EdgeRefusal("managed OSS effect receipt mismatch")
+
+
+class OssEffectHandlers(Protocol):
+    """The peer supplies handlers under the same exclusive upstream writer fence."""
+
+    def catalog(self, scope: OssEffectScope) -> tuple[OssTool, ...]: ...
+
+    def prepare(
+        self, scope: OssEffectScope, call: OssCall, deadline_ms: int,
+    ) -> Callable[[], OssToolResult]:
+        """Read and pin scope/workload before journal intent. Returned action executes once."""
+        ...
+
+
 class EdgeReadRequest(EdgeRecord):
     proof: EdgeProof
     operation: ReadOperation
     project: ProjectName | None = None
+    oss_scope: OssEffectScope | None = None
 
 
 class EdgeProjectStatus(EdgeRecord):
@@ -127,10 +236,13 @@ class EdgeProjectStatus(EdgeRecord):
 class EdgeReadResult(EdgeRecord):
     tools: Annotated[list[ReadTool], Field(max_length=2)]
     status: EdgeProjectStatus | None = None
+    oss_effects: Annotated[list[OssTool], Field(max_length=2)] = Field(default_factory=list)
 
     def check_scope(self, request: EdgeReadRequest) -> None:
-        if len(self.tools) != len(set(self.tools)):
+        if len(self.tools) != len(set(self.tools)) or len(self.oss_effects) != len(set(self.oss_effects)):
             raise EdgeRefusal("managed edge read catalog has duplicate entries")
+        if self.oss_effects and (request.oss_scope is None or request.operation != "catalog"):
+            raise EdgeRefusal("managed edge received unsolicited effect capabilities")
         expects_status = request.operation == PROJECT_STATUS and PROJECT_STATUS in self.tools
         if expects_status:
             if self.status is None or self.status.project != request.project:
@@ -215,6 +327,10 @@ class ManagedEdge:
                 "CREATE TABLE IF NOT EXISTS proofs (nonce TEXT PRIMARY KEY, proof TEXT NOT NULL, "
                 "expires INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('issued','intent','done')))"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS oss_effect_intents ("
+                "project_id TEXT PRIMARY KEY, nonce TEXT NOT NULL, request_sha256 TEXT NOT NULL)"
+            )
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=2)
@@ -240,11 +356,20 @@ class ManagedEdge:
             if name == READ:
                 request = EdgeReadRequest.model_validate(arguments)
                 try:
-                    return self._read(request, channel).model_dump()
+                    result = self._read(request, channel)
+                    return result.model_dump(exclude=None if result.oss_effects else {"oss_effects"})
                 except EdgeRefusal:
                     raise
                 except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
                     raise EdgeRefusal("managed edge read failed verification") from None
+            if name == OSS_EFFECT:
+                request = OssEffectRequest.model_validate(arguments)
+                try:
+                    return self._oss_effect(request, channel).model_dump()
+                except EdgeRefusal:
+                    raise
+                except (AttributeError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError):
+                    raise EdgeRefusal("managed OSS effect failed verification") from None
             if name == STAGE:
                 effect = StageRequest.model_validate(arguments)
             elif name == RESTORE:
@@ -297,7 +422,10 @@ class ManagedEdge:
         proof = request.proof
         if proof.channel_sha256 != channel or proof.peer_sha256 != self.server_sha256:
             raise EdgeRefusal("managed edge proof channel mismatch")
-        if (request.project is not None) != (request.operation == PROJECT_STATUS):
+        if (request.project is not None) != (request.operation == PROJECT_STATUS) or (
+            request.oss_scope is not None and (request.operation != "catalog"
+                                               or proof.observation.identity.backend != "oss")
+        ):
             raise EdgeRefusal("managed edge read scope mismatch")
         with self.upstream() as upstream:
             if upstream.observe() != proof.observation:
@@ -312,10 +440,82 @@ class ManagedEdge:
             status = None
             if request.project is not None and PROJECT_STATUS in catalog.tools:
                 status = upstream.project_status(request.project)
-            result = EdgeReadResult(tools=catalog.tools, status=status)
+            effects = []
+            if request.oss_scope is not None:
+                handlers = getattr(upstream, "oss_effects", None)
+                if handlers is not None and not self._oss_scope_held(request.oss_scope):
+                    effects = list(handlers.catalog(request.oss_scope))
+            result = EdgeReadResult(tools=catalog.tools, status=status, oss_effects=effects)
             result.check_scope(request)
             if upstream.observe() != proof.observation:
                 raise EdgeRefusal("managed edge observation changed during the read")
+            return result
+
+    def _oss_scope_held(self, scope: OssEffectScope) -> bool:
+        with closing(self._connect()) as db:
+            return db.execute(
+                "SELECT 1 FROM oss_effect_intents WHERE project_id=?", (scope.project_id,),
+            ).fetchone() is not None
+
+    def _oss_effect(self, request: OssEffectRequest, channel: str) -> OssEffectResult:
+        proof = request.proof
+        identity = proof.observation.identity
+        if (identity.backend != "oss" or identity.posture != "native"
+                or proof.channel_sha256 != channel or proof.peer_sha256 != self.server_sha256):
+            raise EdgeRefusal("managed OSS effect requires the native proof channel")
+        if request.deadline_ms > min(proof.expires_ms, self.clock() + OSS_EFFECT_BUDGET_MS):
+            raise EdgeRefusal("managed OSS effect cutoff differs from the admitted budget")
+        scope = request.scope
+        receipt = {"nonce": proof.nonce, "identity": identity, "scope": scope}
+        with self.upstream() as upstream:
+            if upstream.observe() != proof.observation:
+                raise EdgeRefusal("managed edge observed upstream or inventory changed")
+            if self._oss_scope_held(scope):
+                raise EdgeRefusal("managed OSS project requires effect recovery")
+            handlers = getattr(upstream, "oss_effects", None)
+            try:
+                if (self.clock() >= request.deadline_ms or handlers is None
+                        or request.call.tool not in handlers.catalog(scope)):
+                    raise EdgeRefusal("managed OSS effect is unavailable for this scope")
+                action = handlers.prepare(scope, request.call, request.deadline_ms)
+            except EdgeRefusal:
+                self._consume(proof, effect=False)
+                return OssEffectResult(**receipt, outcome="refused")
+            # Consume the proof and retain the scoped intent in the same transaction.
+            # The intent is independent of expiring proofs and holds only this project.
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                self._require_open(db)
+                if not proof.issued_ms <= self.clock() < min(proof.expires_ms, request.deadline_ms):
+                    raise EdgeRefusal("managed OSS effect dispatch expired")
+                changed = db.execute(
+                    "UPDATE proofs SET state='done' WHERE nonce=? AND proof=? AND state='issued'",
+                    (proof.nonce, proof.model_dump_json()),
+                ).rowcount
+                if changed != 1:
+                    raise EdgeRefusal("managed edge proof already used or unknown")
+                try:
+                    db.execute(
+                        "INSERT INTO oss_effect_intents VALUES (?, ?, ?)",
+                        (scope.project_id, proof.nonce, sha256(request.model_dump_json().encode()).hexdigest()),
+                    )
+                except sqlite3.IntegrityError:
+                    raise EdgeRefusal("managed OSS project requires effect recovery") from None
+
+            # A lost response or exception after this boundary never retries the effect.
+            if self.clock() >= request.deadline_ms:
+                raise EdgeRefusal("managed OSS effect dispatch expired after intent")
+            result = OssEffectResult(**receipt, outcome="completed", result=action())
+            result.check_scope(request)
+            if upstream.observe().identity != identity or self.clock() >= request.deadline_ms:
+                raise EdgeRefusal("managed OSS effect result is late or the owner changed")
+            with closing(self._connect()) as db, db:
+                changed = db.execute(
+                    "DELETE FROM oss_effect_intents WHERE project_id=? AND nonce=?",
+                    (scope.project_id, proof.nonce),
+                ).rowcount
+                if changed != 1:
+                    raise EdgeRefusal("managed OSS effect intent changed")
             return result
 
     def _effect(self, request: StageRequest | RestoreRequest, channel: str) -> EffectResult:
@@ -457,7 +657,9 @@ class EdgeClient:
         return result["result"]
 
     def _tool(self, name: str, payload: EdgeRecord) -> dict[str, Any]:
-        result = self._rpc("tools/call", {"name": name, "arguments": payload.model_dump()})
+        # Keep the original read wire shape unless the peer is explicitly opted in.
+        exclude = {"oss_scope"} if isinstance(payload, EdgeReadRequest) and payload.oss_scope is None else None
+        result = self._rpc("tools/call", {"name": name, "arguments": payload.model_dump(exclude=exclude)})
         content = result.get("structuredContent")
         if not isinstance(content, dict):
             raise EdgeRefusal("managed edge structured receipt unavailable")
@@ -484,6 +686,37 @@ class EdgeClient:
         result = EdgeReadResult.model_validate(self._tool(READ, request))
         result.check_scope(request)
         return result
+
+    def oss_effect(self, request: OssEffectRequest) -> OssEffectResult:
+        self._require_proof_channel(request.proof)
+        sock = self.connection.sock
+        remaining_ms = request.deadline_ms - self.clock()
+        if sock is None or not 0 < remaining_ms <= OSS_EFFECT_BUDGET_MS:
+            raise EdgeRefusal("managed OSS effect cutoff expired")
+        previous_timeout = sock.gettimeout()
+        sock.settimeout(min(previous_timeout, remaining_ms / 1000) if previous_timeout is not None
+                        else remaining_ms / 1000)
+
+        def expire():
+            # The stock HTTP call can make several reads. Revoke only this bound
+            # connection at the absolute cutoff, even if a partial reply arrives.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        deadline = Timer(max(0, (request.deadline_ms - self.clock()) / 1000), expire)
+        deadline.start()
+        try:
+            result = OssEffectResult.model_validate(self._tool(OSS_EFFECT, request))
+            result.check_scope(request)
+            if self.clock() >= request.deadline_ms:
+                raise EdgeRefusal("managed OSS effect result is late")
+            return result
+        finally:
+            deadline.cancel()
+            deadline.join()
+            sock.settimeout(previous_timeout)
 
     def stage(self, request: StageRequest) -> EffectResult:
         self._require_proof_channel(request.proof)
