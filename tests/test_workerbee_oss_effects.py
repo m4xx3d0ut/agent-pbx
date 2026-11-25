@@ -238,7 +238,22 @@ async def catalog(client, lease):
     return {t["name"] for t in expect(await gateway(client, lease))["result"]["tools"]}
 
 
-async def test_allowed_calls_advertisement_and_existing_lease(lab):
+@pytest.mark.parametrize("close_after_effect", [False, True])
+async def test_allowed_calls_advertisement_and_existing_lease(lab, monkeypatch, close_after_effect):
+    if close_after_effect:
+        rpc = WireClient._rpc
+
+        def close_after_reply(client, method, params, **kwargs):
+            result = rpc(client, method, params, **kwargs)
+            if params["name"] == OSS_EFFECT:
+                def closed(_):
+                    raise OSError("effect connection closed after reply")
+
+                client.connection.sock.settimeout = closed
+                client.connection.sock = None
+            return result
+
+        monkeypatch.setattr(WireClient, "_rpc", close_after_reply)
     fixture, owner, _ = lab
     async with fixture.serve() as (client, app):
         await register(client, app, fixture, "a")

@@ -19,6 +19,7 @@ from test_workerbee_edge_composition import (
     PreparedPeer, gateway, handled, issue, names, refused_tool, register, tool_data,
 )
 from test_workerbee_edge_composition import edge_ca, qualified  # noqa: F401 - fixture dependencies
+from test_workerbee_managed_edge import MCPHandler
 
 BUILD = "workerbee_v1_image_build"
 DEPLOY = "workerbee_v1_manifest_deploy_local"
@@ -102,9 +103,11 @@ class NativeHandlers:
         return execute
 
 
+@pytest.mark.parametrize("close_after_effect", [False, True])
 def test_native_project_tools_follow_the_selected_peer_in_both_directions(
-    tmp_path, qualified, monkeypatch,
+    tmp_path, qualified, monkeypatch, close_after_effect,
 ):
+    monkeypatch.setattr(MCPHandler, "close_after_native_effect", close_after_effect)
     peer_owner, edge, checkout = qualified
     native = NativeOwner()
     native.attach(monkeypatch)

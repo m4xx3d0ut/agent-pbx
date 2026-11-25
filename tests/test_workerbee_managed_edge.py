@@ -21,6 +21,7 @@ from agent_pbx.api import create_app
 from agent_pbx.config import ServerConfig
 from agent_pbx.workerbee_managed_edge import (
     MCP_VERSION,
+    PROJECT_TOOLS,
     PROOF_TTL_MS,
     EdgeClient,
     EdgeIdentity,
@@ -185,6 +186,7 @@ class DisposableUpstream:
 
 class MCPHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    close_after_native_effect = False
 
     def log_message(self, *args):
         pass
@@ -215,6 +217,14 @@ class MCPHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if (
+            self.close_after_native_effect
+            and method == "tools/call"
+            and params["name"] == PROJECT_TOOLS
+            and params["arguments"]["tool"] is not None
+        ):
+            self.close_connection = True
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 

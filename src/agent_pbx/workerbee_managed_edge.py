@@ -994,7 +994,9 @@ class EdgeClient:
         finally:
             deadline.cancel()
             deadline.join()
-            sock.settimeout(previous_timeout)
+            # A valid terminal response may close the proof-bound connection.
+            if self.connection.sock is sock:
+                sock.settimeout(previous_timeout)
 
     def oss_effect(self, request: OssEffectRequest) -> OssEffectResult:
         self._require_proof_channel(request.proof)
@@ -1032,7 +1034,8 @@ class EdgeClient:
         finally:
             deadline.cancel()
             deadline.join()
-            sock.settimeout(previous_timeout)
+            if self.connection.sock is sock:
+                sock.settimeout(previous_timeout)
 
     def stage(self, request: StageRequest) -> EffectResult:
         self._require_proof_channel(request.proof)
