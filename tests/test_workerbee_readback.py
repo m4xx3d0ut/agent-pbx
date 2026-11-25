@@ -71,6 +71,7 @@ async def test_tui_held_readback_and_stale_preview_send_zero_mutation_requests()
     async with httpx.AsyncClient(transport=httpx.MockTransport(route), base_url="http://fixture") as client:
         host = SimpleNamespace(
             api_client=lambda: client, token=None, selected_agent_id=None,
+            agent_selection_generation=0,
             workerbee_status_by_agent={"old": {}}, workerbee_project_visibility=object(),
             query_one_or_none=lambda *_: rendered, notify=lambda msg, **_: notices.append(msg),
         )
@@ -115,7 +116,10 @@ async def test_tui_recovered_rollback_uses_current_publication_evidence():
         })
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(route), base_url="http://fixture") as client:
-        host = SimpleNamespace(api_client=lambda: client, token=None, push_screen=shown.append)
+        host = SimpleNamespace(
+            api_client=lambda: client, token=None, push_screen=shown.append,
+            selected_agent_id=None, agent_selection_generation=0,
+        )
         selector = WorkerBeeSelectorController(host)
         await selector.preview_workerbee_switch_rollback()
     assert calls == [("GET", "/v1/workerbee/switch")]
