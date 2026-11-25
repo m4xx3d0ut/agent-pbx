@@ -348,6 +348,23 @@ class WorkerBeeSelectorController(TUIController[Any]):
             return
         try:
             focus = await self._confirm_project_review(transaction, "rebind")
+            response = await self.api_client().get(
+                "/v1/agents",
+                params={"include_hidden": "true"} if self.show_hidden_agents else None,
+                headers=auth_headers(self.token),
+                timeout=15,
+            )
+            response.raise_for_status()
+            agent = next(
+                (row for row in response.json() if row.get("agent_id") == focus.agent_id),
+                None,
+            )
+            self._require_focus(focus.agent_id, focus.selection_generation)
+            if agent is None or not isinstance(agent.get("metadata"), dict):
+                raise ValueError(
+                    "The current Agent details are unavailable. Refresh and open a fresh review."
+                )
+            self.agents[focus.agent_id] = agent
             token = _project_rebind.set(focus)
             try:
                 restarted = await self.restart_tmux_codex_session(focus.agent_id)

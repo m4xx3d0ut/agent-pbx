@@ -625,6 +625,42 @@ def test_tui_v2_event_envelope_applies_snapshot_and_new_events() -> None:
     assert handled == [3, 4]
 
 
+def test_local_controller_snapshot_preserves_authorized_agent_details() -> None:
+    app = AgentPBXTUI(server="http://127.0.0.1:8765", token="test")
+    app.tmux_local_direct_context = True
+    app.remote_client_state_ready = True
+    app.remote_client_role = "controller"
+    app.remote_client_can_load_agent_details = True
+    app.render_agents = lambda: None
+    admitted = {"agent_id": "agent-a", "metadata": {"codex_session_id": "session-a"}}
+    other = {"agent_id": "agent-b", "metadata": {"codex_session_id": "session-b"}}
+    app.agents = {"agent-a": admitted, "agent-b": other}
+    projected = {"agent_id": "agent-a", "status": "idle"}
+    envelope = {
+        "api_version": "agent-pbx.events/v2",
+        "role": "controller",
+        "state": {"agents": [projected, {"agent_id": "agent-c"}]},
+        "events": [],
+    }
+
+    app.apply_event_stream_v2_envelope(envelope)
+    assert set(app.agents) == {"agent-a", "agent-c"}
+    assert app.agents["agent-a"] == admitted | projected
+    assert app.agents["agent-c"] == {"agent_id": "agent-c"}
+    assert "metadata" not in projected
+
+    app.remote_client_can_load_agent_details = False
+    app.apply_event_stream_v2_envelope(envelope)
+    assert app.agents["agent-a"] == projected
+
+    app.agents["agent-a"] = admitted
+    app.remote_client_can_load_agent_details = True
+
+    app.remote_client_role = "observer"
+    app.apply_event_stream_v2_envelope(envelope | {"role": "observer"})
+    assert app.agents["agent-a"] == projected
+
+
 def test_tui_formats_codex_posture_warning() -> None:
     app = AgentPBXTUI(server="http://127.0.0.1:8765")
     posture = CodexCliPosture(

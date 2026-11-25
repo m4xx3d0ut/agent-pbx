@@ -47,6 +47,34 @@ def terminal_app(client, monkeypatch):
     return app, screens, notices, refreshed, requests
 
 
+async def test_rebind_palette_from_latest_keeps_its_review_during_tab_refresh(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("AGENT_PBX_HOME", str(tmp_path / "config"))
+    lab = Lab(tmp_path, monkeypatch)
+    async with lab.serve() as (client, _daemon):
+        await lab.register(client, "a")
+        app = AgentPBXTUI(server="http://localhost", token="disposable-controller")
+
+        async def offline():
+            return None
+
+        monkeypatch.setattr(app, "api_client", lambda: client)
+        monkeypatch.setattr(app, "stream_events", offline)
+        monkeypatch.setattr(app, "refresh_codex_posture", offline)
+        async with app.run_test(size=(185, 50)) as pilot:
+            await app.select_agent("a")
+            assert app.active_agent_tab == "latest-tab"
+            app.palette_workerbee_rebind()
+            for _ in range(25):
+                await pilot.pause(0.1)
+                if isinstance(app.screen, WorkerBeeSwitchConfirmScreen):
+                    break
+            assert app.active_agent_tab == "workerbee-tab"
+            assert isinstance(app.screen, WorkerBeeSwitchConfirmScreen)
+            assert app.screen.expected_confirmation() == "rebind a"
+
+
 async def test_project_switch_review_and_explicit_rebind_use_real_scoped_api(
     tmp_path, monkeypatch
 ):
@@ -63,6 +91,8 @@ async def test_project_switch_review_and_explicit_rebind_use_real_scoped_api(
         restarts = []
 
         async def restart(agent_id):
+            metadata = app.agents[agent_id]["metadata"]
+            assert metadata["codex_session_id"] == "reviewed-session"
             binding = await app.prepare_workerbee_gateway_launch(
                 agent_id=agent_id,
                 project="same-label",
@@ -112,6 +142,10 @@ async def test_project_switch_review_and_explicit_rebind_use_real_scoped_api(
         assert screen.transaction["source_revision"] == 2
         await app.apply_workerbee_rebind(screen.transaction, confirmation="rebind b")
         assert not restarts
+        app.agents["a"] = {"metadata": {"codex_session_id": "stale-session"}}
+        daemon.state.store.merge_agent_metadata(
+            "a", {"codex_session_id": "reviewed-session"}
+        )
         await app.apply_workerbee_rebind(
             screen.transaction, confirmation=screen.expected_confirmation()
         )

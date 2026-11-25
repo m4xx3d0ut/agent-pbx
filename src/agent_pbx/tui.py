@@ -4594,6 +4594,7 @@ class AgentPBXTUI(App[None]):
         )
         self.remote_client_role = "local"
         self.remote_client_state_ready = False
+        self.remote_client_can_load_agent_details = False
         self.pending_remote_view_state: dict[str, Any] = {}
         self.function_key_passthrough = FunctionKeyPassthroughMap(
             modifier=str_setting(
@@ -8530,6 +8531,7 @@ class AgentPBXTUI(App[None]):
         self.run_worker(
             self.preview_workerbee_switch("oss"),
             name="workerbee-switch-oss-preview",
+            group="workerbee-selector-preview",
             exclusive=True,
         )
 
@@ -8538,6 +8540,7 @@ class AgentPBXTUI(App[None]):
         self.run_worker(
             self.preview_workerbee_switch("platform_debug"),
             name="workerbee-switch-debug-preview",
+            group="workerbee-selector-preview",
             exclusive=True,
         )
 
@@ -8548,6 +8551,7 @@ class AgentPBXTUI(App[None]):
         self.run_worker(
             self.preview_workerbee_rebind(),
             name="workerbee-rebind-preview",
+            group="workerbee-selector-preview",
             exclusive=True,
         )
 
@@ -8556,6 +8560,7 @@ class AgentPBXTUI(App[None]):
         self.run_worker(
             self.preview_workerbee_switch_rollback(),
             name="workerbee-switch-rollback-preview",
+            group="workerbee-selector-preview",
             exclusive=True,
         )
 
@@ -31877,6 +31882,10 @@ class AgentPBXTUI(App[None]):
             identity_response.raise_for_status()
             identity = identity_response.json()
             self.remote_client_role = str(identity.get("role") or "local")
+            self.remote_client_can_load_agent_details = (
+                self.remote_client_role == "controller"
+                and identity.get("allowed_agent_ids") == []
+            )
             bound_client_id = str(identity.get("client_id") or "").strip()
             if bound_client_id:
                 self.remote_client_id = bound_client_id
@@ -31894,6 +31903,7 @@ class AgentPBXTUI(App[None]):
         except Exception as exc:
             self.remote_client_role = "local"
             self.remote_client_state_ready = False
+            self.remote_client_can_load_agent_details = False
             self.event_stream_last_error = f"remote client state unavailable: {exc}"
 
     def apply_pending_remote_view_state(self) -> None:
@@ -32075,8 +32085,19 @@ class AgentPBXTUI(App[None]):
         state = envelope.get("state")
         if isinstance(state, dict) and isinstance(state.get("agents"), list):
             agents = [item for item in state["agents"] if isinstance(item, dict)]
+            # Controller snapshots carry a redacted display projection. The
+            # local controller has already loaded its agent details over the
+            # authenticated REST API. Keep those details for agents still
+            # visible in this snapshot, including the session needed to resume.
+            local_controller_projection = (
+                self.tmux_local_direct_context
+                and self.remote_client_state_ready
+                and self.remote_client_can_load_agent_details
+                and envelope.get("role") == "controller"
+            )
+            cached_agents = self.agents if local_controller_projection else {}
             self.agents = {
-                str(agent["agent_id"]): agent
+                str(agent["agent_id"]): cached_agents.get(str(agent["agent_id"]), {}) | agent
                 for agent in agents
                 if agent.get("agent_id")
             }
