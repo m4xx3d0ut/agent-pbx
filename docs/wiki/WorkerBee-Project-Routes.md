@@ -1,5 +1,8 @@
 # Project-scoped WorkerBee routing
 
+> **Applies to:** Agent PBX 2.7.x
+> **Last reviewed:** 2026-11-26
+
 An admitted PBX project has an immutable UUID. Display names, registration
 slugs, checkout paths and the backend project name remain attributes, so a
 rename or a move within the same bound checkout preserves the UUID. The

@@ -2,20 +2,34 @@
 
 ## Unreleased
 
-## v2.7.0rc3 - 2026-11-21
+## v2.7.0rc3 - 2026-11-26
 
 ### Added
 
-- Add an opt-in managed WorkerBee edge with pinned local mTLS peers and
-  generation-bound selection, workspace staging, and exact rollback.
-- Expose capabilities and project status through the managed lease gateway.
-  The effective read surface follows the reviewed profile and verified peer
-  catalog while retaining the requested profile.
+- Add opt-in project routes for WorkerBee OSS and Platform Debug, with pinned
+  mTLS peers, durable route revisions, and project-scoped leases. Owners can
+  enroll projects while preserving the existing daemon default.
+- Add project-scoped Switch and Rebind controls to the TUI. A reviewed switch
+  changes one project and requires a fresh workspace binding and lease. Other
+  projects keep their existing routes and leases.
+- Add managed legacy Debug adoption, profile-filtered native project tools,
+  and owner-configured OSS Session Start and Exec. Trusted Workbench can opt
+  in to the verified OSS catalog for an approved native-direct checkout.
+- Expose capabilities and independently measured project status through the
+  managed gateway.
+
+### Fixed
+
+- Preserve a reviewed TUI preview across routine refreshes. Require a fresh
+  preview after the focused project or route revision changes.
+- Settle confirmed managed OSS exits and reconcile positive peer receipts after
+  a client connection closes. Uncertain effects hold that project for recovery.
 
 ### Qualification
 
-- Qualify the managed edge with disposable peers. The legacy adapter remains
-  the default. Production peer and effect qualification remain separate.
+- Cover independent OSS and Debug routes, stale lease rejection, rebind,
+  restart recovery, and scoped effects with isolated peers. Deployment requires
+  separately qualified owner connectors and peer configurations.
 
 ## v2.7.0rc2 - 2026-11-19
 

@@ -94,7 +94,11 @@ trials.
 
 The manifest schema is `agent-pbx.workerbee-managed-edge-config/v1`. Its
 top-level fields are `schema_version`, `oss`, `platform_debug`, optional
-`initial_backend` (default `oss`), and optional `projects`. Each backend supplies the following:
+`initial_backend` (default `oss`), optional `manage_default` (default `true`),
+and optional `projects`. Set `manage_default` to `false` to enroll projects
+while keeping the existing daemon default. See the
+[project route guide](WorkerBee-Project-Routes.md) for enrollment, switching,
+and native tool access. Each backend supplies the following fields.
 
 - `endpoint` as an explicit loopback IP HTTPS URL with a port and `/mcp` path.
 - `server_sha256` as a lowercase SHA-256 certificate pin, with absolute
