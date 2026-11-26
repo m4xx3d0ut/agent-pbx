@@ -29365,6 +29365,11 @@ async def test_tui_workerbee_snapshot_policy_error_is_returned_by_daemon() -> No
     class Client:
         async def get(self, path: str, **_kwargs: object) -> httpx.Response:
             request = httpx.Request("GET", f"http://127.0.0.1:8765{path}")
+            if path == "/v2/agents/agent-1/workerbee/route":
+                return httpx.Response(
+                    200, json={"scope": "default", "agent_id": "agent-1"}, request=request
+                )
+            assert path == "/v2/workerbee/runtime"
             return httpx.Response(
                 200,
                 json={"selected": {"backend": "platform_debug"}},
