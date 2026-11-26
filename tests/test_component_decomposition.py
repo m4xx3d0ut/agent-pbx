@@ -202,7 +202,7 @@ def test_api_route_method_and_operation_id_inventory_is_versioned() -> None:
     expected = json.loads(API_ROUTE_INVENTORY.read_text(encoding="utf-8"))
 
     assert expected == _checker().collect_api_route_inventory()
-    assert len(expected) == 286
+    assert len(expected) == 287
     assert len(
         {
             (item["method"], item["path"], item["operation_id"])
@@ -218,7 +218,7 @@ def test_tui_widget_action_tab_and_keymap_ownership_is_versioned() -> None:
     assert expected == actual
     assert expected["schema"] == "agent-pbx.tui-compatibility-contract/v1"
     assert expected["widget_owner"] == "AgentPBXTUI.compose"
-    assert len(expected["widgets"]) == 242
+    assert len(expected["widgets"]) == 243
     assert len(expected["tabs"]) == 11
     assert expected["action_owner"] == "AgentPBXTUI"
     assert len(expected["bound_actions"]) == 32
@@ -377,6 +377,7 @@ def test_typed_service_container_preserves_legacy_state_and_route_owner(
     }
     assert workerbee_cutover_routes == {
         ("GET", "/v1/agents/{agent_id}/workerbee"),
+        ("GET", "/v2/agents/{agent_id}/workerbee/route"),
         ("GET", "/v2/workerbee/runtime"),
         ("GET", "/v1/workerbee/switch"),
         ("POST", "/v1/workerbee/switch/preview"),

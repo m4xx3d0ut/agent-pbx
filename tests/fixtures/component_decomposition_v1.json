@@ -1,12 +1,12 @@
 {
   "ast_maxima": {
     "src/agent_pbx/api.py": {
-      "ast_nodes": 3255,
-      "bytes": 28641,
+      "ast_nodes": 3543,
+      "bytes": 31168,
       "classes": 1,
-      "functions": 13,
-      "imports": 59,
-      "lines": 785
+      "functions": 12,
+      "imports": 62,
+      "lines": 823
     },
     "src/agent_pbx/store.py": {
       "ast_nodes": 55657,
@@ -17,12 +17,12 @@
       "lines": 11826
     },
     "src/agent_pbx/tui.py": {
-      "ast_nodes": 172478,
-      "bytes": 1305218,
-      "classes": 19,
-      "functions": 1193,
+      "ast_nodes": 172194,
+      "bytes": 1304292,
+      "classes": 18,
+      "functions": 1192,
       "imports": 71,
-      "lines": 32842
+      "lines": 32793
     }
   },
   "baseline_commit": "56f46179863fed13f339ab3e55481a895b994921",
@@ -36,12 +36,12 @@
       "lines": 1887
     },
     "src/agent_pbx/api_routes/workerbee.py": {
-      "ast_nodes": 5829,
-      "bytes": 52627,
+      "ast_nodes": 6235,
+      "bytes": 54956,
       "classes": 0,
       "functions": 34,
       "imports": 17,
-      "lines": 1241
+      "lines": 1273
     },
     "src/agent_pbx/persistence/schema.py": {
       "ast_nodes": 733,
@@ -52,20 +52,20 @@
       "lines": 1678
     },
     "src/agent_pbx/ui/button_router.py": {
-      "ast_nodes": 2857,
-      "bytes": 23003,
+      "ast_nodes": 2877,
+      "bytes": 23168,
       "classes": 1,
       "functions": 2,
       "imports": 3,
-      "lines": 559
+      "lines": 563
     },
     "src/agent_pbx/ui/command_catalog.py": {
-      "ast_nodes": 3449,
-      "bytes": 35858,
+      "ast_nodes": 3463,
+      "bytes": 36012,
       "classes": 3,
       "functions": 6,
       "imports": 7,
-      "lines": 722
+      "lines": 724
     },
     "src/agent_pbx/ui/controllers/github.py": {
       "ast_nodes": 6966,
@@ -92,20 +92,20 @@
       "lines": 1742
     },
     "src/agent_pbx/ui/controllers/workerbee.py": {
-      "ast_nodes": 4824,
-      "bytes": 37905,
+      "ast_nodes": 4929,
+      "bytes": 38537,
       "classes": 1,
       "functions": 28,
       "imports": 10,
-      "lines": 962
+      "lines": 972
     },
     "src/agent_pbx/workerbee_application.py": {
-      "ast_nodes": 1795,
-      "bytes": 13522,
+      "ast_nodes": 1853,
+      "bytes": 14183,
       "classes": 1,
       "functions": 8,
-      "imports": 16,
-      "lines": 334
+      "imports": 17,
+      "lines": 345
     }
   },
   "ownership_rules": {

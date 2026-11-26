@@ -537,6 +537,7 @@
     "workerbee-switch-oss:Button",
     "workerbee-switch-debug:Button",
     "workerbee-switch-rollback:Button",
+    "workerbee-rebind:Button",
     "pull-requests-tab:TabPane",
     "pull-request-status:Static",
     "pull-requests:DataTable",
