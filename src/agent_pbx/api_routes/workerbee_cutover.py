@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import time
 from functools import wraps
-from typing import Any
+from ipaddress import ip_address
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -196,16 +197,36 @@ def register_workerbee_switch_routes(app: FastAPI, application) -> None:
             except WorkerBeeGatewayError as exc:
                 raise HTTPException(status_code=409, detail=exc.public_dict()) from None
             scoped_view = await wait_workerbee_thread(workerbee_agent_readback, request, agent)
+            admission = scoped_view["admission"]
+            gateway = scoped_view["gateway"]
+            error = None
+            if admission["admission"] != "open":
+                error = {
+                    "code": "WORKERBEE_CUTOVER_CLOSED",
+                    "message": "Project route admission is closed.",
+                }
+            elif gateway["projection_stale"]:
+                error = {
+                    "code": "WORKERBEE_BINDING_PROJECTION_STALE",
+                    "message": "Agent metadata is behind the current project gateway lease.",
+                }
+            elif gateway["state"] != "matches_selected":
+                error = {
+                    "code": "WORKERBEE_PROJECT_ROUTE_REBIND_REQUIRED",
+                    "message": "Review the project route and rebind this session to issue its gateway lease.",
+                }
             return {
-                "agent_id": agent_id, "configured": True, "available": False,
+                "agent_id": agent_id, "configured": True, "available": error is None,
+                "agent_project": agent.get("project"), "cwd": agent_cwd(agent),
+                "project": scoped.namespace, "mode": gateway["source_mode"],
+                "status_kind": "bound" if error is None else None,
                 "checked_at": time.time(), "status_source": "project_route",
                 "selected_runtime": {
                     **(scoped_view["selected"] or {}),
                     "project_id": scoped_view["project_id"], "route_revision": scoped_view["route_revision"],
-                    "admission": scoped_view["admission"], "gateway": scoped_view["gateway"],
+                    "admission": admission, "gateway": gateway,
                 },
-                "error": {"code": "WORKERBEE_PROJECT_GATEWAY_REQUIRED",
-                          "message": "Scoped status is available through the project's current gateway lease."},
+                "error": error,
             }
         registry = state.workerbee_runtime
         view = await wait_workerbee_thread(daemon_readback, registry, state.workerbee_switcher)
@@ -344,6 +365,44 @@ class ProjectApply(BaseModel):
     confirm_backend: str = Field(max_length=32)
 
 
+class ProjectRecoveryPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    revision: int = Field(ge=1, lt=2**63 - 1)
+
+
+class ProjectRecoveryApply(ProjectRecoveryPreview):
+    transaction_id: str = Field(pattern=r"^[a-f0-9]{24}$")
+    preview_token: str = Field(min_length=1, max_length=128)
+    confirm_transport_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class ProjectDispositionPreview(ProjectRecoveryPreview):
+    operation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    admission_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    disposition: Literal["verified_non_dispatch", "verified_retired"]
+    evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class ProjectDispositionApply(ProjectRecoveryPreview):
+    transaction_id: str = Field(pattern=r"^[a-f0-9]{24}$")
+    preview_token: str = Field(min_length=1, max_length=128)
+    confirm_evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+def require_project_recovery_owner(
+    request: Request,
+    controller: ClientPrincipal = Depends(require_global_controller),
+) -> ClientPrincipal:
+    try:
+        loopback = request.client is not None and ip_address(request.client.host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback or controller.record is None or controller.record.kind != "runtime":
+        raise HTTPException(status_code=403, detail="local daemon owner required for project peer recovery")
+    return controller
+
+
 def register_workerbee_project_routes(app: FastAPI) -> None:
     root = "/v1/projects/{project_id}/workerbee/route"
 
@@ -369,4 +428,55 @@ def register_workerbee_project_routes(app: FastAPI) -> None:
         return await wait_workerbee_thread(
             scoped(project_id).switch.apply, payload.transaction_id, token=payload.preview_token,
             revision=payload.revision, confirm_backend=payload.confirm_backend, controller=key,
+        )
+
+    @app.post(root + "/recovery/preview")
+    async def preview_project_recovery(
+        project_id: UUID, payload: ProjectRecoveryPreview,
+        owner: ClientPrincipal = Depends(require_project_recovery_owner),
+    ):
+        return await wait_workerbee_thread(
+            scoped(project_id).switch.preview_recovery,
+            revision=payload.revision, controller=owner.token_id or "local",
+        )
+
+    @app.post(root + "/recovery/apply")
+    async def apply_project_recovery(
+        project_id: UUID, payload: ProjectRecoveryApply,
+        owner: ClientPrincipal = Depends(require_project_recovery_owner),
+    ):
+        return await wait_workerbee_thread(
+            scoped(project_id).switch.apply_recovery, payload.transaction_id,
+            token=payload.preview_token, revision=payload.revision,
+            confirm_transport=payload.confirm_transport_sha256, controller=owner.token_id or "local",
+        )
+
+    @app.get(root + "/operation-disposition/{operation_id}")
+    async def read_project_operation(
+        project_id: UUID, operation_id: str, _owner=Depends(require_project_recovery_owner),
+    ):
+        _, subject = await wait_workerbee_thread(
+            scoped(project_id).cutover.disposition_subject, operation_id,
+        )
+        return subject
+
+    @app.post(root + "/operation-disposition/preview")
+    async def preview_project_operation(
+        project_id: UUID, payload: ProjectDispositionPreview,
+        owner: ClientPrincipal = Depends(require_project_recovery_owner),
+    ):
+        return await wait_workerbee_thread(
+            scoped(project_id).switch.preview_disposition,
+            **payload.model_dump(), controller=owner.token_id or "local",
+        )
+
+    @app.post(root + "/operation-disposition/apply")
+    async def apply_project_operation(
+        project_id: UUID, payload: ProjectDispositionApply,
+        owner: ClientPrincipal = Depends(require_project_recovery_owner),
+    ):
+        return await wait_workerbee_thread(
+            scoped(project_id).switch.apply_disposition, payload.transaction_id,
+            token=payload.preview_token, revision=payload.revision,
+            confirm_evidence=payload.confirm_evidence_sha256, controller=owner.token_id or "local",
         )

@@ -115,3 +115,34 @@ class TerminalDeliveryRepository:
         if cursor.rowcount == 0 and str(command.get("status") or "") != str(status):
             raise ValueError("delivery command changed before finalization")
         return command
+
+    def record_progress(self, command_id: str, progress: dict[str, Any]) -> None:
+        with self.store.connect() as conn:
+            result = conn.execute(
+                "UPDATE commands SET result_json=? WHERE command_id=? AND status='preparing'",
+                (json.dumps(progress), command_id),
+            )
+            if result.rowcount != 1:
+                raise ValueError("terminal delivery attempt is no longer preparing")
+
+    def latest_message_interruption(
+        self, entity_id: str, identity_sha256: str,
+    ) -> str | None:
+        with self.store.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT command_id,status,result_json
+                FROM commands
+                WHERE agent_id=? AND type='send_input'
+                  AND json_extract(payload_json, '$.source')='agent_message'
+                  AND json_extract(result_json, '$.target_identity_sha256')=?
+                  AND (status IN ('sent','preparing')
+                    OR (status='ambiguous'
+                        AND (json_extract(result_json, '$.tmux_progress.paste_may_remain')=1
+                             OR (json_extract(result_json, '$.tmux_progress') IS NULL
+                                 AND json_extract(result_json, '$.reason') LIKE '%send-keys%'))))
+                ORDER BY created_at DESC,rowid DESC LIMIT 1
+                """,
+                (entity_id, identity_sha256),
+            ).fetchone()
+        return str(row["command_id"]) if row and row["status"] == "ambiguous" else None

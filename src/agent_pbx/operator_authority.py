@@ -953,6 +953,7 @@ def operator_authority_launch_overrides(
     metadata: Mapping[str, Any],
     *,
     linked_git_admin_plan: LinkedWorktreeGitAdminPlan | None = None,
+    reviewed_workspace_set_digest: str | None = None,
 ) -> tuple[tuple[str, object], ...]:
     """Return launch-local Codex permission overrides for an assigned profile."""
 
@@ -996,10 +997,11 @@ def operator_authority_launch_overrides(
         activated_digest = str(
             metadata.get("operator_authority_activated_workspace_set_digest") or ""
         ).strip()
-        if not workspace_digest or activated_digest != workspace_digest:
+        launch_digest = reviewed_workspace_set_digest or activated_digest
+        if not workspace_digest or launch_digest != workspace_digest:
             raise OperatorAuthorityError(
                 "OPERATOR_AUTHORITY_GIT_ADMIN_WORKSPACE_DRIFT",
-                "Linked Git administration requires the exact activated workspace-set digest.",
+                "Linked Git administration requires the exact reviewed workspace-set digest.",
             )
         try:
             worktree_root = linked_git_admin_plan.worktree_root.resolve(strict=True)

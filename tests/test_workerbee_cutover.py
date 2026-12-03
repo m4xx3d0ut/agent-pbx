@@ -7,17 +7,23 @@ from pathlib import Path
 import subprocess
 import threading
 from types import SimpleNamespace
+from uuid import uuid4
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
 from agent_pbx.api import create_app
+from agent_pbx.api_routes.workerbee_cutover import register_workerbee_project_routes
+from agent_pbx.auth import require_global_controller
 from agent_pbx.config import ServerConfig
 from agent_pbx.workerbee_backend_adapter import WorkerBeeSwitchBackend
 from agent_pbx.workerbee_cutover import WorkerBeeCutover, WorkerBeeCutoverError
 from agent_pbx.workerbee_durable_switch import SCHEMA, WorkerBeeCutoverQualification
 from agent_pbx.workerbee_gateway import WorkerBeeGatewayError, WorkerBeeGatewayService
+from agent_pbx.workerbee_project_cutover import WorkerBeeProjectCutover, WorkerBeeProjectSwitch
 from agent_pbx.workerbee_runtime import WORKERBEE_BACKENDS, WorkerBeeRuntimeRegistry, runtime_fingerprint
+from agent_pbx.workerbee_runtime_identity import make_runtime_selection
 from agent_pbx.workerbee_switcher import WorkerBeeSwitchService
 from agent_pbx.workerbee_workspace import WorkerBeeWorkspaceService
 
@@ -106,6 +112,103 @@ def apply(service, preview, *, controller="root"):
         preview_token=preview["preview_token"], confirm_target=preview["target"],
         confirm_privileged=True,
     )
+
+
+def test_project_owner_resolves_only_exact_retired_operation(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    owner = WorkerBeeProjectCutover(tmp_path / "projects", uuid4(), source)
+    runtime = make_runtime_selection(FakeAdapter().discover(), generation=1, reason="fixture")
+    peer = sha("pinned-peer")
+    owner.start()
+    owner.bootstrap(runtime, peer)
+    owner.enable_serving()
+    with owner.operation("gateway_call", lease_id="exact-lease", binding_id="binding") as call:
+        owner.pin_workspace("exact-lease", "binding", sha("path-domain"))
+        call.dispatch()
+    assert owner.posture()["reason"] == "uncertain_operation"
+    owner.stop()
+    owner.start()
+    owner.enable_serving()
+    assert owner.posture()["reason"] == "orphaned_operations"
+    now = [100]
+    verified = []
+    switch = WorkerBeeProjectSwitch(owner, SimpleNamespace(), now=lambda: now[0])
+    monkeypatch.setattr(switch, "verify_active", verified.append)
+    with pytest.raises(WorkerBeeCutoverError, match="admission is unavailable"):
+        owner.disposition_subject(call.operation_id[::-1])
+    before, exact = owner.disposition_subject(call.operation_id)
+    payload = {
+        "revision": 1, "operation_id": call.operation_id, "controller": "owner",
+        "admission_sha256": exact["admission_sha256"], "disposition": "verified_retired",
+        "evidence_sha256": sha("owner verified worker retirement"),
+    }
+    with pytest.raises(WorkerBeeCutoverError, match="reviewed scope"):
+        switch.preview_disposition(**{**payload, "admission_sha256": sha("another admission")})
+
+    def confirm(preview, **changes):
+        return switch.apply_disposition(preview["transaction_id"], **{
+            "token": preview["preview_token"], "revision": 1, "controller": "owner",
+            "confirm_evidence": payload["evidence_sha256"], **changes,
+        })
+
+    stale = switch.preview_disposition(**payload)
+    owner.stop()
+    owner.start()
+    owner.enable_serving()
+    with pytest.raises(WorkerBeeCutoverError, match="operation changed"):
+        confirm(stale)
+    expired = switch.preview_disposition(**payload)
+    now[0] += 120
+    with pytest.raises(WorkerBeeCutoverError, match="preview expired"):
+        confirm(expired)
+    reviewed = switch.preview_disposition(**payload)
+    with pytest.raises(WorkerBeeCutoverError):
+        confirm(reviewed, controller="different-owner")
+    with pytest.raises(WorkerBeeCutoverError, match="out of scope"):
+        confirm(reviewed, confirm_evidence=sha("different evidence"))
+    assert owner.posture()["admitted"] == 1
+    assert owner.posture()["admission"] == "recovery_required"
+    application = FastAPI()
+    application.state.workerbee_projects = SimpleNamespace(by_id={
+        owner.project_id: SimpleNamespace(cutover=owner, switch=switch),
+    })
+    principal = SimpleNamespace(record=SimpleNamespace(kind="runtime"), token_id="owner")
+    application.dependency_overrides[require_global_controller] = lambda: principal
+    register_workerbee_project_routes(application)
+    base = f"/v1/projects/{owner.project_id}/workerbee/route/operation-disposition"
+    request = {
+        "revision": 1, "transaction_id": reviewed["transaction_id"],
+        "preview_token": reviewed["preview_token"],
+        "confirm_evidence_sha256": payload["evidence_sha256"],
+    }
+    with TestClient(application, client=("192.0.2.1", 1234)) as client:
+        assert client.post(f"{base}/apply", json=request).status_code == 403
+    with TestClient(application, client=("127.0.0.1", 1234)) as client:
+        principal.record.kind = "enrollment"
+        assert client.post(f"{base}/apply", json=request).status_code == 403
+        principal.record.kind = "runtime"
+        receipt = client.get(f"{base}/{call.operation_id}")
+        assert receipt.json()["admission_sha256"] == exact["admission_sha256"]
+        response = client.post(f"{base}/apply", json=request)
+        assert response.status_code == 200
+        restored = response.json()
+    assert restored["phase"] == "operation_disposition_applied"
+    assert restored["revision"] == 2
+    assert restored["operation_id"] == call.operation_id
+    assert verified[-1] == before
+    assert owner.project_route().runtime == before.runtime
+    assert owner.posture()["admission"] == "open"
+    assert owner.posture()["admitted"] == 0
+    with pytest.raises(WorkerBeeCutoverError):
+        confirm(reviewed)
+    owner.stop()
+    owner.start()
+    owner.enable_serving()
+    assert owner.project_route().revision == 2
+    assert owner.journal(reviewed["transaction_id"])["phase"] == "operation_disposition_applied"
+    assert owner.posture()["admission"] == "open"
+    owner.stop()
 
 
 def test_legacy_import_once_and_reject_second_owner(tmp_path):

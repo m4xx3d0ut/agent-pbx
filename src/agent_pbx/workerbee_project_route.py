@@ -1,11 +1,17 @@
 """The daemon-owned identity and revision of one explicitly routed project."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from .workerbee_runtime_identity import WorkerBeeRuntimeSelection
+
+if TYPE_CHECKING:
+    from .workerbee_edge_composition import ManagedEdgeConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,3 +52,4 @@ class WorkerBeeProjectScope:
     source_root: Path
     agent_ids: tuple[str, ...]
     initial_backend: str
+    edge: ManagedEdgeConfig | None = None

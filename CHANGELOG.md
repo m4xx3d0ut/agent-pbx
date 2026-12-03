@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## v2.7.0rc4 - 2026-12-03
+
+- Add owner-reviewed, opt-in host and loopback operations for admitted managed
+  callers, Operators, and edit forks. Keep requests visible until reviewed and
+  allow access to be approved once, denied, or explicitly retained and revoked.
+- Extend protected WorkerBee project routing with per-project peers, reviewed
+  OSS caller admission, and exact operation recovery. Reject stale workspace
+  bindings before native effects.
+- Preserve native drafts across navigation, fence input during attachment,
+  forward modified editor keys, and keep managed message paste and submit
+  bound to the same pane. Preserve exact restart argv and recovery evidence.
+- Identify the operator broker stage on error and back off transient list
+  failures independently of agent message delivery.
+
 ## v2.7.0rc3 - 2026-11-26
 
 ### Added

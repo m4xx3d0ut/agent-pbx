@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -101,6 +102,19 @@ from .issues import (
     IssueService,
 )
 from .mcp_tools import create_mcp_asgi_app
+from .agent_messaging import configured_messaging
+from .api_routes.agent_messaging import register_messaging_issuer
+from .api_routes.scope_permissions import register_scope_permissions
+from .scope_host import configured_host_operations
+from .scope_loopback import configured_loopback_reads
+from .scope_microk8s import read_horizon
+from .scope_permissions import (
+    READS as HORIZON_SCOPE_READS,
+    TARGET as HORIZON_SCOPE_TARGET,
+    ScopePermissions,
+    configured_scope_requesters,
+    configured_scope_review_digest,
+)
 from .managed_runtime import ManagedRuntimeService
 from .agent_adoption import AgentPaneAdoptionService
 from .operator import (
@@ -257,12 +271,55 @@ def create_app(
             ),
         )
     )
+    messaging = configured_messaging(
+        store, resolved_config.db_path.parent / "agent-messages.sqlite",
+        resolved_config.remote_audience,
+        allow_codex_queue=not resolved_config.lan_bound,
+    )
+    scope_requesters = configured_scope_requesters()
+    scope_review_digest = configured_scope_review_digest()
+    scope_permissions = None
+    if (
+        scope_requesters and scope_review_digest and messaging is not None
+        and resolved_config.token and resolved_config.dynamic_resources_enabled
+        and not resolved_config.lan_bound
+    ):
+        scope_cluster = os.getenv("AGENT_PBX_MICROK8S_SCOPE_CA_SHA256", "")
+        loopback = configured_loopback_reads()
+        commands = configured_host_operations()
+        if (
+            loopback.keys() & (HORIZON_SCOPE_READS.keys() | commands.keys())
+            or commands.keys() & HORIZON_SCOPE_READS.keys()
+        ):
+            raise ValueError("Host scope providers must have distinct operation names")
+        operations = {name: read.scope() for name, read in loopback.items()}
+        operations.update({name: command.scope() for name, command in commands.items()})
+        if re.fullmatch(r"[0-9a-f]{64}", scope_cluster):
+            operations.update({
+                name: {"target": HORIZON_SCOPE_TARGET, "cluster_identity": scope_cluster}
+                for name in HORIZON_SCOPE_READS
+            })
+
+        def read_scoped_operation(operation):
+            if operation in loopback:
+                return loopback[operation].read()
+            return read_horizon(operation, cluster_identity=scope_cluster)
+
+        scope_permissions = ScopePermissions(
+            store, resolved_config.db_path.parent / "scope-permissions.sqlite",
+            scope_requesters, read_scoped_operation,
+            cluster_identity=scope_cluster,
+            operations=operations,
+            host_commands=commands,
+        )
     mcp_asgi_app, mcp_server = create_mcp_asgi_app(
         store,
         resolved_config,
         joplin,
         pull_requests=pull_requests,
         issues=issues,
+        messaging=messaging,
+        scope_permissions=scope_permissions,
     )
     workerbee = WorkerBeeStatusService(
         workerbee_bin=resolved_config.workerbee_bin,
@@ -308,6 +365,7 @@ def create_app(
     workerbee_access_policy = WorkerBeeAccessPolicyService(
         store,
         environ=workerbee_access_environ,
+        allow_caller_admissions=not resolved_config.lan_bound and bool(resolved_config.token),
     )
     workerbee_controlled_runs = WorkerBeeControlledRunService(
         store,
@@ -399,9 +457,14 @@ def create_app(
             await app.state.codex_event_bridge.start()
             if workerbee_switcher.admission_open:
                 await app.state.workerbee_controlled_run_executor.start()
+            message_task = asyncio.create_task(messaging.run()) if messaging is not None else None
             try:
                 yield
             finally:
+                if message_task is not None:
+                    message_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await message_task
                 await app.state.workerbee_controlled_run_executor.stop()
                 await app.state.codex_event_bridge.stop()
                 with suppress(Exception):
@@ -428,6 +491,11 @@ def create_app(
     )
     app.state.config = resolved_config
     app.state.store = store
+
+    if messaging is not None:
+        register_messaging_issuer(app, messaging)
+    if scope_permissions is not None:
+        register_scope_permissions(app, scope_permissions, scope_review_digest)
     app.state.evidence_exports = EvidenceExportService(
         store,
         root=(
@@ -521,6 +589,8 @@ def create_app(
         dynamic_resources=app.state.dynamic_resources,
         codex_runtime=app.state.codex_runtime,
     )
+    if messaging is not None:
+        messaging.delivery = app.state.operator_service.idle_target_delivery
     app.state.operator_broker_service = OperatorBrokerService(store)
     app.state.protected_provider_diagnostics = ProtectedProviderDiagnosticService(
         store

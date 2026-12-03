@@ -183,6 +183,7 @@ class WorkerBeeGatewayLease:
     project_id: str | None = None
     route_revision: int | None = None
     native_catalog_mode: str | None = None
+    caller_admission_sha256: str | None = None
 
     def private_dict(self) -> dict[str, Any]:
         fields = asdict(self)
@@ -190,6 +191,8 @@ class WorkerBeeGatewayLease:
             del fields["project_id"], fields["route_revision"]
         if self.native_catalog_mode is None:
             del fields["native_catalog_mode"]
+        if self.caller_admission_sha256 is None:
+            del fields["caller_admission_sha256"]
         return {
             "api_version": WORKERBEE_GATEWAY_API_VERSION,
             **fields,
@@ -328,7 +331,10 @@ class WorkerBeeGatewayService:
         )
         binding = self.workspace_service.load(workspace_binding_id)
         route = self._current_project_route(runtime, binding.project)
-        full_native = self.native_mode(runtime) == "full" and selected_profile == WORKERBEE_PROFILE_TRUSTED_WORKBENCH
+        caller_admission = self._caller_admission(runtime, binding, agent_id, selected_profile)
+        full_native = self.native_mode(runtime) == "full" and (
+            selected_profile == WORKERBEE_PROFILE_TRUSTED_WORKBENCH or caller_admission is not None
+        )
         try:
             self.workspace_service.verify_runtime(binding, runtime)
             if isinstance(self.workspace_service, ManagedEdgeWorkspaceService):
@@ -350,7 +356,7 @@ class WorkerBeeGatewayService:
                             if not self.uses_typed_native_tool(runtime, tool) or tool in verified
                         )
                     if full_native:
-                        allowed_tools = tuple(tool for tool in advertised if self._native_full_tool(tool))
+                        allowed_tools = tuple(tool for tool in advertised if self._native_full_tool(runtime, tool))
                 else:
                     scope = self._oss_effect_scope(
                         route, binding, agent_id=agent_id, profile=selected_profile, working_subpath=".",
@@ -396,6 +402,7 @@ class WorkerBeeGatewayService:
             project_id=str(route.project_id) if route else None,
             route_revision=route.revision if route else None,
             native_catalog_mode="full" if full_native else None,
+            caller_admission_sha256=caller_admission,
         )
         with self._lease_lock:
             _atomic_private_json(self._lease_path(lease_id), lease.private_dict())
@@ -474,9 +481,19 @@ class WorkerBeeGatewayService:
                     raise ValueError("Invalid project lease coordinates")
             if lease.native_catalog_mode is not None and (
                 lease.native_catalog_mode != "full" or lease.backend != "oss"
-                or lease.profile != WORKERBEE_PROFILE_TRUSTED_WORKBENCH or lease.project_id is None
+                or lease.project_id is None
+                or (
+                    lease.profile != WORKERBEE_PROFILE_TRUSTED_WORKBENCH
+                    and lease.caller_admission_sha256 is None
+                )
             ):
                 raise ValueError("Invalid native catalog mode")
+            if lease.caller_admission_sha256 is not None and (
+                lease.native_catalog_mode != "full"
+                or lease.profile != WORKERBEE_PROFILE_LOCAL_DEPLOY
+                or not re.fullmatch(r"[a-f0-9]{64}", lease.caller_admission_sha256)
+            ):
+                raise ValueError("Invalid caller admission digest")
             return lease
         except (TypeError, ValueError) as exc:
             raise WorkerBeeGatewayError(
@@ -552,6 +569,7 @@ class WorkerBeeGatewayService:
                 str(exc),
             ) from exc
         self._validate_binding_scope(lease, binding)
+        self._validate_caller_admission(lease, runtime, binding)
         self._validate_current_path_policy(lease, binding)
         self._notify_binding_validated(lease, binding)
         return lease
@@ -577,6 +595,39 @@ class WorkerBeeGatewayService:
             )
         _runtime, binding = self._refresh_context(lease, reconcile_metadata=reconcile_metadata)
         return lease, binding
+
+    def _caller_admission(self, runtime, binding, agent_id: str, profile: str) -> str | None:
+        if (
+            profile != WORKERBEE_PROFILE_LOCAL_DEPLOY or runtime.backend != "oss"
+            or not self.project_id or self.native_mode(runtime) != "full"
+            or self.effect_access is None or not self.effect_access.caller_admissions
+            or self.workspace_policy is None or binding.source_mode != WORKERBEE_SOURCE_NATIVE_DIRECT
+            or binding.source_root != binding.runtime_workspace_path
+        ):
+            return None
+        view = self.workspace_policy.get_policy(agent_id)
+        if (
+            view["effective"]["policy"] != "scoped-workbench"
+            or not view["effective"]["allowed_roots"] or view["constrained"]
+            or view["effective_digest"] != binding.path_domain.workspace_policy_digest
+        ):
+            return None
+        return self.effect_access.caller_admission(
+            agent_id=agent_id, project_id=str(self.project_id), source_root=binding.source_root,
+            workspace_policy_digest=binding.path_domain.workspace_policy_digest,
+        )
+
+    def _validate_caller_admission(self, lease, runtime, binding) -> None:
+        if (
+            lease.caller_admission_sha256 is not None
+            and self._caller_admission(runtime, binding, lease.agent_id, lease.profile)
+            != lease.caller_admission_sha256
+        ):
+            self.revoke(lease.lease_id)
+            raise WorkerBeeGatewayError(
+                "WORKERBEE_CALLER_ADMISSION_REVOKED",
+                "The caller's owner-approved OSS admission is no longer current.",
+            )
 
     @_gated("lease_revoke")
     def revoke(self, lease_id: str) -> WorkerBeeGatewayLease:
@@ -840,12 +891,20 @@ class WorkerBeeGatewayService:
     def native_allowed_tools(self, lease: WorkerBeeGatewayLease, runtime: WorkerBeeRuntimeSelection) -> set[str]:
         surface = self._profile_surface(lease, list(lease.allowed_tools))
         if self.native_mode(runtime) == "full" and lease.native_catalog_mode == "full":
-            return {tool for tool in lease.allowed_tools if self._native_full_tool(tool)}
+            return {tool for tool in lease.allowed_tools if self._native_full_tool(runtime, tool)}
         return set(surface.effective_tools) & set(lease.allowed_tools)
 
-    @staticmethod
-    def _native_full_tool(tool: str) -> bool:
-        return tool not in WORKERBEE_HIGH_RISK_TOOLS and not tool.startswith("workerbee_v1_controlled_run_")
+    def _native_full_tool(self, runtime: WorkerBeeRuntimeSelection, tool: str) -> bool:
+        if tool.startswith("workerbee_v1_controlled_run_"):
+            return False
+        if tool not in WORKERBEE_HIGH_RISK_TOOLS:
+            return True
+        workspace = self.workspace_service
+        return (
+            runtime.backend == "oss"
+            and isinstance(workspace, ManagedEdgeWorkspaceService)
+            and tool in workspace.edge.config.oss.oss_admin_tools
+        )
 
     def _native_scope(self, runtime, binding, *, agent_id, profile, working_subpath) -> NativeProjectScope:
         unavailable = WorkerBeeGatewayError(
@@ -910,6 +969,21 @@ class WorkerBeeGatewayService:
                     raise WorkerBeeGatewayError(
                         "WORKERBEE_PROJECT_SCOPE_MISMATCH", "Native tool call targets a different project.",
                     )
+            if runtime.backend == "oss" and tool == "workerbee_v1_image_build":
+                tag = supplied.get("tag")
+                if tag is not None and (
+                    not isinstance(tag, str)
+                    or not re.fullmatch(
+                        rf"localhost/workerbee-{re.escape(scope.project)}"
+                        r"(?:-[a-z0-9][a-z0-9._-]*)?:[a-z0-9][a-z0-9._-]*",
+                        tag,
+                    )
+                ):
+                    raise WorkerBeeGatewayError(
+                        "WORKERBEE_EDGE_ARGUMENT_INVALID",
+                        "The image tag must use the exact OSS project image prefix.",
+                        f"Use localhost/workerbee-{scope.project}:<tag>.",
+                    )
             if tool in WORKERBEE_MUTATING_TOOLS:
                 self.require_current_workspace(lease)
 
@@ -924,6 +998,10 @@ class WorkerBeeGatewayService:
                     raise unavailable
                 self._validate_current_path_policy(lease, binding)
                 if tool is not None:
+                    if (
+                        binding.source_mode == WORKERBEE_SOURCE_NATIVE_DIRECT and self.native_mode(runtime) == "full"
+                    ):
+                        self._require_current_native_binding(runtime, binding)
                     self.runtime_registry.cutover.authorize_project_effect(scope, lease.lease_id, backend=runtime.backend)
 
             return self.workspace_service.edge.project_tools(
@@ -1425,6 +1503,25 @@ class WorkerBeeGatewayService:
             ) from exc
         return refreshed_lease, refreshed_binding, True
 
+    def _require_current_native_binding(
+        self, runtime: WorkerBeeRuntimeSelection, binding: WorkerBeeWorkspaceBinding,
+    ) -> None:
+        try:
+            expected = self.workspace_service.expected_binding_id(
+                runtime=runtime,
+                project=binding.project,
+                source_root=binding.source_root,
+                source_mode=binding.source_mode,
+                source_mode_version=binding.source_mode_version,
+            )
+        except WorkerBeeWorkspaceError as exc:
+            raise WorkerBeeCutoverError(exc.code, exc.message) from exc
+        if expected != binding.binding_id:
+            raise WorkerBeeCutoverError(
+                "WORKERBEE_WORKSPACE_REFRESH_REQUIRED",
+                "The checkout changed after binding. Rebind WorkerBee after staging the intended workspace inputs.",
+            )
+
     def require_current_workspace(self, lease: WorkerBeeGatewayLease) -> None:
         """Reject appliance mutations when the host checkout changed after binding."""
 
@@ -1523,6 +1620,7 @@ class WorkerBeeGatewayService:
                 "WorkerBee lease and workspace binding target different projects.",
             )
         self._validate_binding_scope(lease, binding)
+        self._validate_caller_admission(lease, runtime, binding)
         if not allow_policy_drift:
             self._validate_current_path_policy(lease, binding)
         if reconcile_metadata:

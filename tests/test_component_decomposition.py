@@ -218,7 +218,7 @@ def test_tui_widget_action_tab_and_keymap_ownership_is_versioned() -> None:
     assert expected == actual
     assert expected["schema"] == "agent-pbx.tui-compatibility-contract/v1"
     assert expected["widget_owner"] == "AgentPBXTUI.compose"
-    assert len(expected["widgets"]) == 243
+    assert len(expected["widgets"]) == 245
     assert len(expected["tabs"]) == 11
     assert expected["action_owner"] == "AgentPBXTUI"
     assert len(expected["bound_actions"]) == 32
@@ -228,7 +228,7 @@ def test_tui_widget_action_tab_and_keymap_ownership_is_versioned() -> None:
         "policy_owner": "AgentPBXTUI.pbx_owns_key_under_terminal_focus",
         "policy_sha256": "c97587d8268fe77a42ccf09d37881002df868451b766576ca49717654a1609fe",
         "priority_gate_owner": "AgentPBXTUI._check_bindings",
-        "priority_gate_sha256": "0a5c63c989c44e150a67405cbb663a82afb6862ef17f6c5e729a674a366ff17e",
+        "priority_gate_sha256": "fe2abe03b49763f41add3f6c4096debf8a3dcef0279a1bbca8be78e125cc55cb",
     }
 
 

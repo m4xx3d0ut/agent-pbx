@@ -592,6 +592,16 @@ def test_launch_overrides_reject_drifted_or_noncanonical_git_admin_exception(
         )
     assert drifted.value.code == "OPERATOR_AUTHORITY_GIT_ADMIN_WORKSPACE_DRIFT"
 
+    pending = {**metadata, "operator_authority_activated_workspace_set_digest": "c" * 64}
+    assert operator_authority_launch_overrides(
+        pending, linked_git_admin_plan=plan, reviewed_workspace_set_digest=digest,
+    ) == operator_authority_launch_overrides(metadata, linked_git_admin_plan=plan)
+    with pytest.raises(OperatorAuthorityError) as wrong_review:
+        operator_authority_launch_overrides(
+            pending, linked_git_admin_plan=plan, reviewed_workspace_set_digest="e" * 64,
+        )
+    assert wrong_review.value.code == "OPERATOR_AUTHORITY_GIT_ADMIN_WORKSPACE_DRIFT"
+
     with pytest.raises(OperatorAuthorityError) as broad:
         operator_authority_launch_overrides(
             metadata,

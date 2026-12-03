@@ -547,6 +547,38 @@ export AGENT_PBX_WORKERBEE_ACCESS_CONTROL_MODE="read_only" # editable|read_only|
 export AGENT_PBX_WORKERBEE_ACCESS_PROFILE_CEILING="observe-local" # or local-deploy
 ```
 
+### Owner admission for caller OSS tools
+
+On an authenticated loopback deployment, set
+`AGENT_PBX_WORKERBEE_CALLER_ADMISSIONS_FILE` in the daemon environment to the
+absolute path of a mode `0600` owner-only JSON file. The option is disabled
+when the path is unset. An entry qualifies a registered `local-deploy` caller
+for the verified native OSS catalogue, including Exec where advertised. The
+daemon must have a `trusted-workbench` access ceiling. The caller must use a
+project-scoped OSS route with full native tools and a native-direct binding
+under the unconstrained scoped-workbench workspace policy.
+
+```json
+{
+  "version": 1,
+  "callers": {
+    "caller-id": {
+      "project_id": "00000000-0000-4000-8000-000000000001",
+      "project": "registered-project-name",
+      "work_root": "/absolute/canonical/project/worktree",
+      "workspace_policy_digest": "effective digest from the caller workspace policy"
+    }
+  }
+}
+```
+
+Use the caller's exact project route ID and workspace policy digest from the
+owner readback. Resume the caller at an idle boundary to issue the lease.
+Existing gateway and backend restrictions still apply, including separate
+administrator controls for higher-risk OSS tools. Removing or changing the
+entry revokes an elevated lease on its next use. Update the owner file
+atomically and use a fresh lease after a change.
+
 Root Operators have a separate, Operator-only launch default. Its committed
 value is `local-deploy`; a private host overlay may opt newly created root
 Operators into Trusted Workbench only when the independent WorkerBee ceiling

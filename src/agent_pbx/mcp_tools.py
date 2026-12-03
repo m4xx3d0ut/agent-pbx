@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from contextvars import ContextVar
 import logging
 import math
@@ -11,6 +13,14 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .agent import runbook_payload
+from .agent_messaging import (
+    AgentMessagingService,
+    CALLER_TOOLS,
+    MESSAGE_TOOLS,
+    MessagingIdentity,
+    TOKEN_KIND as MESSAGING_TOKEN_KIND,
+    messaging_identity,
+)
 from .codex_sessions import enrich_codex_session_metadata
 from .config import ServerConfig
 from .host_process_evidence import (
@@ -25,6 +35,7 @@ from .terminal_delivery import IdleTargetDeliveryError
 from .operator_broker import OperatorBrokerService
 from .polling import poll_commands as poll_commands_until
 from .pull_requests import PullRequestService
+from .scope_permissions import SCOPE_TOOLS, ScopePermissions
 from .schemas import (
     AgentRegisterRequest,
     CommandAckRequest,
@@ -199,6 +210,42 @@ def _host_process_authority_error(
     return None
 
 
+class AgentPBXMCP(FastMCP):
+    scope_permissions: ScopePermissions | None = None
+
+    async def list_tools(self):
+        tools = await super().list_tools()
+        identity = messaging_identity.get()
+        if identity is None:
+            return [tool for tool in tools if tool.name not in MESSAGE_TOOLS + SCOPE_TOOLS]
+        allowed = MESSAGE_TOOLS + (CALLER_TOOLS if identity.agent_type == "caller" else ())
+        if self.scope_permissions is not None and self.scope_permissions.eligible(identity):
+            allowed += SCOPE_TOOLS
+        return [tool for tool in tools if tool.name in allowed]
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]):
+        identity = messaging_identity.get()
+        if name in SCOPE_TOOLS:
+            if self.scope_permissions is None or not self.scope_permissions.eligible(identity):
+                raise ValueError("scope tools require an approved managed Agent identity")
+        elif identity is None:
+            if name in MESSAGE_TOOLS:
+                raise ValueError("managed Agent credential required")
+        elif name not in MESSAGE_TOOLS:
+            if identity.agent_type != "caller" or name not in CALLER_TOOLS:
+                raise ValueError("tool is outside the managed Agent credential scope")
+            if name not in {"pbx_agent_runbook", "pbx_joplin_status"}:
+                if arguments.get("agent_id") != identity.agent_id:
+                    raise ValueError("tool requires the authenticated Agent identity")
+                if arguments.get("reporting_agent_id") not in (None, identity.agent_id):
+                    raise ValueError("reporter must match the authenticated Agent")
+                if name == "pbx_joplin_create_document" and arguments.get("session_id") not in (
+                    None, identity.session_id
+                ):
+                    raise ValueError("note session must match the authenticated Agent")
+        return await super().call_tool(name, arguments)
+
+
 def build_mcp_server(
     store: Store,
     joplin: JoplinService | None = None,
@@ -206,8 +253,10 @@ def build_mcp_server(
     issues: IssueService | None = None,
     legacy_polling_enabled: bool = True,
     host_process_attestor: HostProcessAttestor | None = None,
+    messaging: AgentMessagingService | None = None,
+    scope_permissions: ScopePermissions | None = None,
 ) -> FastMCP:
-    mcp = FastMCP(
+    mcp = AgentPBXMCP(
         "Agent PBX",
         instructions=(
             "Report agent turn status in report mode, poll queued follow-up "
@@ -220,6 +269,82 @@ def build_mcp_server(
     operator_service = OperatorService(store)
     operator_broker_service = OperatorBrokerService(store)
     process_attestor = host_process_attestor or HostProcessAttestor()
+    mcp.scope_permissions = scope_permissions
+
+    if scope_permissions is not None:
+        def scope_actor() -> MessagingIdentity:
+            actor = messaging_identity.get()
+            if actor is None:
+                raise ValueError("managed Agent credential required")
+            return actor
+
+        @mcp.tool()
+        def pbx_scope_operations() -> dict[str, Any]:
+            """List the configured owner-reviewable operations and their exact scope."""
+            return scope_permissions.operation_catalog(scope_actor())
+
+        @mcp.tool()
+        def pbx_scope_request(
+            operation: str, reason: str, request_id: str, campaign: str | None = None,
+            argv: list[str] | None = None, cwd: str | None = None,
+        ) -> dict[str, Any]:
+            """Request an operation from the catalogue or record an unconfigured proposal for review."""
+            return scope_permissions.request(
+                scope_actor(), operation, reason, request_id, campaign, argv, cwd,
+            )
+
+        @mcp.tool()
+        def pbx_scope_status(request_id: str) -> dict[str, Any]:
+            """Read the decision or result of this session's exact scope request."""
+            return scope_permissions.status(scope_actor(), request_id)
+
+        @mcp.tool()
+        async def pbx_scope_wait(request_id: str, wait_seconds: int = 25) -> dict[str, Any]:
+            """Wait briefly in this turn for this session's exact scope decision."""
+            if not 1 <= wait_seconds <= 30:
+                raise ValueError("wait_seconds must be between 1 and 30")
+            actor = scope_actor()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + wait_seconds
+            while True:
+                result = await asyncio.to_thread(scope_permissions.status, actor, request_id)
+                remaining = deadline - loop.time()
+                if result["state"] != "pending" or remaining <= 0:
+                    return result
+                await asyncio.sleep(min(0.5, remaining))
+
+        @mcp.tool()
+        async def pbx_scope_read(request_id: str) -> dict[str, Any]:
+            """Consume one approved host read and return the provider's configured projection."""
+            # A loopback target can be served by this same event loop.
+            return await asyncio.to_thread(scope_permissions.read, scope_actor(), request_id)
+
+        @mcp.tool()
+        async def pbx_scope_execute(request_id: str) -> dict[str, Any]:
+            """Run the exact argv and cwd bound to an owner-approved local host request."""
+            return await asyncio.to_thread(scope_permissions.execute, scope_actor(), request_id)
+
+    if messaging is not None:
+        @mcp.tool()
+        def pbx_message_send(
+            recipient_id: str, message: str, message_id: str, reply_to: str | None = None
+        ) -> dict[str, Any]:
+            """Send a plain message. Use a stable UUID for retries and reply_to for a response."""
+            actor = messaging_identity.get()
+            if actor is None:
+                raise ValueError("managed Agent credential required")
+            return messaging.send(
+                actor, recipient_id=recipient_id, message=message,
+                message_id=message_id, reply_to=reply_to,
+            )
+
+        @mcp.tool()
+        def pbx_message_status(message_id: str) -> dict[str, Any]:
+            """Read the delivery status of a message involving this exact session."""
+            actor = messaging_identity.get()
+            if actor is None:
+                raise ValueError("managed Agent credential required")
+            return messaging.status(actor, message_id)
 
     def operator_delivery_call(func: Any, /, **kwargs: Any) -> dict[str, Any]:
         try:
@@ -1209,6 +1334,22 @@ def build_mcp_server(
         pbx_active: bool = True,
     ) -> dict[str, Any]:
         logger.debug("mcp.tool.start name=pbx_register_agent agent_id=%s", agent_id)
+        identity = messaging_identity.get()
+        if identity is not None:
+            registered = store.get_agent(agent_id)
+            if not registered or registered["project"] != project or agent_type != "caller":
+                raise ValueError("managed registration is bound to its existing Agent")
+            goal_metadata = {
+                key: value for key, value in (metadata or {}).items()
+                if key in {"goal", "task_goal"} and isinstance(value, str)
+            }
+            if goal_metadata:
+                registered = store.merge_agent_metadata(agent_id, goal_metadata)
+            if registered and registered["pbx_active"] != pbx_active:
+                registered = store.set_agent_pbx_active(agent_id, pbx_active)
+            if registered is None:
+                raise ValueError("managed Agent is no longer registered")
+            return registered
         request_metadata = metadata or {}
         enriched_metadata = (
             enrich_codex_session_metadata(request_metadata)
@@ -1746,6 +1887,8 @@ def create_mcp_asgi_app(
     joplin: JoplinService | None = None,
     pull_requests: PullRequestService | None = None,
     issues: IssueService | None = None,
+    messaging: AgentMessagingService | None = None,
+    scope_permissions: ScopePermissions | None = None,
 ) -> tuple[ASGIApp, FastMCP]:
     mcp = build_mcp_server(
         store,
@@ -1753,15 +1896,21 @@ def create_mcp_asgi_app(
         pull_requests=pull_requests,
         issues=issues,
         legacy_polling_enabled=config.legacy_polling_enabled,
+        messaging=messaging,
+        scope_permissions=scope_permissions,
     )
-    return BearerAuthASGIMiddleware(mcp.streamable_http_app(), store, config), mcp
+    return BearerAuthASGIMiddleware(mcp.streamable_http_app(), store, config, messaging), mcp
 
 
 class BearerAuthASGIMiddleware:
-    def __init__(self, app: ASGIApp, store: Store, config: ServerConfig) -> None:
+    def __init__(
+        self, app: ASGIApp, store: Store, config: ServerConfig,
+        messaging: AgentMessagingService | None = None,
+    ) -> None:
         self.app = app
         self.store = store
         self.config = config
+        self.messaging = messaging
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not self._auth_required():
@@ -1789,6 +1938,20 @@ class BearerAuthASGIMiddleware:
                 await JSONResponse(
                     {"detail": "controller role required"}, status_code=403
                 )(scope, receive, send)
+                return
+            if record.kind == MESSAGING_TOKEN_KIND:
+                identity = self.messaging.authenticate(record) if self.messaging else None
+                if identity is None:
+                    await JSONResponse(
+                        {"detail": "managed Agent credential is stale or unavailable"},
+                        status_code=403,
+                    )(scope, receive, send)
+                    return
+                context = messaging_identity.set(identity)
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    messaging_identity.reset(context)
                 return
             if record.allowed_agent_ids:
                 await JSONResponse(

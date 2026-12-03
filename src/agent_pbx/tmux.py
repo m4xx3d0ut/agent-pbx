@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
+from uuid import uuid4
 
 from .tmux_binary import configured_tmux_binary
 from .runtime_tmux import exact_tmux_session_target
@@ -77,6 +80,14 @@ class TmuxPane:
     @property
     def target_label(self) -> str:
         return f"{self.session_name}:{self.window_index}.{self.pane_index}"
+
+
+@dataclass(frozen=True)
+class TmuxPaneFrame:
+    pane_pid: int
+    cursor_x: int
+    cursor_y: int
+    lines: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -419,7 +430,7 @@ def pane_open_rollout_paths(
 def respawn_pane(
     target: str,
     *,
-    command: str,
+    command: str | Sequence[str],
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
     tmux_bin: str = "tmux",
@@ -440,7 +451,12 @@ def respawn_pane(
             if not ENV_KEY_PATTERN.match(key):
                 raise ValueError(f"invalid tmux environment key: {key!r}")
             args.extend(["-e", f"{key}={value}"])
-    args.append(command)
+    if isinstance(command, str):
+        args.append(command)
+    else:
+        if not command or not command[0]:
+            raise ValueError("tmux respawn requires a nonempty executable")
+        args.extend(["--", *command])
     result = subprocess.run(
         args,
         capture_output=True,
@@ -594,6 +610,24 @@ def pane_start_command(
         ).strip()
         raise RuntimeError(message)
     return result.stdout.strip()
+
+
+def pane_start_argv(
+    target: str, *, tmux_bin: str = "tmux", socket_path: str | None = None,
+) -> list[str]:
+    """Recover tmux's stored argv, including an original shell command."""
+    argv = shlex.split(pane_start_command(target, tmux_bin=tmux_bin, socket_path=socket_path))
+    if len(argv) != 1:
+        return argv
+    prefix = _runtime_tmux_command_prefix(tmux_bin=tmux_bin, socket_path=socket_path)
+    result = subprocess.run(
+        [*prefix, "show-options", "-A", "-v", "-t", target, "default-shell"],
+        capture_output=True, text=True,
+    )
+    shell = result.stdout.strip()
+    if result.returncode != 0 or not Path(shell).is_absolute():
+        raise RuntimeError("Unable to resolve the original tmux command shell")
+    return [shell, "-c", argv[0]]
 
 
 def _runtime_tmux_command_prefix(
@@ -1065,11 +1099,131 @@ def capture_pane(
     return result.stdout.rstrip("\n")
 
 
+def capture_pane_frame(
+    target: str, *, tmux_bin: str = "tmux", socket_path: str | None = None
+) -> TmuxPaneFrame | None:
+    """Read visible cells and the active cursor from one exact tmux command list."""
+
+    result = subprocess.run(
+        [
+            *_runtime_tmux_command_prefix(tmux_bin=tmux_bin, socket_path=socket_path),
+            "display-message",
+            "-p",
+            "-t",
+            target,
+            "#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode}",
+            ";",
+            "capture-pane",
+            "-p",
+            "-e",
+            "-t",
+            target,
+        ],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=2,
+    )
+    header, _, contents = result.stdout.partition("\n")
+    fields = header.split()
+    if len(fields) != 6 or fields[0] != target or fields[4:] != ["1", "0"]:
+        return None
+    if any(not value.isdecimal() for value in fields[1:4]):
+        return None
+    pid, cursor_x, cursor_y = map(int, fields[1:4])
+    lines = tuple(contents.removesuffix("\n").split("\n"))
+    if pid <= 0 or not 0 <= cursor_y < len(lines):
+        return None
+    return TmuxPaneFrame(pid, cursor_x, cursor_y, lines)
+
+
 def bracketed_paste_enabled() -> bool:
     value = os.getenv("AGENT_PBX_TUI_TMUX_BRACKETED_PASTE")
     if value is None:
         return True
     return value.strip().lower() not in FALSE_ENV_VALUES
+
+
+class TmuxDeliveryError(RuntimeError):
+    def __init__(self, stage: str, diagnostic: str, exit_code: int | None = None) -> None:
+        self.stage = stage
+        self.diagnostic = diagnostic
+        self.exit_code = exit_code
+        super().__init__(f"tmux {stage} failed ({diagnostic})")
+
+
+def _managed_tmux_delivery_step(
+    args: Sequence[str], stage: str, *, data: str | None = None,
+) -> str:
+    try:
+        return subprocess.run(
+            args, input=data, capture_output=True, text=True, check=True, timeout=3,
+        ).stdout
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "")[:1024].casefold()
+        diagnostics = {
+            "client is read-only": "read_only_client",
+            "can't find pane": "pane_missing",
+            "target pane has exited": "pane_exited",
+            "no buffer": "buffer_missing",
+            "no server running": "server_missing",
+            "error connecting": "server_unreachable",
+        }
+        code = next((code for phrase, code in diagnostics.items() if phrase in stderr), "command_failed")
+        raise TmuxDeliveryError(stage, code, exc.returncode) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise TmuxDeliveryError(stage, "command_timed_out") from exc
+    except OSError as exc:
+        raise TmuxDeliveryError(stage, "command_unavailable") from exc
+
+
+def _send_managed_tmux_prompt(
+    prefix: list[str],
+    target: str,
+    text: str,
+    *,
+    bracketed: bool,
+    delay: float,
+    on_stage: Callable[[str], None],
+) -> None:
+    name = f"agent-pbx-{uuid4().hex}"
+    enter = f"{name}-enter"
+    cleanup: set[str] = set()
+    try:
+        cleanup.add(name)
+        _managed_tmux_delivery_step([*prefix, "load-buffer", "-b", name, "-"], "load", data=text)
+        # A single LF is expanded by paste-buffer to the default CR. Without
+        # -p, it is outside the bracketed message and acts as one Enter.
+        cleanup.add(enter)
+        _managed_tmux_delivery_step([*prefix, "load-buffer", "-b", enter, "-"], "load_enter", data="\n")
+        for buffer, started, completed in (
+            (name, "paste_started", "paste_accepted"),
+            (enter, "submit_started", "submit_sent"),
+        ):
+            state = _managed_tmux_delivery_step(
+                [
+                    *prefix, "display-message", "-p", "-t", target,
+                    "#{pane_id} #{pane_in_mode} #{?pane_input_off,1,0} #{pane_dead}",
+                ],
+                started,
+            ).split()
+            if state != [target, "0", "0", "0"]:
+                raise TmuxDeliveryError(started, "pane_input_unavailable")
+            on_stage(started)
+            flags = ["-p"] if buffer == name and bracketed else []
+            _managed_tmux_delivery_step(
+                [*prefix, "paste-buffer", *flags, "-d", "-b", buffer, "-t", target], started,
+            )
+            cleanup.remove(buffer)
+            on_stage(completed)
+            if buffer == name and delay > 0:
+                time.sleep(delay)
+    finally:
+        # Each buffer belongs only to this attempt. Successful paste-buffer
+        # already deleted it. A refused command may have left it loaded.
+        for buffer in cleanup:
+            with suppress(TmuxDeliveryError):
+                _managed_tmux_delivery_step([*prefix, "delete-buffer", "-b", buffer], "cleanup")
 
 
 def send_text(
@@ -1081,7 +1235,12 @@ def send_text(
     bracketed_paste: bool | None = None,
     submit: bool = True,
     socket_path: str | None = None,
+    on_delivery_stage: Callable[[str], None] | None = None,
 ) -> bool:
+    if on_delivery_stage is not None and (
+        not submit or not socket_path or re.fullmatch(r"%[0-9]+", target) is None
+    ):
+        raise ValueError("managed prompt requires an exact pane and submit")
     mode_cleared = exit_pane_mode(
         target,
         socket_path=socket_path,
@@ -1089,6 +1248,15 @@ def send_text(
     )
     buffer_name = f"agent-pbx-{os.getpid()}"
     prefix = _runtime_tmux_command_prefix(tmux_bin=tmux_bin, socket_path=socket_path)
+    use_bracketed_paste = (
+        bracketed_paste if bracketed_paste is not None else bracketed_paste_enabled()
+    )
+    if on_delivery_stage is not None:
+        _send_managed_tmux_prompt(
+            prefix, target, text, bracketed=use_bracketed_paste,
+            delay=submit_delay_seconds, on_stage=on_delivery_stage,
+        )
+        return mode_cleared
     subprocess.run(
         [*prefix, "load-buffer", "-b", buffer_name, "-"],
         input=text,
@@ -1096,9 +1264,6 @@ def send_text(
         text=True,
     )
     paste_cmd = [*prefix, "paste-buffer"]
-    use_bracketed_paste = (
-        bracketed_paste if bracketed_paste is not None else bracketed_paste_enabled()
-    )
     if use_bracketed_paste:
         paste_cmd.append("-p")
     paste_cmd.extend(["-d", "-b", buffer_name, "-t", target])

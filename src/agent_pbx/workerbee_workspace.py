@@ -254,19 +254,23 @@ class WorkerBeeWorkspaceBinding:
         return result
 
 
-def _atomic_private_json(path: Path, payload: Mapping[str, Any]) -> None:
+def _atomic_private_json(
+    path: Path, payload: Mapping[str, Any], *, create_only: bool = False
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.parent.chmod(0o700)
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
     try:
-        with temporary.open("w", encoding="utf-8") as handle:
+        with temporary.open("x", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), 0o600)
             json.dump(payload, handle, indent=2, sort_keys=True)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        path.chmod(0o600)
+        if create_only:
+            os.link(temporary, path)
+        else:
+            os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -417,6 +421,14 @@ class WorkerBeeWorkspaceService:
                 "WORKERBEE_BACKEND_UNSUPPORTED",
                 f"Unsupported WorkerBee backend: {backend}",
             )
+        return self._store_prepared_binding(binding, runtime=runtime)
+
+    def _store_prepared_binding(
+        self,
+        binding: WorkerBeeWorkspaceBinding,
+        *,
+        runtime: WorkerBeeRuntimeSelection,
+    ) -> WorkerBeeWorkspaceBinding:
         _atomic_private_json(self._receipt_path(binding.binding_id), binding.public_dict())
         return binding
 

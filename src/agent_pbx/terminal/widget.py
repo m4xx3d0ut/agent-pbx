@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 from time import perf_counter
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 from rich.style import Style
 from rich.text import Text
@@ -33,8 +33,15 @@ _KEY_BYTES: dict[str, bytes] = {
     "left": b"\x1b[D",
     "home": b"\x1b[H",
     "end": b"\x1b[F",
+    "ctrl+up": b"\x1b[1;5A",
+    "ctrl+down": b"\x1b[1;5B",
+    "ctrl+right": b"\x1b[1;5C",
+    "ctrl+left": b"\x1b[1;5D",
+    "ctrl+home": b"\x1b[1;5H",
+    "ctrl+end": b"\x1b[1;5F",
     "insert": b"\x1b[2~",
     "delete": b"\x1b[3~",
+    "ctrl+delete": b"\x1b[3;5~",
     "pageup": b"\x1b[5~",
     "pagedown": b"\x1b[6~",
     "ctrl+enter": b"\n",
@@ -212,6 +219,10 @@ class PbxTerminalSurface(Widget):
         self.process: PtyProcess | None = None
         self.target = ""
         self.read_only_client = False
+        self.input_guard: Callable[[], bool] | None = None
+        self.input_attempted: Callable[[], None] | None = None
+        self.on_intentional_input: Callable[[str, bool], bool] | None = None
+        self.on_unbuffered_input: Callable[[], bool] | None = None
         self.total_pty_bytes = 0
         self._transition_message = ""
         self._poll_timer: Timer | None = None
@@ -303,20 +314,38 @@ class PbxTerminalSurface(Widget):
             process.close()
         self.target = ""
         self.read_only_client = False
+        self.input_guard = None
+        self.input_attempted = None
         if not preserve_transition:
             self._transition_message = ""
         self.refresh()
 
-    def write(self, data: bytes) -> bool:
+    def input_process(self) -> PtyProcess | None:
         if (
             self.transitioning
             or not self.attached
             or self.read_only_client
-            or self.process is None
+            or (self.input_guard is not None and not self.input_guard())
         ):
+            return None
+        return self.process
+
+    def write(self, data: bytes) -> bool:
+        process = self.input_process()
+        if process is None:
             return False
-        self.process.write(data)
+        if self.input_attempted is not None:
+            self.input_attempted()
+        process.write(data)
         return True
+
+    def write_buffered_input(self, data: bytes) -> int:
+        process = self.input_process()
+        if process is None:
+            return 0
+        if self.input_attempted is not None:
+            self.input_attempted()
+        return process.write_once(data)
 
     def set_scroll_mode(self, mode: str) -> None:
         self.scroll_mode = normalize_embedded_scroll_mode(mode)
@@ -398,6 +427,22 @@ class PbxTerminalSurface(Widget):
         return changed
 
     async def _on_key(self, event: events.Key) -> None:
+        if (
+            event.is_printable and event.character
+            and self.on_intentional_input is not None
+            and self.on_intentional_input(event.character, False)
+        ):
+            event.stop()
+            event.prevent_default()
+            return
+        if (
+            event.key in {"enter", "return", "backspace", "delete"}
+            and self.on_unbuffered_input is not None
+            and self.on_unbuffered_input()
+        ):
+            event.stop()
+            event.prevent_default()
+            return
         if self.transitioning:
             event.stop()
             event.prevent_default()
@@ -419,22 +464,36 @@ class PbxTerminalSurface(Widget):
             event.stop()
             event.prevent_default()
             return
-        if re.fullmatch(r"f(?:[1-9]|1[0-9]|2[0-4])", normalized):
+        if (
+            re.fullmatch(r"f(?:[1-9]|1[0-9]|2[0-4])", normalized)
+            or self.read_only_client and normalized in {"tab", "shift+tab"}
+        ):
             await super()._on_key(event)
             return
         data = terminal_key_bytes(event.key, event.character)
-        if data is None or not self.write(data):
+        if data is None:
+            await super()._on_key(event)
+            return
+        if not self.write(data) and not (self.read_only_client or self.input_guard is not None):
             await super()._on_key(event)
             return
         event.stop()
         event.prevent_default()
 
     def on_paste(self, event: events.Paste) -> None:
+        if self.on_intentional_input is not None and self.on_intentional_input(event.text, True):
+            event.stop()
+            event.prevent_default()
+            return
         if self.transitioning:
             event.stop()
             event.prevent_default()
             return
-        if self.write(b"\x1b[200~" + event.text.encode("utf-8") + b"\x1b[201~"):
+        if (
+            self.write(b"\x1b[200~" + event.text.encode("utf-8") + b"\x1b[201~")
+            or self.read_only_client
+            or self.input_guard is not None
+        ):
             event.stop()
             event.prevent_default()
 

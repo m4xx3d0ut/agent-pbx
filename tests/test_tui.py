@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -4250,6 +4251,84 @@ async def test_tui_joplin_to_latest_uses_bounded_native_loading_surface(
         assert "capture fallback is disabled" in stream.text
 
 
+@pytest.mark.parametrize("entry", ["f4", "latest-tab"])
+async def test_tui_managed_attach_keeps_early_input_out_of_left_panel_shortcuts(
+    monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    from textual.events import Paste
+
+    app = AgentPBXTUI(server="http://127.0.0.1:1", tmux_direct=True)
+    lookup_started = asyncio.Event()
+    finish_lookup = asyncio.Event()
+    actions: list[str] = []
+
+    async def fetch(*_args, **_kwargs):
+        lookup_started.set()
+        await finish_lookup.wait()
+        return None
+
+    async def stop():
+        actions.append("stop")
+
+    async def skip(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(app, "fetch_tmux_runtime_mapping", fetch)
+    monkeypatch.setattr(app, "stop_selected_operator", stop)
+    for name in (
+        "refresh_agents", "refresh_events", "refresh_joplin_status", "load_codex_config",
+        "refresh_codex_posture", "stream_events", "stream_events_v2",
+    ):
+        monkeypatch.setattr(app, name, skip)
+    async with httpx.AsyncClient(
+        base_url="http://fixture.invalid",
+        transport=httpx.MockTransport(lambda request: httpx.Response(503, request=request)),
+    ) as client:
+        monkeypatch.setattr(app, "api_client", lambda: client)
+        async with app.run_test(size=(120, 32)) as pilot:
+            app.agents = {"operator-fixture": {
+                "agent_id": "operator-fixture", "agent_type": "operator",
+                "project": "fixture", "status": "working", "last_seen_at": 100.0,
+            }}
+            app.selected_agent_id = "operator-fixture"
+            app.joplin_configured = True
+            app.embedded_terminal_v2_enabled = True
+            app.visible_idle_terminal = True
+            app.legacy_terminal_capture_enabled = False
+            app.query_one("#agent-tabs", TabbedContent).active = "joplin-tab"
+            await pilot.pause()
+            if entry == "f4":
+                await pilot.press("f4")
+            else:
+                app.query_one("#agent-tabs", TabbedContent).active = "latest-tab"
+            await asyncio.wait_for(lookup_started.wait(), timeout=2)
+            await pilot.pause()
+            surface = app.query_one("#pbx-terminal-surface", PbxTerminalSurface)
+            assert surface.transitioning and not surface.attached
+            if entry == "f4":
+                assert app.focused is surface
+            await pilot.press("x")
+            left = app.query_one("#agents", DataTable)
+            left.focus()
+            await pilot.pause()
+            await pilot.press("o", "x")
+            app.post_message(Paste("early draft"))
+            await pilot.pause()
+            assert app.focused is left and actions == []
+            assert "Input unsent" in app.visible_idle_input_notice
+            assert "early draft" not in app.query_one("#tmux-message", TextArea).text
+
+            await pilot.press("f1", "x")
+            await pilot.pause()
+            assert actions == ["stop"]
+
+            surface.focus()
+            await pilot.pause()
+            await pilot.press("x")
+            assert actions == ["stop"]
+            finish_lookup.set()
+
+
 async def test_tui_already_latest_f4_keeps_attached_native_terminal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5004,11 +5083,11 @@ async def test_tui_managed_resume_retries_lease_on_exact_dedicated_server(
     launch_env = launch_calls[-1]["env"]
     assert isinstance(launch_env, dict)
     assert str(launch_env["PATH"]).split(os.pathsep)[0] == str(tmp_path)
-    assert shlex.split(str(respawn_calls[-1]["command"]))[0] == str(codex_binary)
-    assert "session-a" in str(respawn_calls[-1]["command"])
-    assert 'model="gpt-5.6-terra"' in str(respawn_calls[-1]["command"])
-    assert 'model_reasoning_effort="max"' in str(respawn_calls[-1]["command"])
-    assert "mcp_servers.workerbee=" in str(respawn_calls[-1]["command"])
+    assert respawn_calls[-1]["command"][0] == str(codex_binary)
+    assert "session-a" in shlex.join(respawn_calls[-1]["command"])
+    assert 'model="gpt-5.6-terra"' in shlex.join(respawn_calls[-1]["command"])
+    assert 'model_reasoning_effort="max"' in shlex.join(respawn_calls[-1]["command"])
+    assert "mcp_servers.workerbee=" in shlex.join(respawn_calls[-1]["command"])
     assert "workerbee_v1_manifest_deploy_local" in str(
         respawn_calls[-1]["command"]
     )
@@ -5225,7 +5304,7 @@ async def test_tui_managed_cross_server_resume_scopes_linked_git_profile_to_edit
         }
         assert await app.resume_tmux_codex_in_managed_runtime(agent_id) is True
 
-    command = str(respawns[0]["command"])
+    command = shlex.join(respawns[0]["command"])
     assert shlex.split(command)[0] == str(codex_binary)
     assert (f'default_permissions="{LINKED_EDIT_PERMISSION_PROFILE}"' in command) is expects_profile
     assert (f"permissions.{LINKED_EDIT_PERMISSION_PROFILE}=" in command) is expects_profile
@@ -9217,6 +9296,33 @@ async def test_tui_linked_git_broker_requires_exact_stopped_terminal_posture(
 
 
 @pytest.mark.asyncio
+async def test_tui_broker_transient_list_backoff_stops_on_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = AgentPBXTUI(server="http://127.0.0.1:8765")
+    notifications = []
+    monkeypatch.setattr(app, "notify", lambda message, **_: notifications.append(message))
+    outcomes = iter([503, 503, 200, 503])
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        return httpx.Response(next(outcomes), json={"requests": []})
+
+    async with httpx.AsyncClient(base_url=app.server, transport=httpx.MockTransport(reply)) as client:
+        monkeypatch.setattr(app, "api_client", lambda: client)
+        await app.process_operator_broker_requests()
+        assert app.operator_broker_poll_delay == 2.0
+        await app.process_operator_broker_requests()
+        assert app.operator_broker_poll_delay == 4.0
+        assert len(notifications) == 1
+        await app.process_operator_broker_requests()
+        assert app.operator_broker_retry_at == 0.0
+        await app.process_operator_broker_requests()
+
+    assert all("list failed (HTTP 503)" in message for message in notifications)
+    assert len(notifications) == 2
+
+
 async def test_tui_root_supervised_broker_executes_exact_stop_commit_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -19480,7 +19586,7 @@ async def test_tui_resume_operator_uses_previous_session_when_live_pane_exists(
     assert respawns[0]["pane_id"] == "%152"
     assert respawns[0]["tmux_bin"] == "/opt/tmux-3.7c"
     assert respawns[0]["socket_path"] == "/tmp/agent-pbx-test-runtime.sock"
-    launch_argv = shlex.split(str(respawns[0]["command"]))
+    launch_argv = respawns[0]["command"]
     assert launch_argv[:4] == ["codex", "resume", "--cd", preserved_cwd]
     assert launch_argv[-1] == "old-session"
     assert "-c" in launch_argv
@@ -19933,7 +20039,7 @@ async def test_tui_restart_tmux_caller_resumes_known_session(monkeypatch) -> Non
     assert respawns[0]["target"] == "%10"
     assert respawns[0]["tmux_bin"] == "/opt/tmux-3.7c"
     assert respawns[0]["socket_path"] == "/tmp/agent-pbx-test-runtime.sock"
-    launch_argv = shlex.split(str(respawns[0]["command"]))
+    launch_argv = respawns[0]["command"]
     assert launch_argv[:5] == [
         "codex",
         "--search",
@@ -20209,14 +20315,26 @@ async def test_tui_respawn_restart_pane_rolls_back_in_same_pane_after_failure(
         "pane_is_live",
         lambda _target, **_kwargs: len(respawns) >= 3,
     )
+    monkeypatch.setattr(
+        tmux_support,
+        "capture_pane",
+        lambda _target, **_kwargs: {
+            1: "First launch failed with fixture-token",
+            2: "Second launch failed",
+            3: "Codex ready",
+        }[len(respawns)],
+    )
 
-    with pytest.raises(RuntimeError, match="restored the prior command"):
+    with pytest.raises(RuntimeError, match="restored the prior command") as failure:
         await app.respawn_restart_pane(
             pane_id="%10",
             command="codex resume new-session",
             label="agent-1",
             cwd="/tmp/project",
-            env={"AGENT_PBX_RESUME_CODEX_SESSION_ID": "new-session"},
+            env={
+                "AGENT_PBX_RESUME_CODEX_SESSION_ID": "new-session",
+                "AGENT_PBX_TOKEN": "fixture-token",
+            },
             rollback_command="codex resume prior-session",
             rollback_cwd="/tmp/project",
             rollback_env={"AGENT_PBX_RESUME_CODEX_SESSION_ID": "prior-session"},
@@ -20224,10 +20342,14 @@ async def test_tui_respawn_restart_pane_rolls_back_in_same_pane_after_failure(
             socket_path="/tmp/agent-pbx-runtime.sock",
         )
 
+    message = str(failure.value)
+    assert "First launch failed with [redacted]" in message
+    assert "Second launch failed" in message
+    assert "fixture-token" not in message
     assert [record["target"] for record in respawns] == ["%10", "%10", "%10"]
     assert [record["command"] for record in respawns] == [
-        "codex resume new-session",
-        "codex resume new-session",
+        ["codex", "resume", "new-session"],
+        ["codex", "resume", "new-session"],
         "codex resume prior-session",
     ]
     assert remain_on_exit == [True, False]
@@ -20242,10 +20364,10 @@ async def test_tui_respawn_restart_pane_retains_dead_pane_when_rollback_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app = AgentPBXTUI(server="http://127.0.0.1:8765")
-    respawns: list[str] = []
+    respawns: list[object] = []
 
     def fake_respawn(_target: str, **kwargs: object) -> None:
-        respawns.append(str(kwargs["command"]))
+        respawns.append(kwargs["command"])
 
     monkeypatch.setattr("agent_pbx.tui.CODEX_RESTART_LAUNCH_ATTEMPTS", 1)
     monkeypatch.setattr("agent_pbx.tui.CODEX_RESTART_STABILIZE_SECONDS", 0.0)
@@ -20273,8 +20395,16 @@ async def test_tui_respawn_restart_pane_retains_dead_pane_when_rollback_fails(
         "pane_dead_status",
         lambda _target, **_kwargs: 17,
     )
+    monkeypatch.setattr(
+        tmux_support,
+        "capture_pane",
+        lambda _target, **_kwargs: (
+            "Replacement configuration rejected" if len(respawns) == 1
+            else "Recovery bootstrap was already consumed"
+        ),
+    )
 
-    with pytest.raises(RuntimeError, match="exited with status 17"):
+    with pytest.raises(RuntimeError, match="exited with status 17") as failure:
         await app.respawn_restart_pane(
             pane_id="%10",
             command="codex resume new-session",
@@ -20284,8 +20414,10 @@ async def test_tui_respawn_restart_pane_retains_dead_pane_when_rollback_fails(
             socket_path="/tmp/agent-pbx-runtime.sock",
         )
 
+    assert "Replacement configuration rejected" in str(failure.value)
+    assert "Recovery bootstrap was already consumed" in str(failure.value)
     assert respawns == [
-        "codex resume new-session",
+        ["codex", "resume", "new-session"],
         "codex resume prior-session",
     ]
     assert remain_on_exit == [True]
@@ -20366,7 +20498,7 @@ async def test_tui_respawn_restart_pane_rolls_back_on_codex_lease_dialog(
         )
 
     assert [record["command"] for record in respawns] == [
-        "codex resume new-session",
+        ["codex", "resume", "new-session"],
         "codex resume prior-session",
     ]
     assert remain_on_exit == [True, False]
@@ -20375,6 +20507,51 @@ async def test_tui_respawn_restart_pane_rolls_back_on_codex_lease_dialog(
         record["socket_path"] == "/tmp/agent-pbx-runtime.sock"
         for record in respawns
     )
+
+
+async def test_tui_caller_restart_uses_admitted_launcher_for_rollback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    launcher = tmp_path / "caller launcher"
+    launcher.write_text("#!/bin/sh\nexit 0\n")
+    launcher.chmod(0o700)
+    monkeypatch.setenv(
+        "AGENT_PBX_TUI_CALLER_CODEX_LAUNCHERS",
+        json.dumps({"agent-1": str(launcher)}),
+    )
+    app = AgentPBXTUI(server="http://127.0.0.1:8765")
+    pane = tmux_support.TmuxPane(
+        "agent-pbx", "0", "0", "%10", True, "codex",
+        "agent-pbx", str(tmp_path), 100, 30, 200,
+    )
+    agent = {
+        "project": "demo",
+        "metadata": {"cwd": str(tmp_path), "codex_session_id": "session-1"},
+    }
+    app.agents["agent-1"] = agent
+    monkeypatch.setattr(app, "qualified_tmux_lifecycle_pane", AsyncMock(return_value=SimpleNamespace(
+        pane=pane, runtime_kwargs={"socket_path": "/tmp/agent-pbx-test-runtime.sock"},
+    )))
+    monkeypatch.setattr(app, "workerbee_profile_for_lifecycle_agent", AsyncMock(
+        return_value=(agent, "local-deploy"),
+    ))
+    monkeypatch.setattr(app, "ensure_codex_resume_session_available", AsyncMock(return_value=True))
+    monkeypatch.setattr(app, "prepare_agent_message_launch", AsyncMock(return_value=(None, {})))
+    monkeypatch.setattr(app, "prepare_workerbee_gateway_launch", AsyncMock(return_value=None))
+    saved_launch = AsyncMock(side_effect=AssertionError("spent launcher replayed"))
+    monkeypatch.setattr(app, "restart_rollback_command", saved_launch)
+    respawn = AsyncMock(side_effect=RuntimeError("fixture rollback"))
+    monkeypatch.setattr(app, "respawn_restart_pane", respawn)
+
+    assert not await app.relaunch_caller_codex("agent-1", pane)
+    saved_launch.assert_not_awaited()
+    launch = respawn.await_args.kwargs
+    expected = [str(launcher), "resume", "--cd", str(tmp_path)]
+    assert shlex.split(launch["command"])[:4] == expected
+    assert launch["rollback_command"][:4] == expected
+    assert launch["rollback_command"][-1] == "session-1"
+    assert launch["rollback_env"]["AGENT_PBX_RESUME_CODEX_SESSION_ID"] == "session-1"
+    assert app.runtime_migration_error_by_agent["agent-1"].endswith("fixture rollback")
 
 
 async def test_tui_restart_tmux_caller_uses_current_shell_for_unknown_launch_command(
@@ -20439,6 +20616,9 @@ async def test_tui_restart_tmux_caller_uses_current_shell_for_unknown_launch_com
         "pane_start_command",
         lambda target, **_kwargs: "zsh",
     )
+    monkeypatch.setattr(
+        tmux_support, "pane_start_argv", lambda target, **_kwargs: ["/bin/zsh", "-c", "zsh"],
+    )
 
     async with app.run_test():
         app.agents = {
@@ -20464,7 +20644,7 @@ async def test_tui_restart_tmux_caller_uses_current_shell_for_unknown_launch_com
         await app.restart_tmux_codex_session("agent-1")
 
     assert respawns[0]["target"] == "%10"
-    launch_argv = shlex.split(str(respawns[0]["command"]))
+    launch_argv = respawns[0]["command"]
     assert launch_argv[:4] == [
         "codex",
         "resume",
@@ -20892,7 +21072,7 @@ async def test_tui_restart_operator_root_resumes_current_session(monkeypatch) ->
         )
 
     assert respawns[0]["target"] == "%30"
-    launch_argv = shlex.split(str(respawns[0]["command"]))
+    launch_argv = respawns[0]["command"]
     assert launch_argv[:4] == ["codex", "resume", "--cd", str(Path.cwd())]
     assert launch_argv[-1] == "current-session"
     assert "-c" in launch_argv
@@ -21319,8 +21499,8 @@ async def test_tui_sol_restart_rolls_back_when_codex_reports_external_lease(
     assert restarted is False
     assert len(configured) == 1
     assert len(respawns) == 2
-    assert respawns[1]["command"] == "codex resume current-session"
-    assert 'model="gpt-5.6-sol"' in shlex.split(str(respawns[0]["command"]))
+    assert respawns[1]["command"] == ["codex", "resume", "current-session"]
+    assert 'model="gpt-5.6-sol"' in respawns[0]["command"]
     assert app.agents["operator-0"]["metadata"]["codex_model_preset"] == "terra-5.6-max"
     assert any("lease dialog" in message for message in notifications)
 
@@ -21499,7 +21679,7 @@ async def test_tui_fork_restart_replaces_stale_source_resume_with_codex_fork(
     )
 
     assert restarted is True
-    argv = shlex.split(str(respawns[0]["command"]))
+    argv = respawns[0]["command"]
     assert argv[0] == "codex"
     assert "fork" in argv
     assert "resume" not in argv
@@ -22022,7 +22202,7 @@ async def test_tui_restart_review_fork_resumes_with_approval_overrides(
 
     assert respawns
     assert respawns[0]["target"] == "%20"
-    argv = shlex.split(str(respawns[0]["command"]))
+    argv = respawns[0]["command"]
     assert argv[:2] == ["codex", "resume"]
     assert "--sandbox" in argv
     assert "workspace-write" in argv
@@ -22279,7 +22459,7 @@ async def test_tui_restart_review_fork_falls_back_when_resume_encrypted_content_
         await app.restart_tmux_codex_session("operator-0-fork-caller-review-1")
 
     assert respawns[0]["target"] == "%20"
-    argv = shlex.split(str(respawns[0]["command"]))
+    argv = respawns[0]["command"]
     assert argv[0] == "codex"
     assert "resume" not in argv
     assert "fork" not in argv
@@ -23643,6 +23823,58 @@ async def test_tui_unseen_latest_tracking_clears_when_seen() -> None:
         app.mark_latest_seen("agent-1")
 
     assert app.unseen_latest_agent_ids == set()
+
+
+async def test_tui_f8_opens_scope_review_and_clears_resolved_banner(monkeypatch) -> None:
+    from agent_pbx.ui.screens.scope_permissions import ScopePermissionsScreen
+
+    app = AgentPBXTUI(server="http://127.0.0.1:8765", token="fixture")
+    monkeypatch.setattr(app, "scope_permissions_available", lambda: True)
+    app.scope_review_session.mode = "off"
+    pending = 2
+
+    class ScopeClient:
+        async def get(self, path, **_kwargs):
+            request = httpx.Request("GET", f"http://fixture{path}")
+            if path == "/v1/scope-permissions/attention":
+                return httpx.Response(200, json={"pending": pending}, request=request)
+            return httpx.Response(503, request=request)
+
+    async with app.run_test() as pilot:
+        monkeypatch.setattr(app, "api_client", lambda: ScopeClient())
+        await app.refresh_scope_attention()
+        attention = app.query_one("#attention", Static)
+        assert attention.has_class("scope-approval-active")
+        assert "2 pending" in str(attention.renderable)
+
+        await pilot.press("f8")
+        assert isinstance(app.screen, ScopePermissionsScreen)
+        assert not app.screen.review_key
+        pending = 0
+        await app.refresh_scope_attention()
+        await pilot.press("escape")
+        await app.refresh_scope_attention()
+        assert not attention.has_class("scope-approval-active")
+        assert "SCOPE REVIEW" not in str(attention.renderable)
+
+
+async def test_tui_scope_banner_uses_unlocked_review_with_older_daemon(monkeypatch) -> None:
+    app = AgentPBXTUI(server="http://127.0.0.1:8765", token="fixture")
+    app.scope_review_session.mode = "session"
+    app.scope_review_session.key = "owner-review"
+
+    class LegacyClient:
+        async def get(self, path, *, headers):
+            request = httpx.Request("GET", f"http://fixture{path}")
+            if path.endswith("/attention"):
+                return httpx.Response(404, request=request)
+            assert path == "/v1/scope-permissions"
+            assert headers["X-Agent-PBX-Scope-Review"] == "owner-review"
+            return httpx.Response(200, json={"requests": [{}]}, request=request)
+
+    monkeypatch.setattr(app, "api_client", lambda: LegacyClient())
+    await app.refresh_scope_attention()
+    assert app.pending_scope_permission_count == 1
 
 
 async def test_tui_f8_focuses_and_clears_one_alert_at_a_time() -> None:
@@ -28329,6 +28561,38 @@ def test_tui_caller_trusted_workbench_profile_uses_reviewed_registry() -> None:
     assert "workerbee_v1_bundle_export" in workerbee_config
     assert "workerbee_v1_publish" not in workerbee_config
     assert "workerbee_v1_manifest_deploy_remote_k1s" not in workerbee_config
+
+
+@pytest.mark.parametrize(
+    ("digest", "source_mode", "backend", "catalogue", "expect_exec"),
+    [
+        ("a" * 64, "native-direct", "oss", "full", True),
+        (None, "native-direct", "oss", "full", False),
+        ("invalid", "native-direct", "oss", "full", False),
+        ("a" * 64, "snapshot-import", "oss", "full", False),
+        ("a" * 64, "native-direct", "platform_debug", "full", False),
+        ("a" * 64, "native-direct", "oss", "profile", False),
+    ],
+)
+def test_tui_caller_launch_uses_full_catalogue_only_with_admitted_oss_lease(
+    digest, source_mode, backend, catalogue, expect_exec,
+) -> None:
+    binding = {
+        "gateway_url": "http://127.0.0.1:8765/workerbee-mcp/fixture",
+        "lease": {
+            "profile": "local-deploy",
+            "backend": backend,
+            "source_mode": source_mode,
+            "project_id": "f172ca8f-80f1-4282-b5e9-8a2fbd968038",
+            "route_revision": 1,
+            "native_catalog_mode": catalogue,
+            "caller_admission_sha256": digest,
+            "allowed_tools": ["workerbee_v1_capabilities", "workerbee_v1_exec"],
+        },
+    }
+    overrides = caller_workerbee_mcp_config_overrides("local-deploy", gateway_binding=binding)
+    assert "workerbee_v1_capabilities" in overrides[0]
+    assert ("workerbee_v1_exec" in overrides[0]) is expect_exec
 
 
 def test_tui_workerbee_gateway_binding_replaces_direct_transport_and_sets_env() -> None:

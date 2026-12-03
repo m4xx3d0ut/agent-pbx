@@ -5,7 +5,7 @@ from uuid import UUID
 
 from .workerbee import agent_cwd
 from .workerbee_cutover import DB_NAME
-from .workerbee_edge_composition import ManagedEdgeAdapter, ManagedEdgeWorkspaceService
+from .workerbee_edge_composition import ManagedEdgeAdapter, ManagedEdgeConfig, ManagedEdgeWorkspaceService
 from .workerbee_gateway import (
     WorkerBeeGatewayError,
     WorkerBeeGatewayService,
@@ -59,6 +59,10 @@ def require_configured_project_scopes(
             or scope.initial_backend not in {"oss", "platform_debug"}
         ):
             raise ValueError("Invalid or overlapping managed WorkerBee project declaration")
+        if scope.edge is not None:
+            if type(scope.edge) is not ManagedEdgeConfig or scope.edge.manage_default:
+                raise ValueError("A project owner must be independent of the daemon default")
+            scope.edge.validated()
         by_id[scope.project_id] = scope
         agent_ids.update(scope.agent_ids)
         roots.append(scope.source_root)
@@ -145,7 +149,7 @@ class WorkerBeeProjectServices:
         self.default_workspaces = default_workspaces
         for scope in declarations:
             scoped = WorkerBeeProjectService(
-                root, scope, edge_config, store=store, gateway_defaults=gateway_defaults
+                root, scope, scope.edge or edge_config, store=store, gateway_defaults=gateway_defaults
             )
             self.by_id[scope.project_id] = scoped
             for agent_id in scope.agent_ids:

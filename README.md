@@ -76,6 +76,9 @@ See [the architecture overview](https://github.com/m4xx3d0ut/agent-pbx/blob/dev/
 [the accepted architecture decisions](https://github.com/m4xx3d0ut/agent-pbx/blob/dev/docs/adr/README.md) for the complete
 control-plane and compatibility boundaries.
 
+Owner-configured approvals for managed host operations are covered in the
+[opt-in host scope permissions guide](docs/host-scope-permissions.md).
+
 ### Why PBX?
 
 The name borrows from telephony. A PBX, traditionally a private branch exchange,

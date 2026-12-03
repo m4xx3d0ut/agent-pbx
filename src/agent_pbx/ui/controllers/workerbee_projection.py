@@ -181,6 +181,15 @@ class WorkerBeeProjectionController(TUIController[Any]):
             lines.extend(["", "Status: unavailable"])
             return "\n".join(lines)
 
+        if status.get("status_source") == "project_route":
+            lines.extend([
+                "",
+                f"Runtime project: {status.get('project') or '-'}",
+                "Status: bound to the selected backend",
+                "Workload details are available on demand through this project's gateway.",
+            ])
+            return "\n".join(lines)
+
         project = str(status.get("project") or "-")
         mode = str(status.get("mode") or "-")
         status_kind = str(status.get("status_kind") or "-")

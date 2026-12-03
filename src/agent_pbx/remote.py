@@ -13,6 +13,7 @@ from .auth import ClientPrincipal, principal_from_record
 from .config import ServerConfig
 from .runtime_tmux import tmux_client_attach_command, validate_tmux_socket
 from .security import constant_time_equal
+from .agent_messaging import TOKEN_KIND as MESSAGING_TOKEN_KIND
 from .store import Store, TokenRecord
 
 
@@ -93,6 +94,8 @@ def authenticate_websocket(
     record = store.verify_token(raw_token)
     if record is None:
         raise RemoteAuthError(4401, "bearer token is invalid, expired, or revoked")
+    if record.kind == MESSAGING_TOKEN_KIND:
+        raise RemoteAuthError(4403, "managed Agent credential is scoped to the Agent PBX MCP")
     if record.audience and record.audience != config.remote_audience:
         raise RemoteAuthError(4403, "bearer token audience does not match this server")
     return principal_from_record(record), raw_token

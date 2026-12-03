@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import json
+from hashlib import sha256
+from pathlib import Path
 from typing import Any, Mapping
 
 from .config import (
@@ -10,6 +12,7 @@ from .config import (
     env_operator_workerbee_default_profile,
 )
 from .store import Store
+from .scope_loopback import read_owner_scope_profile
 from .workerbee_modes import (
     WORKERBEE_EXECUTION_CONTROLLED_RUN,
     WORKERBEE_EXECUTION_INTERACTIVE,
@@ -40,6 +43,7 @@ from .workerbee_profile import (
 
 
 WORKERBEE_ACCESS_CONTROL_MODE_ENV = "AGENT_PBX_WORKERBEE_ACCESS_CONTROL_MODE"
+WORKERBEE_CALLER_ADMISSIONS_ENV = "AGENT_PBX_WORKERBEE_CALLER_ADMISSIONS_FILE"
 WORKERBEE_SOURCE_MODE_CONTROL_ENV = "AGENT_PBX_WORKERBEE_SOURCE_MODE_CONTROL_MODE"
 WORKERBEE_SOURCE_MODE_CEILING_ENV = "AGENT_PBX_WORKERBEE_SOURCE_MODE_CEILING_JSON"
 WORKERBEE_EXECUTION_LANE_CONTROL_ENV = (
@@ -79,9 +83,48 @@ class WorkerBeeAccessPolicyService:
         store: Store,
         *,
         environ: Mapping[str, str] | None = None,
+        allow_caller_admissions: bool = False,
     ) -> None:
         self.store = store
         self.environ = dict(os.environ if environ is None else environ)
+        self.caller_admissions = (
+            self.environ.get(WORKERBEE_CALLER_ADMISSIONS_ENV, "") if allow_caller_admissions else ""
+        )
+
+    def caller_admission(
+        self, *, agent_id: str, project_id: str, source_root: str, workspace_policy_digest: str,
+    ) -> str | None:
+        if not self.caller_admissions or self.posture()["profile_ceiling"] != WORKERBEE_PROFILE_TRUSTED_WORKBENCH:
+            return None
+        agent = self.store.get_agent(agent_id)
+        if not agent or not agent["pbx_active"] or agent["agent_type"] != "caller":
+            return None
+        metadata = agent.get("metadata") or {}
+        if metadata.get("access_mode") == "review_readonly" or metadata.get("fork_purpose") == "review":
+            return None
+        work_root = metadata.get("work_root") or metadata.get("cwd")
+        if not isinstance(work_root, str) or not Path(work_root).is_absolute():
+            return None
+        try:
+            root = Path(work_root).resolve(strict=True)
+            if str(root) != source_root:
+                return None
+            doc = read_owner_scope_profile(self.caller_admissions)
+        except (OSError, ValueError, RuntimeError):
+            return None
+        if (
+            not isinstance(doc, dict) or set(doc) != {"version", "callers"}
+            or type(doc["version"]) is not int or doc["version"] != 1
+            or not isinstance(doc["callers"], dict)
+        ):
+            return None
+        exact = {
+            "project_id": project_id, "project": agent["project"],
+            "work_root": source_root, "workspace_policy_digest": workspace_policy_digest,
+        }
+        if doc["callers"].get(agent_id) != exact:
+            return None
+        return sha256(json.dumps([agent_id, exact], sort_keys=True).encode()).hexdigest()
 
     def posture(self) -> dict[str, Any]:
         control = str(

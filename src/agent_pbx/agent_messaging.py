@@ -1,0 +1,511 @@
+"""Session-authenticated plain messages over managed PBX delivery."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import logging
+import os
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any, Iterator
+from uuid import UUID, uuid4
+
+from websockets.exceptions import WebSocketException
+
+from .codex.event_bridge import AppServerBridgeError
+from .codex.queue_delivery import (
+    QUEUE_TARGET_ENV,
+    CodexQueueDelivery,
+    QueueBusy,
+    QueueReceipt,
+    QueueTarget,
+    QueueUnavailable,
+)
+from .security import generate_token
+from .terminal_delivery import (
+    IdleTargetDeliveryOutcome,
+    IdleTargetDeliveryRequest,
+    IdleTargetDeliveryService,
+    ManagedTerminalIdentity,
+)
+
+TOKEN_KIND = "managed-agent-messaging"
+TOKEN_ENV = "AGENT_PBX_MESSAGING_TOKEN"
+MESSAGE_TOOLS = ("pbx_message_send", "pbx_message_status")
+CALLER_TOOLS = (
+    "pbx_agent_runbook", "pbx_register_agent", "pbx_report_turn", "pbx_set_active",
+    "pbx_pr_context", "pbx_issue_context", "pbx_joplin_status",
+    "pbx_joplin_create_document",
+)
+RETRY_OUTCOMES = {
+    IdleTargetDeliveryOutcome.TARGET_NOT_READY,
+    IdleTargetDeliveryOutcome.OVERLAY_ACTIVE,
+    IdleTargetDeliveryOutcome.STALE_MAPPING,
+}
+RETRY_REASONS = {"writer_lease_unavailable", "mapping_changed_after_writer_lease"}
+QUEUE_ERRORS = (QueueUnavailable, AppServerBridgeError, OSError, WebSocketException)
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class MessagingIdentity:
+    agent_id: str
+    session_id: str
+    agent_type: str
+
+
+messaging_identity: ContextVar[MessagingIdentity | None] = ContextVar(
+    "messaging_identity", default=None
+)
+
+
+def metadata(agent: dict[str, Any]) -> dict[str, Any]:
+    return agent.get("metadata") or {}
+
+
+def session_id(agent: dict[str, Any]) -> str:
+    meta = metadata(agent)
+    return str(
+        meta.get("fork_codex_session_id") or meta.get("last_resume_codex_session_id")
+        or meta.get("codex_session_id") or ""
+    ).strip()
+
+
+def message_uuid(value: str) -> str:
+    try:
+        return str(UUID(value))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("message ID must be a UUID") from exc
+
+
+class AgentMessagingService:
+    def __init__(
+        self, store: Any, path: Path, *, orchestrator: str, audience: str,
+        codex_queue: CodexQueueDelivery | None = None,
+    ) -> None:
+        self.store = store
+        self.path = path
+        self.orchestrator = orchestrator
+        self.audience = audience
+        self.codex_queue = codex_queue
+        self.delivery = IdleTargetDeliveryService(store)
+        path.touch(mode=0o600, exist_ok=True)
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS agent_messages (
+                    id TEXT PRIMARY KEY, sender TEXT NOT NULL, sender_session TEXT NOT NULL,
+                    recipient TEXT NOT NULL, recipient_session TEXT NOT NULL, reply_to TEXT,
+                    body TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL,
+                    reason TEXT, created_at REAL NOT NULL, next_attempt REAL NOT NULL,
+                    attempt INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS agent_messages_due
+                    ON agent_messages(state, next_attempt);
+                CREATE TABLE IF NOT EXISTS agent_message_codex_queue (
+                    message_id TEXT PRIMARY KEY REFERENCES agent_messages(id),
+                    client_id TEXT NOT NULL UNIQUE, server_generation TEXT NOT NULL,
+                    runtime_sha256 TEXT NOT NULL, queue_id TEXT, turn_id TEXT
+                );
+                """
+            )
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.path, timeout=10)) as conn:
+            conn.row_factory = sqlite3.Row
+            with conn:
+                yield conn
+
+    def issue(self, agent_id: str, thread: str) -> dict[str, str]:
+        agent = self.store.get_agent(agent_id)
+        if not agent or not thread or thread != session_id(agent):
+            raise ValueError("managed Agent session does not match the registered Codex thread")
+        token = generate_token()
+        record = self.store.add_token(
+            token, kind=TOKEN_KIND, role="controller", audience=self.audience,
+            client_id=thread, allowed_agent_ids=[agent_id],
+        )
+        return {"token": token, "token_id": record.token_id}
+
+    def authenticate(self, record: Any) -> MessagingIdentity | None:
+        if (
+            record.kind != TOKEN_KIND or record.audience != self.audience
+            or len(record.allowed_agent_ids) != 1
+        ):
+            return None
+        agent = self.store.get_agent(record.allowed_agent_ids[0])
+        if not agent or not record.client_id or session_id(agent) != record.client_id:
+            return None
+        return MessagingIdentity(agent["agent_id"], record.client_id, agent["agent_type"])
+
+    def _paired(self, caller: str) -> str:
+        operators = {
+            row["agent_id"]: row
+            for row in self.store.list_agents(include_hidden=True)
+            if row["agent_type"] == "operator"
+            and metadata(row).get("operator_role") != "fork"
+            and row.get("pbx_active")
+        }
+        roots = {
+            operator for operator, row in operators.items()
+            if metadata(row).get("default_source_caller_agent_id") == caller
+        }
+        if not roots:
+            roots = {
+                fork["logical_operator_agent_id"]
+                for fork in self.store.list_operator_forks(
+                    source_caller_agent_id=caller, include_edges=False, limit=500,
+                )
+                if fork["logical_operator_agent_id"] in operators and fork.get("fork_purpose") == "edit"
+            }
+        if len(roots) == 1:
+            return roots.pop()
+        if not roots:
+            raise ValueError("caller has no paired root Operator")
+        raise ValueError("caller has more than one paired root Operator")
+
+    def _authorize(
+        self, sender: dict[str, Any], recipient: dict[str, Any], reply_to: str | None
+    ) -> None:
+        if not sender.get("pbx_active") or not recipient.get("pbx_active"):
+            raise ValueError("both message participants must be active in Agent PBX")
+        source, target = sender["agent_id"], recipient["agent_id"]
+        if source == target:
+            raise ValueError("a message must target another registered participant")
+        if reply_to:
+            root = self._get(reply_to)
+            if not (
+                root and root["sender"] == target and root["recipient"] == source
+                and root["recipient_session"] == session_id(sender)
+                and root["sender_session"] == session_id(recipient)
+                and root["state"] in {"delivered", "queued"}
+            ):
+                raise ValueError("reply must reference a delivered message between these sessions")
+            if target == self.orchestrator and recipient["agent_type"] == "caller":
+                return
+        if source == self.orchestrator and sender["agent_type"] == "caller":
+            return
+        if (
+            sender["agent_type"] == "caller" and recipient["agent_type"] == "operator"
+            and self._paired(source) == target
+        ) or (
+            sender["agent_type"] == "operator" and recipient["agent_type"] == "caller"
+            and self._paired(target) == source
+        ):
+            return
+        raise ValueError("message target is outside the sender's paired relationship")
+
+    def _get(self, message_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_messages WHERE id = ?", (message_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def _public(row: dict[str, Any]) -> dict[str, Any]:
+        result = {key: row[key] for key in ("id", "sender", "recipient", "reply_to", "state", "reason")}
+        if str(row["reason"] or "").startswith("codex_queue_"):
+            result["delivery_transport"] = "codex_queue"
+            result["status_label"] = {
+                "pending": "Waiting for Codex",
+                "queued": "Queued in Codex",
+                "delivered": "Committed in Codex",
+                "ambiguous": "Delivery uncertain",
+                "blocked": "Delivery blocked",
+            }[row["state"]]
+        return result
+
+    def status(self, identity: MessagingIdentity, message_id: str) -> dict[str, Any]:
+        row = self._get(message_uuid(message_id))
+        if not row or not any(
+            row[role] == identity.agent_id and row[f"{role}_session"] == identity.session_id
+            for role in ("sender", "recipient")
+        ):
+            raise ValueError("message is unavailable for this session")
+        return self._public(row)
+
+    def send(self, identity: MessagingIdentity, *, recipient_id: str, message: str,
+             message_id: str, reply_to: str | None = None) -> dict[str, Any]:
+        message_id = message_uuid(message_id)
+        reply_to = message_uuid(reply_to) if reply_to else None
+        body = message.strip()
+        if not body or len(body.encode("utf-8")) > 8192 or any(
+            ord(char) < 32 and char not in "\n\t" for char in body
+        ) or "\x7f" in body:
+            raise ValueError("message must be 1–8192 bytes of plain text")
+        sender = self.store.get_agent(identity.agent_id)
+        recipient = self.store.get_agent(recipient_id)
+        if not sender or session_id(sender) != identity.session_id:
+            raise ValueError("sender session changed")
+        if not recipient or not session_id(recipient):
+            raise ValueError("recipient has no registered Codex thread")
+        self._authorize(sender, recipient, reply_to)
+        binding = (identity.agent_id, identity.session_id, recipient_id, session_id(recipient), reply_to)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO agent_messages
+                (id, sender, sender_session, recipient, recipient_session, reply_to,
+                 body, digest, state, created_at, next_attempt)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (message_id, *binding, body, digest, now, now),
+            )
+            row = dict(conn.execute(
+                "SELECT * FROM agent_messages WHERE id = ?", (message_id,)
+            ).fetchone())
+        if (row["sender"], row["sender_session"], row["recipient"],
+            row["recipient_session"], row["reply_to"], row["digest"]) != (*binding, digest):
+            raise ValueError("message ID already belongs to a different exact request")
+        return self._public(row)
+
+    def deliver_due(self) -> None:
+        lock = self.path.with_suffix(".lock")
+        descriptor = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        with os.fdopen(descriptor, "r+b") as owner:
+            try:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT m.*, q.client_id AS codex_client_id, q.runtime_sha256 AS queue_runtime_sha256,
+                           q.server_generation, q.queue_id
+                    FROM agent_messages m LEFT JOIN agent_message_codex_queue q ON q.message_id = m.id
+                    WHERE m.next_attempt <= ? AND (
+                        m.state = 'pending' OR
+                        (q.message_id IS NOT NULL AND m.state IN ('queued', 'ambiguous') AND m.created_at > ?)
+                    )
+                    ORDER BY m.next_attempt, m.created_at LIMIT 8
+                    """, (time.time(), time.time() - 86400)
+                ).fetchall()
+            for row in rows:
+                self._deliver(dict(row))
+
+    def _authorized_recipient(self, row: dict[str, Any]) -> dict[str, Any]:
+        sender = self.store.get_agent(row["sender"])
+        recipient = self.store.get_agent(row["recipient"])
+        if not sender or not recipient or (
+            session_id(sender), session_id(recipient)
+        ) != (row["sender_session"], row["recipient_session"]):
+            raise ValueError("participant_thread_changed")
+        self._authorize(sender, recipient, row["reply_to"])
+        if row["created_at"] + 86400 < time.time():
+            raise ValueError("delivery_expired")
+        return recipient
+
+    def _deliver(self, row: dict[str, Any]) -> None:
+        if row.get("codex_client_id"):
+            self._reconcile_codex_queue(row)
+            return
+        try:
+            recipient = self._authorized_recipient(row)
+        except ValueError as exc:
+            self._record(row, "blocked", str(exc))
+            return
+        prompt = (
+            f"Agent PBX message from {row['sender']}\n"
+            f"Message ID: {row['id']}\n"
+            "Use pbx_message_send with reply_to set to this message ID for a reply.\n\n"
+            "Act within your existing project and campaign authority.\n\n"
+            f"{row['body']}"
+        )
+        if self.codex_queue and self.codex_queue.target.entity_id == row["recipient"]:
+            self._deliver_codex_queue(row, recipient, prompt)
+            return
+        result = self.delivery.deliver(IdleTargetDeliveryRequest(
+            request_id=f"agent-message-{row['id']}-{row['attempt']}",
+            entity_id=row["recipient"], message=prompt, requested_delivery="auto",
+            source="agent_message",
+            payload={"message_id": row["id"], "sender_agent_id": row["sender"]},
+            expected_codex_session_id=row["recipient_session"],
+        ))
+        if (
+            result.outcome in RETRY_OUTCOMES or result.reason_code in RETRY_REASONS
+        ) and result.reason_code != "recipient_thread_changed":
+            self._record(row, "pending", result.reason_code)
+        else:
+            self._record(row, result.outcome.value, result.reason_code)
+
+    def _queue_identity(
+        self, row: dict[str, Any], recipient: dict[str, Any] | None,
+    ) -> ManagedTerminalIdentity:
+        target = self.codex_queue.target if self.codex_queue else None
+        if (
+            target is None or recipient is None or target.entity_id != row["recipient"]
+            or target.thread_id != row["recipient_session"]
+            or str(metadata(recipient).get("pbx_mode") or "report").strip().lower() != "report"
+        ):
+            raise ValueError("codex_queue_target_changed")
+        try:
+            identity = self.delivery.resolve_managed_identity(recipient)
+        except RuntimeError as exc:
+            raise QueueUnavailable("Exact managed Codex mapping is unavailable") from exc
+        if identity.digest() != target.runtime_sha256:
+            raise ValueError("codex_queue_target_changed")
+        return identity
+
+    def _deliver_codex_queue(self, row: dict[str, Any], recipient: dict[str, Any], prompt: str) -> None:
+        client_id = None
+
+        def claim(generation: str) -> str | None:
+            nonlocal client_id
+            refreshed = self._queue_identity(row, self._authorized_recipient(row))
+            try:
+                self.delivery.validate_managed_pane_identity(refreshed)
+            except (RuntimeError, OSError) as exc:
+                raise QueueUnavailable("Exact live managed Codex pane could not be verified") from exc
+            # Read the participants and mapping again after the live pane check.
+            self._queue_identity(row, self._authorized_recipient(row))
+            client_id = self._claim_codex_queue(row, refreshed.digest(), generation)
+            return client_id
+
+        try:
+            identity = self._queue_identity(row, recipient)
+            receipt = asyncio.run(self.codex_queue.admit(cwd=identity.workspace_path, message=prompt, claim=claim))
+        except QueueBusy:
+            self._record(row, "pending", "codex_queue_target_busy")
+            return
+        except ValueError as exc:
+            if client_id is None:
+                self._record(row, "blocked", str(exc))
+            # An exception after claiming cannot reopen the send.
+            return
+        except QUEUE_ERRORS:
+            if client_id is None:
+                self._record(row, "pending", "codex_queue_unavailable")
+            return
+        if receipt is not None and client_id is not None:
+            self._settle_codex_queue(row, client_id, receipt)
+
+    def _claim_codex_queue(self, row: dict[str, Any], runtime: str, generation: str) -> str | None:
+        client_id = str(uuid4())
+        with self._connect() as conn:
+            reserved = conn.execute(
+                """
+                UPDATE agent_messages SET state = 'ambiguous', reason = 'codex_queue_send_unconfirmed',
+                    body = '', next_attempt = ?
+                WHERE id = ? AND state = 'pending' AND attempt = ?
+                """, (time.time(), row["id"], row["attempt"]),
+            )
+            if not reserved.rowcount:
+                return None
+            conn.execute(
+                """
+                INSERT INTO agent_message_codex_queue
+                    (message_id, client_id, runtime_sha256, server_generation)
+                VALUES (?, ?, ?, ?)
+                """, (row["id"], client_id, runtime, generation),
+            )
+        self._audit_queue(row, "ambiguous", "codex_queue_send_unconfirmed")
+        return client_id
+
+    def _reconcile_codex_queue(self, row: dict[str, Any]) -> None:
+        reason = "codex_queue_send_unconfirmed"
+        try:
+            identity = self._queue_identity(row, self.store.get_agent(row["recipient"]))
+            if identity.digest() != row["queue_runtime_sha256"]:
+                raise ValueError("codex_queue_target_changed")
+            receipt = asyncio.run(self.codex_queue.reconcile(
+                cwd=identity.workspace_path, generation=row["server_generation"],
+                client_id=row["codex_client_id"], queue_id=row["queue_id"],
+            ))
+        except ValueError:
+            receipt = QueueReceipt()
+            reason = "codex_queue_target_changed"
+        except QUEUE_ERRORS:
+            receipt = QueueReceipt()
+            reason = "codex_queue_readback_unavailable"
+        self._settle_codex_queue(row, row["codex_client_id"], receipt, uncertain_reason=reason)
+
+    def _settle_codex_queue(
+        self, row: dict[str, Any], client_id: str, receipt: QueueReceipt,
+        *, uncertain_reason: str = "codex_queue_send_unconfirmed",
+    ) -> None:
+        if receipt.turn_id:
+            state, reason = "delivered", "codex_queue_item_committed"
+        elif receipt.queue_id:
+            state, reason = "queued", "codex_queue_item_admitted"
+        else:
+            state, reason = "ambiguous", uncertain_reason
+        delay = min(60, 3 * 2 ** min(row["attempt"], 5))
+        with self._connect() as conn:
+            previous = conn.execute(
+                "SELECT state, reason FROM agent_messages WHERE id = ?", (row["id"],),
+            ).fetchone()
+            updated = conn.execute(
+                """
+                UPDATE agent_messages SET state = ?, reason = ?, next_attempt = ?, attempt = attempt + 1
+                WHERE id = ? AND state IN ('queued', 'ambiguous') AND EXISTS (
+                    SELECT 1 FROM agent_message_codex_queue WHERE message_id = ? AND client_id = ?
+                )
+                """, (state, reason, time.time() + delay, row["id"], row["id"], client_id),
+            )
+            if updated.rowcount:
+                conn.execute(
+                    """
+                    UPDATE agent_message_codex_queue SET queue_id = COALESCE(?, queue_id),
+                        turn_id = COALESCE(?, turn_id) WHERE message_id = ? AND client_id = ?
+                    """, (receipt.queue_id, receipt.turn_id, row["id"], client_id),
+                )
+        if updated.rowcount and (previous["state"], previous["reason"]) != (state, reason):
+            self._audit_queue(row, state, reason)
+
+    def _audit_queue(self, row: dict[str, Any], state: str, reason: str) -> None:
+        self.store.append_event(
+            "agent_message_delivery",
+            {"message_id": row["id"], "sender": row["sender"], "state": state, "reason": reason},
+            row["recipient"],
+        )
+
+    def _record(self, row: dict[str, Any], state: str, reason: str) -> None:
+        delay = min(60, 3 * 2 ** min(row["attempt"], 5))
+        with self._connect() as conn:
+            updated = conn.execute(
+                """
+                UPDATE agent_messages
+                SET state = ?, reason = ?, body = ?, attempt = attempt + 1, next_attempt = ?
+                WHERE id = ? AND state = 'pending' AND attempt = ?
+                """,
+                (state, reason, row["body"] if state == "pending" else "",
+                 time.time() + delay, row["id"], row["attempt"]),
+            )
+        if updated.rowcount and (state != "pending" or not row["attempt"]):
+            self.store.append_event(
+                "agent_message_delivery",
+                {"message_id": row["id"], "sender": row["sender"], "state": state, "reason": reason},
+                row["recipient"],
+            )
+
+    async def run(self) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(self.deliver_due)
+            except Exception:
+                logger.exception("Agent PBX message delivery worker failed")
+            await asyncio.sleep(2)
+
+
+def configured_messaging(
+    store: Any, path: Path, audience: str, *, allow_codex_queue: bool = False,
+) -> AgentMessagingService | None:
+    if os.environ.get("AGENT_PBX_MESSAGING_ENABLED") != "1":
+        return None
+    queue_config = os.environ.get(QUEUE_TARGET_ENV)
+    codex_queue = CodexQueueDelivery(QueueTarget.from_config(queue_config)) if queue_config and allow_codex_queue else None
+    return AgentMessagingService(
+        store, path, orchestrator=os.environ.get("AGENT_PBX_MESSAGING_ORCHESTRATOR", "").strip(),
+        audience=audience,
+        codex_queue=codex_queue,
+    )

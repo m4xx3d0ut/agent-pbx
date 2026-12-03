@@ -35,8 +35,14 @@ from .workerbee_managed_edge import (
     validate_oss_session_start_completion_ms,
 )
 from .workerbee_modes import WORKERBEE_SOURCE_NATIVE_DIRECT, WORKERBEE_SOURCE_SNAPSHOT_IMPORT
+from .workerbee_modes import WORKERBEE_HIGH_RISK_TOOLS
 from .workerbee_runtime_identity import WorkerBeeRuntimeSelection, runtime_fingerprint
-from .workerbee_workspace import WorkerBeeWorkspaceError, WorkerBeeWorkspaceService
+from .workerbee_workspace import (
+    WorkerBeeWorkspaceBinding,
+    WorkerBeeWorkspaceError,
+    WorkerBeeWorkspaceService,
+    _atomic_private_json,
+)
 
 
 EDGE_CONFIG_PREFIX = "managed-edge:"
@@ -61,6 +67,7 @@ class ManagedEdgePeer:
     scoped_oss_effects: bool = False
     oss_session_start_completion_ms: int = OSS_SESSION_COMPLETION_BUDGET_MS
     native_project_tools: Literal["off", "profile", "full"] = "off"
+    oss_admin_tools: tuple[str, ...] = ()
 
     def client(self) -> EdgeClient:
         return EdgeClient(
@@ -90,6 +97,13 @@ class ManagedEdgeConfig:
                     or (peer.scoped_oss_effects and backend != "oss")
                     or peer.native_project_tools not in ("off", "profile", "full")
                     or (peer.native_project_tools == "full" and backend != "oss")
+                    or type(peer.oss_admin_tools) is not tuple
+                    or len(set(peer.oss_admin_tools)) != len(peer.oss_admin_tools)
+                    or not set(peer.oss_admin_tools) <= WORKERBEE_HIGH_RISK_TOOLS
+                    or (
+                        peer.oss_admin_tools
+                        and (backend != "oss" or self.manage_default or peer.native_project_tools != "full")
+                    )
                     or (session_budget_ms != OSS_SESSION_COMPLETION_BUDGET_MS and not peer.scoped_oss_effects)
                     or (peer.identity.posture == "native") != (backend == "oss")
                     or len(peer.server_sha256) != 64
@@ -416,6 +430,42 @@ class ManagedEdgeWorkspaceService(WorkerBeeWorkspaceService):
         if mode == WORKERBEE_SOURCE_SNAPSHOT_IMPORT:
             self.edge.require_operation(runtime).terminal()
         return binding
+
+    def _store_prepared_binding(
+        self,
+        binding: WorkerBeeWorkspaceBinding,
+        *,
+        runtime: WorkerBeeRuntimeSelection,
+    ) -> WorkerBeeWorkspaceBinding:
+        if binding.source_mode != WORKERBEE_SOURCE_NATIVE_DIRECT:
+            return super()._store_prepared_binding(binding, runtime=runtime)
+
+        # A lease pins the original receipt digest. Publish the first complete
+        # receipt without replacing it when another session prepares this checkout.
+        try:
+            _atomic_private_json(
+                self._receipt_path(binding.binding_id), binding.public_dict(), create_only=True
+            )
+            return binding
+        except FileExistsError:
+            existing = self.load(binding.binding_id)
+
+        super().verify_runtime(existing, runtime)
+        receipt = replace(
+            binding.path_domain,
+            created_at=existing.path_domain.created_at,
+            receipt_sha256=existing.path_domain.receipt_sha256,
+        )
+        if replace(
+            binding, path_domain=receipt,
+            created_at=existing.created_at, verified_at=existing.verified_at,
+        ) != existing:
+            raise WorkerBeeWorkspaceError(
+                "WORKERBEE_PATH_DOMAIN_DRIFT",
+                "The existing WorkerBee workspace binding has different path authority.",
+                "Review the checkout and workspace policy before binding this session.",
+            )
+        return existing
 
     def _materialized_binding(
         self, *, runtime, project, source, identity, source_mode, include_paths, allowed_host_root,
