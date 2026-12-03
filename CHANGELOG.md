@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## v2.7.0 - 2026-12-03
+
+- Add durable, independently scoped WorkerBee OSS and Platform Debug project
+  routing. Review and drain a route switch, then refresh its session binding
+  against the selected peer.
+- Add opt-in trusted OSS caller admission and local owner-reviewed permission
+  requests. Expose pending requests through the TUI and record approvals,
+  denials, use, and revocation.
+- Retain native drafts across navigation. Fence early typing during tmux
+  attachment, forward supported editor keys, and preserve writer custody,
+  exact message submission, and same-pane restart evidence.
+- Validate managed Codex profiles against current catalog and provider
+  evidence, including first lookup and retained elevation aliases.
+- Preserve the Agent PBX daemon default for unconfigured projects and the
+  disabled default for local host capabilities.
+
 ## v2.7.0rc6 - 2026-12-03
 
 - Keep the current Latest attachment when a queued tab-exit task starts after
