@@ -15473,7 +15473,9 @@ class AgentPBXTUI(App[None]):
                 continue
             if surface.size.width > 0 and surface.size.height > 0:
                 return True
-        return False
+        # Rendering can be delayed while the live widget already has valid
+        # geometry. A later resize still resizes the PTY.
+        return surface.size.width > 0 and surface.size.height > 0
 
     @staticmethod
     def visible_terminal_identity(
@@ -16052,12 +16054,18 @@ class AgentPBXTUI(App[None]):
             if selection_generation is None else selection_generation
         )
         async with self.embedded_terminal_transition_lock:
-            if (
-                not self.agent_selection_is_current(agent_id, generation)
-                or self.tmux_runtime_mapping_by_agent.get(agent_id) is not mapping
-            ):
+            if not self.agent_selection_is_current(agent_id, generation):
                 return False
-            if self.visible_terminal_identity(agent_id, mapping) is None:
+            identity = self.visible_terminal_identity(agent_id, mapping)
+            current = self.tmux_runtime_mapping_by_agent.get(agent_id)
+            if current is not mapping:
+                if (
+                    current is None or identity is None
+                    or self.visible_terminal_identity(agent_id, current) != identity
+                ):
+                    return False
+                mapping = current
+            if identity is None:
                 if self.embedded_terminal_agent_id == agent_id and not self.visible_idle_draft_possible:
                     await self._detach_embedded_tmux_terminal(release_lease=True)
                 return False

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v2.7.0rc5 - 2026-12-03
+
+- Accept a refreshed observation of the same exact native tmux mapping
+  when switching back to Latest. Reject a changed pane or runtime generation.
+- Retry native layout refresh on timeout and retain an existing nonzero
+  rectangle when painting is delayed.
+
 ## v2.7.0rc4 - 2026-12-03
 
 - Add owner-reviewed, opt-in host and loopback operations for admitted managed

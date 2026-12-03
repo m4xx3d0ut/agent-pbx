@@ -147,7 +147,10 @@ async def show_target(app):
     app.selected_agent_id = RECIPIENT
     app.active_agent_tab = "latest-tab"
     mapping = await app.fetch_tmux_runtime_mapping(RECIPIENT)
-    assert await app.attach_embedded_tmux_terminal(RECIPIENT, mapping)
+    assert await app.attach_embedded_tmux_terminal(RECIPIENT, mapping), (
+        app.tmux_runtime_mapping_error_by_agent.get(RECIPIENT),
+        app.agent_selection_generation, app.embedded_terminal_selection_generation,
+    )
     return app.query_one("#pbx-terminal-surface", PbxTerminalSurface)
 
 
@@ -159,8 +162,8 @@ async def request_writer(app, enable):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("attempts,expected", [(1, False), (2, True)])
-async def test_native_attach_requires_a_fresh_layout_pass(attempts, expected):
+@pytest.mark.parametrize("attempts,width,expected", [(1, 0, False), (1, 80, True), (2, 80, True)])
+async def test_native_attach_retries_layout_and_requires_nonzero_size(attempts, width, expected):
     app = TestTUI(server=SERVER, tmux_direct=True)
     callbacks = []
 
@@ -171,11 +174,32 @@ async def test_native_attach_requires_a_fresh_layout_pass(attempts, expected):
         return True
 
     surface = SimpleNamespace(
-        size=SimpleNamespace(width=80, height=24), call_after_refresh=after_refresh
+        size=SimpleNamespace(width=width, height=24), call_after_refresh=after_refresh
     )
     async with app.run_test(size=(144, 46)):
         assert await app.wait_for_embedded_terminal_layout(surface, attempts=attempts) is expected
     assert len(callbacks) == attempts
+
+
+@pytest.mark.asyncio
+async def test_native_attach_accepts_exact_mapping_refresh_only(private_runtime):
+    fixture = private_runtime
+    app = TestTUI(server=SERVER, token=TOKEN, tmux_direct=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=fixture.daemon), base_url=SERVER,
+    ) as client:
+        app.api_client = lambda: client
+        async with app.run_test(size=(144, 46)):
+            app.selected_agent_id = RECIPIENT
+            app.active_agent_tab = "latest-tab"
+            original = await app.fetch_tmux_runtime_mapping(RECIPIENT)
+            refreshed = await app.fetch_tmux_runtime_mapping(RECIPIENT, force=True)
+            assert refreshed is not original
+            assert await app.attach_embedded_tmux_terminal(RECIPIENT, original)
+            app.tmux_runtime_mapping_by_agent[RECIPIENT] = {
+                **refreshed, "pane_pid": refreshed["pane_pid"] + 1,
+            }
+            assert not await app.attach_embedded_tmux_terminal(RECIPIENT, original)
 
 
 def pending_attempt(queue, identity, message_id, reason):
