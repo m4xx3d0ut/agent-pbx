@@ -26940,8 +26940,10 @@ async def test_tui_tmux_direct_allows_unparsed_native_plan_option() -> None:
     assert captures == ["agent-1"]
 
 
-async def test_tui_tmux_plan_selection_notes_send_follow_up_comment() -> None:
+async def test_tui_tmux_plan_selection_notes_send_follow_up_comment(monkeypatch) -> None:
     app = AgentPBXTUI(server="http://127.0.0.1:8765", tmux_direct=True)
+    # Count the refresh requested by /plan separately from the periodic timer.
+    monkeypatch.setattr(app, "schedule_refresh_tmux_capture", lambda: None)
     sent_keys: list[tuple[str, str]] = []
     sent_notes: list[tuple[str, str]] = []
     captures: list[str] = []
