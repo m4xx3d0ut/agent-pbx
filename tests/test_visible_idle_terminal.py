@@ -163,7 +163,9 @@ async def request_writer(app, enable):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attempts,width,expected", [(1, 0, False), (1, 80, True), (2, 80, True)])
-async def test_native_attach_retries_layout_and_requires_nonzero_size(attempts, width, expected):
+async def test_native_attach_retries_layout_and_requires_nonzero_size(
+    attempts, width, expected,
+):
     app = TestTUI(server=SERVER, tmux_direct=True)
     callbacks = []
 
@@ -173,12 +175,25 @@ async def test_native_attach_retries_layout_and_requires_nonzero_size(attempts, 
             callback()
         return True
 
-    surface = SimpleNamespace(
-        size=SimpleNamespace(width=width, height=24), call_after_refresh=after_refresh
-    )
-    async with app.run_test(size=(144, 46)):
-        assert await app.wait_for_embedded_terminal_layout(surface, attempts=attempts) is expected
+    screen = SimpleNamespace(refresh=Mock(), call_after_refresh=after_refresh)
+    surface = SimpleNamespace(screen=screen, size=SimpleNamespace(width=width, height=24))
+    assert await app.wait_for_embedded_terminal_layout(surface, attempts=attempts) is expected
     assert len(callbacks) == attempts
+
+
+@pytest.mark.asyncio
+async def test_native_attach_allows_only_passive_view_while_layout_is_pending(private_runtime, monkeypatch):
+    app = TestTUI(server=SERVER, token=TOKEN, tmux_direct=True)
+    monkeypatch.setattr(app, "wait_for_embedded_terminal_layout", AsyncMock(return_value=False))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=private_runtime.daemon), base_url=SERVER,
+    ) as client:
+        app.api_client = lambda: client
+        async with app.run_test(size=(144, 46)):
+            surface = await show_target(app)
+            assert surface.read_only_client and not surface.write(b"x")
+            assert not await request_writer(app, True)
+            assert not private_runtime.store.get_tmux_runtime_mapping(RECIPIENT)["writer_lease_active"]
 
 
 @pytest.mark.asyncio
@@ -1024,8 +1039,12 @@ async def test_revision2_clean_navigation_releases_without_reacquisition(private
             await app.renew_embedded_tmux_writer_lease_if_active()
             assert not writer.alive and not app.visible_idle_draft_possible
             assert not fixture.store.get_tmux_runtime_mapping(RECIPIENT)["writer_lease_active"]
+            departed_generation = app.agent_selection_generation
             app.activate_agent_tab("latest-tab")
             await show_target(app)
+            returned_reader = surface.process
+            await app.detach_terminal_after_latest_exit(departed_generation)
+            assert surface.process is returned_reader and surface.attached
             assert surface.read_only_client
             assert not fixture.store.get_tmux_runtime_mapping(RECIPIENT)["writer_lease_active"]
 

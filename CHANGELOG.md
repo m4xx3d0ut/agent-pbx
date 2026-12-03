@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v2.7.0rc6 - 2026-12-03
+
+- Keep the current Latest attachment when a queued tab-exit task starts after
+  the operator has already returned.
+- Let a passive native viewer attach during a delayed layout and resize when
+  the rectangle is ready. Require measured geometry for a writable terminal.
+- Wait for the isolated tmux pane to reach its launch directory before testing
+  adoption, keeping identity and placement checks intact.
+
 ## v2.7.0rc5 - 2026-12-03
 
 - Accept a refreshed observation of the same exact native tmux mapping

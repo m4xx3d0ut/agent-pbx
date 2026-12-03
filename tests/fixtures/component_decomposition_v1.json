@@ -17,12 +17,12 @@
       "lines": 11824
     },
     "src/agent_pbx/tui.py": {
-      "ast_nodes": 183154,
-      "bytes": 1387275,
+      "ast_nodes": 183258,
+      "bytes": 1388601,
       "classes": 20,
-      "functions": 1240,
+      "functions": 1241,
       "imports": 76,
-      "lines": 34482
+      "lines": 34505
     }
   },
   "baseline_commit": "56f46179863fed13f339ab3e55481a895b994921",

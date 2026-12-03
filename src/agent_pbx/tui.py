@@ -14128,8 +14128,9 @@ class AgentPBXTUI(App[None]):
                     exclusive=True,
                 )
         elif self.embedded_terminal_agent_id and not self.visible_idle_draft_possible:
+            selection_generation = self.agent_selection_generation
             self.run_async_worker(
-                lambda: self.detach_embedded_tmux_terminal(release_lease=True),
+                lambda: self.detach_terminal_after_latest_exit(selection_generation),
                 name="embedded-terminal-tab-detach",
                 exclusive=True,
             )
@@ -15462,10 +15463,11 @@ class AgentPBXTUI(App[None]):
         # the new class-driven layout runs. Accepting that stale rectangle
         # starts the nested client at the old split width and leaves Codex
         # overlays clipped even though the surrounding PBX pane is wider.
+        screen = surface.screen
         for _ in range(max(1, attempts)):
             ready = asyncio.Event()
-            self.screen.refresh(layout=True)
-            if not surface.call_after_refresh(ready.set):
+            screen.refresh(layout=True)
+            if not screen.call_after_refresh(ready.set):
                 return False
             try:
                 await asyncio.wait_for(ready.wait(), timeout=0.5)
@@ -16219,9 +16221,19 @@ class AgentPBXTUI(App[None]):
             self.embedded_terminal_target = target
             self.apply_tmux_class()
             if not reuse_reader_layout and not await self.wait_for_embedded_terminal_layout(surface):
-                raise RuntimeError(
-                    "embedded terminal did not receive a visible layout rectangle"
-                )
+                # A passive tmux client ignores window size. During a tab
+                # handoff it can start before Textual calculates the content
+                # rectangle, then pick up the first real resize. Writable
+                # attachments and the native editor still require a rectangle.
+                tabs = self.query_one_or_none("#agent-tabs", TabbedContent)
+                if not (
+                    self.visible_idle_terminal and read_only
+                    and tabs is not None and tabs.active == "latest-tab"
+                    and tabs.get_pane("latest-tab").display and surface.display
+                ):
+                    raise RuntimeError(
+                        "embedded terminal did not receive a visible layout rectangle"
+                    )
             if (
                 agent_id != self.selected_agent_id
                 or self.active_agent_tab != "latest-tab"
@@ -16311,6 +16323,17 @@ class AgentPBXTUI(App[None]):
             await self._detach_embedded_tmux_terminal(
                 release_lease=release_lease, preserve_transition=preserve_transition,
             )
+
+    async def detach_terminal_after_latest_exit(self, generation: int) -> None:
+        # A queued tab-exit worker may run after the user returns to Latest
+        # or changes agents. Recheck under the same lock used for attach.
+        async with self.embedded_terminal_transition_lock:
+            if (
+                self.agent_selection_generation == generation
+                and self.active_agent_tab != "latest-tab"
+                and not self.visible_idle_draft_possible
+            ):
+                await self._detach_embedded_tmux_terminal(release_lease=True)
 
     async def _detach_embedded_tmux_terminal(
         self,
