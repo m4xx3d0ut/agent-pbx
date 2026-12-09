@@ -32910,6 +32910,8 @@ class AgentPBXTUI(App[None]):
         payload = event.get("payload")
         if not isinstance(payload, dict):
             return None
+        if payload.get("campaign_event_id") and payload.get("fork_agent_id") == self.selected_agent_id:
+            return self.selected_agent_id
         agent_id = payload.get("operator_agent_id")
         return str(agent_id) if agent_id else None
 

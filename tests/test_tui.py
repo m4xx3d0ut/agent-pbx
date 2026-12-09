@@ -24888,7 +24888,13 @@ async def test_tui_command_events_refresh_agent_queue_state() -> None:
     assert refreshed_agents == 1
 
 
-async def test_tui_operator_campaign_event_refreshes_selected_campaigns() -> None:
+@pytest.mark.parametrize("selected, current_event, refresh", [
+    ("operator-0", False, True),
+    ("operator-0", True, True),
+    ("operator-0-fork-caller-1", True, True),
+    ("operator-0-other-fork", True, False),
+])
+async def test_tui_operator_campaign_event_refreshes_selected_campaigns(selected, current_event, refresh) -> None:
     app = AgentPBXTUI(server="http://127.0.0.1:8765")
     refreshed_agents = 0
     refreshed_campaigns: list[str] = []
@@ -24912,7 +24918,7 @@ async def test_tui_operator_campaign_event_refreshes_selected_campaigns() -> Non
         app.run_worker = fake_run_worker  # type: ignore[method-assign]
         refreshed_agents = 0
         worker_coros.clear()
-        app.selected_agent_id = "operator-0"
+        app.selected_agent_id = selected
         app.active_agent_tab = "campaigns-tab"
         app.handle_event(
             {
@@ -24923,7 +24929,8 @@ async def test_tui_operator_campaign_event_refreshes_selected_campaigns() -> Non
                     "operator_agent_id": "operator-0",
                     "fork_agent_id": "operator-0-fork-caller-1",
                     "campaign_id": "campaign-1",
-                    "event_type": "assignment_reported",
+                    "event_type": "assignment_delivery_acknowledged" if current_event else "assignment_reported",
+                    **({"campaign_event_id": 42} if current_event else {}),
                 },
             }
         )
@@ -24931,7 +24938,7 @@ async def test_tui_operator_campaign_event_refreshes_selected_campaigns() -> Non
             await coro
 
     assert refreshed_agents == 1
-    assert refreshed_campaigns == ["operator-0"]
+    assert refreshed_campaigns == ([selected] if refresh else [])
 
 
 async def test_tui_operator_kb_tab_loads_entries() -> None:

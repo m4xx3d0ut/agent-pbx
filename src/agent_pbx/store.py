@@ -26,6 +26,7 @@ from .mcp_inventory import (
     MCP_TOOL_MANIFEST_STORE_KEY,
     manifest_sha256,
 )
+from .operator_assignment_delivery import AssignmentDeliveryReceipts
 from .operator_handoff_delivery import HandoffDeliveryAttempts
 from .project_spawn import PROJECT_SPAWN_TERMINAL_STATUSES, normalize_project_slug
 from .persistence import (
@@ -2750,11 +2751,24 @@ class Store:
         return self.get_agent(agent_id) if changed else None
 
     def create_report(
-        self, agent_id: str, request: ReportCreateRequest
+        self, agent_id: str, request: ReportCreateRequest, *,
+        campaign_completion: tuple[str, str | None] | None = None,
     ) -> dict[str, Any]:
         report_id = str(uuid.uuid4())
         current = now_ts()
         with self.connect() as conn:
+            if campaign_completion is not None:
+                begin_immediate(conn)
+                campaign_id, assignment_id = campaign_completion
+                blockers = self._operator_campaign_completion_blockers(conn, campaign_id, assignment_id=assignment_id)
+                if blockers:
+                    raise ValueError("outstanding durable workflow records: " + ", ".join(
+                        f"{item['kind']}:{item['id']}[{item['state']}]" for item in blockers
+                    ))
+                AssignmentDeliveryReceipts.project_terminal_report(
+                    conn, campaign_id, assignment_id, state=request.status,
+                    summary=request.summary, report_id=report_id, current=current,
+                )
             conn.execute(
                 """
                 UPDATE agents
@@ -3979,7 +3993,7 @@ class Store:
                     fork_track_id = COALESCE(?, fork_track_id),
                     updated_at = ?,
                     completed_at = ?
-                WHERE assignment_id = ?
+                WHERE assignment_id = ? AND completed_at IS NULL
                 """,
                 (
                     state,
@@ -8471,7 +8485,11 @@ class Store:
     ) -> list[dict[str, str]]:
         from .operator_actions import TERMINAL_ACTION_STATES
 
-        blockers: list[dict[str, str]] = []
+        blockers: list[dict[str, str]] = [
+            {"kind": "assignment_delivery_retry", "id": row["request_id"] or str(row["event_id"]),
+             "state": "unresolved"}
+            for row in AssignmentDeliveryReceipts.outstanding_retries(conn, campaign_id, assignment_id)
+        ]
         request_rows = conn.execute(
                 """
                 SELECT request_id, assignment_id, status, validated_at, completed_at

@@ -19,6 +19,7 @@ ATOMIC_STORE_OPERATIONS: Final[frozenset[str]] = frozenset(
         "consume_operator_delegation_lease",
         "create_operator_broker_request",
         "create_operator_campaign_successor",
+        "create_report",
         "create_workerbee_controlled_run_request",
         "decide_workerbee_controlled_run_request",
         "enqueue_joplin_sync",

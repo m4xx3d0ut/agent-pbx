@@ -6418,6 +6418,17 @@
             ],
             "title": "Operator Fork Id"
           },
+          "outstanding_delivery_retry_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outstanding Delivery Retry Id"
+          },
           "prompt": {
             "title": "Prompt",
             "type": "string"

@@ -24,15 +24,27 @@ class EventRepository:
         created_at: float,
     ) -> dict[str, Any]:
         with self._connections.managed() as connection:
-            cursor = connection.execute(
-                """
-                INSERT INTO events(type, subject_id, payload_json, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (event_type, subject_id, json.dumps(payload), created_at),
-            )
-            event_id = int(cursor.lastrowid)
+            event_id = self.append_on(connection, event_type, payload, subject_id, created_at=created_at)
         return self.event(event_id, event_type, subject_id, payload, created_at)
+
+    @staticmethod
+    def append_on(
+        connection: sqlite3.Connection,
+        event_type: str,
+        payload: dict[str, Any],
+        subject_id: str | None,
+        *,
+        created_at: float,
+    ) -> int:
+        """Append to the normal event stream using the caller's transaction."""
+        cursor = connection.execute(
+            """
+            INSERT INTO events(type, subject_id, payload_json, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (event_type, subject_id, json.dumps(payload), created_at),
+        )
+        return int(cursor.lastrowid)
 
     def append_if_changed(
         self,

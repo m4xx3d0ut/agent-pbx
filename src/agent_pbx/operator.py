@@ -5022,13 +5022,14 @@ class OperatorService:
                     "completion_state": normalized_state,
                 },
             ),
+            campaign_completion=(campaign_id, assignment_id) if complete else None,
         )
-        updated = self.store.update_operator_assignment(
-            assignment_id,
-            state=normalized_state,
-            last_report_id=report["report_id"],
-            complete=complete,
-        )
+        if complete:
+            updated = self.store.get_operator_campaign_assignment(assignment_id)
+        else:
+            updated = self.store.update_operator_assignment(
+                assignment_id, state=normalized_state, last_report_id=report["report_id"], complete=False,
+            )
         self.store.add_operator_campaign_event(
             campaign_id=campaign_id,
             assignment_id=assignment_id,
@@ -5057,6 +5058,15 @@ class OperatorService:
             raise ValueError("finish status must be terminal")
         if campaign.get("completed_at") is not None:
             raise ValueError("campaign is already terminal")
+        blockers = self.store.operator_campaign_completion_blockers(campaign_id)
+        if blockers:
+            summary_text = ", ".join(
+                f"{item['kind']}:{item['id']}[{item['state']}]"
+                for item in blockers
+            )
+            raise ValueError(
+                "campaign has outstanding durable workflow records: " + summary_text
+            )
         assignments = self.store.list_operator_campaign_assignments(
             campaign_id=campaign_id,
             limit=500,
@@ -5070,15 +5080,6 @@ class OperatorService:
         if unfinished:
             raise ValueError(
                 "campaign has nonterminal assignments: " + ", ".join(unfinished)
-            )
-        blockers = self.store.operator_campaign_completion_blockers(campaign_id)
-        if blockers:
-            summary_text = ", ".join(
-                f"{item['kind']}:{item['id']}[{item['state']}]"
-                for item in blockers
-            )
-            raise ValueError(
-                "campaign has outstanding durable workflow records: " + summary_text
             )
         report = self.store.create_report(
             operator_agent_id,
@@ -5094,12 +5095,7 @@ class OperatorService:
                     "completion_state": normalized_status,
                 },
             ),
-        )
-        updated = self.store.update_operator_campaign(
-            campaign_id,
-            status=normalized_status,
-            summary=summary,
-            complete=True,
+            campaign_completion=(campaign_id, None),
         )
         self.store.add_operator_campaign_event(
             campaign_id=campaign_id,
@@ -5109,7 +5105,7 @@ class OperatorService:
             detail={"status": normalized_status},
             report_id=report["report_id"],
         )
-        return updated or self._require_campaign(campaign_id)
+        return self._require_campaign(campaign_id)
 
     def create_campaign_successor(
         self,
@@ -5161,7 +5157,7 @@ class OperatorService:
             self.store.reconcile_operator_campaign_reports(
                 str(campaign["campaign_id"])
             )
-        return self.store.list_operator_campaigns(
+        campaigns = self.store.list_operator_campaigns(
             operator_agent_ids=operator_family_ids,
             campaign_id=campaign_id,
             status=status,
@@ -5169,6 +5165,7 @@ class OperatorService:
             include_events=include_events,
             offset=offset,
         )
+        return self.assignment_delivery_receipts.project_active_retries(campaigns)
 
     def _assignment_payload(
         self, assignment: OperatorAssignmentCreate | dict[str, Any]

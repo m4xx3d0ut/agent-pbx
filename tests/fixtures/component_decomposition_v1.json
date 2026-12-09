@@ -9,20 +9,20 @@
       "lines": 792
     },
     "src/agent_pbx/store.py": {
-      "ast_nodes": 55803,
-      "bytes": 463624,
+      "ast_nodes": 55963,
+      "bytes": 464788,
       "classes": 2,
       "functions": 379,
-      "imports": 20,
-      "lines": 11871
+      "imports": 21,
+      "lines": 11889
     },
     "src/agent_pbx/tui.py": {
-      "ast_nodes": 173802,
-      "bytes": 1313905,
+      "ast_nodes": 173828,
+      "bytes": 1314051,
       "classes": 18,
       "functions": 1202,
       "imports": 73,
-      "lines": 32977
+      "lines": 32979
     }
   },
   "baseline_commit": "56f46179863fed13f339ab3e55481a895b994921",
@@ -204,6 +204,7 @@
       "consume_operator_delegation_lease",
       "create_operator_broker_request",
       "create_operator_campaign_successor",
+      "create_report",
       "create_workerbee_controlled_run_request",
       "decide_workerbee_controlled_run_request",
       "enqueue_joplin_sync",
@@ -843,7 +844,7 @@
         "async": false,
         "decorators": [],
         "name": "create_report",
-        "signature": "self, agent_id: str, request: ReportCreateRequest"
+        "signature": "self, agent_id: str, request: ReportCreateRequest, *, campaign_completion: tuple[str, str | None] | None=None"
       },
       {
         "async": false,

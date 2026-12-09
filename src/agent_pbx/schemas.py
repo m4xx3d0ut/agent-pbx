@@ -1723,6 +1723,7 @@ class OperatorCampaignAssignmentResponse(BaseModel):
     state: str
     last_report_id: str | None = None
     last_command_id: str | None = None
+    outstanding_delivery_retry_id: str | None = None
     created_at: float
     updated_at: float
     completed_at: float | None = None

@@ -202,6 +202,8 @@ class CampaignController(TUIController[Any]):
                 for assignment in assignments:
                     if isinstance(assignment, dict):
                         state = str(assignment.get("state") or "pending")
+                        if assignment.get("outstanding_delivery_retry_id"):
+                            state += " · retry unresolved"
                         states[state] = states.get(state, 0) + 1
             assignment_text = (
                 ", ".join(f"{state}:{count}" for state, count in sorted(states.items()))
@@ -323,6 +325,8 @@ class CampaignController(TUIController[Any]):
                     f"[{assignment.get('state')}] "
                     f"{assignment.get('title')}"
                 )
+                if assignment.get("outstanding_delivery_retry_id"):
+                    lines.append(f"  delivery retry unresolved · {assignment['outstanding_delivery_retry_id']}")
                 if assignment.get("last_command_id"):
                     lines.append(f"  command: {assignment.get('last_command_id')}")
                 if assignment.get("operator_fork_id"):
@@ -343,6 +347,17 @@ class CampaignController(TUIController[Any]):
                 if not isinstance(event, dict):
                     continue
                 lines.append(f"- {event.get('event_type')} {event.get('summary')}")
+                event_detail = event.get("detail") or {}
+                provenance = event_detail.get("acknowledgement_provenance") or {}
+                if provenance.get("kind"):
+                    label = {
+                        "owner_attestation": "owner relay attestation",
+                        "controller_attested_recipient_acknowledgement": "controller-attested recipient ACK",
+                        "recipient_acknowledgement": "recipient ACK",
+                    }.get(provenance["kind"], provenance["kind"])
+                    if provenance["kind"] == "recipient_acknowledgement":
+                        label += " · session-bound" if provenance.get("recipient_session_id") else " · legacy"
+                    lines.append(f"  {label} · {provenance.get('actor_agent_id') or '-'}")
                 if event.get("report_id"):
                     lines.append(f"  report: {event.get('report_id')}")
         report_ids = self.campaign_report_ids(campaign)

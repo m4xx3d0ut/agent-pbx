@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-from sqlite3 import Connection
+from sqlite3 import Connection, Row
 from typing import Literal, Protocol
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .persistence.repositories.events import EventRepository
 from .persistence.transactions import begin_immediate
 from .security import now_ts
 
@@ -110,6 +111,8 @@ class AssignmentDeliveryReceipts:
 
     @staticmethod
     def _append(conn, row, actor, event_type, summary, command_id, detail) -> dict:
+        current = now_ts()
+        campaign_id = row["campaign_id"]
         cursor = conn.execute(
             """
             INSERT INTO operator_campaign_events
@@ -117,10 +120,127 @@ class AssignmentDeliveryReceipts:
                  event_type, summary, command_id, detail_json, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (row["campaign_id"], row["assignment_id"], actor, row["target_agent_id"],
-             event_type, summary, command_id, json.dumps(detail), now_ts()),
+            (campaign_id, row["assignment_id"], actor, row["target_agent_id"],
+             event_type, summary, command_id, json.dumps(detail), current),
+        )
+        original = detail["original"]
+        owner = conn.execute(
+            "SELECT operator_agent_id FROM operator_campaigns WHERE campaign_id = ?", (campaign_id,),
+        ).fetchone()["operator_agent_id"]
+        EventRepository.append_on(
+            conn, "operator_campaign_event",
+            {
+                "campaign_event_id": cursor.lastrowid,
+                "campaign_id": campaign_id,
+                "assignment_id": row["assignment_id"],
+                "operator_agent_id": owner,
+                "logical_operator_agent_id": owner,
+                "actor_agent_id": actor,
+                "target_agent_id": row["target_agent_id"],
+                "operator_fork_id": original["operator_fork_id"],
+                "fork_agent_id": original["recipient_agent_id"],
+                "event_type": event_type,
+                "summary": summary,
+                "report_id": None,
+                "command_id": command_id,
+            },
+            campaign_id, created_at=current,
+        )
+        conn.execute(
+            """UPDATE operator_campaigns SET updated_at = ?
+               WHERE campaign_id = ? AND completed_at IS NULL""",
+            (current, campaign_id),
         )
         return {"event_id": cursor.lastrowid, **detail}
+
+    @staticmethod
+    def outstanding_retries(
+        conn: Connection,
+        campaign_id: str,
+        assignment_id: str | None = None,
+        *,
+        active_only: bool = True,
+    ) -> list[Row]:
+        # Older settlements contain the same original command in the same assignment,
+        # but have no explicit reservation ID. They still have to follow that claim.
+        return conn.execute(
+            """
+            SELECT p.event_id, p.assignment_id, json_extract(p.detail_json, '$.request_id') AS request_id
+            FROM operator_campaign_events p
+            JOIN operator_campaign_assignments a
+                ON a.assignment_id = p.assignment_id AND a.campaign_id = p.campaign_id
+            JOIN operator_campaigns c ON c.campaign_id = p.campaign_id
+            WHERE p.campaign_id = ? AND (? IS NULL OR p.assignment_id = ?) AND p.event_type = ?
+              AND (NOT ? OR (a.completed_at IS NULL AND c.completed_at IS NULL))
+              AND NOT EXISTS (
+                  SELECT 1 FROM operator_campaign_events s
+                  WHERE s.campaign_id = p.campaign_id AND s.assignment_id = p.assignment_id
+                    AND s.event_type = ? AND s.event_id > p.event_id
+                    AND json_extract(s.detail_json, '$.original.command_id') = p.command_id
+                    AND (
+                        (json_type(s.detail_json, '$.claim_event_id') IS NULL
+                         AND json_type(s.detail_json, '$.request_id') IS NULL)
+                        OR (json_extract(s.detail_json, '$.claim_event_id') = p.event_id
+                            AND json_extract(s.detail_json, '$.request_id') =
+                                json_extract(p.detail_json, '$.request_id'))
+                    )
+              )
+            ORDER BY p.event_id
+            """,
+            (campaign_id, assignment_id, assignment_id, CLAIM_EVENT, active_only, RESULT_EVENT),
+        ).fetchall()
+
+    def project_active_retries(self, campaigns: list[dict]) -> list[dict]:
+        with self.store.connect() as conn:
+            for campaign in campaigns:
+                pending = {row["assignment_id"]: row for row in self.outstanding_retries(conn, campaign["campaign_id"])}
+                for assignment in campaign["assignments"]:
+                    claim = pending.get(assignment["assignment_id"])
+                    if claim is not None:
+                        assignment["outstanding_delivery_retry_id"] = claim["request_id"] or str(claim["event_id"])
+        return campaigns
+
+    @staticmethod
+    def project_terminal_report(
+        conn: Connection,
+        campaign_id: str,
+        assignment_id: str | None,
+        *,
+        state: str,
+        summary: str,
+        report_id: str,
+        current: float,
+    ) -> None:
+        """Commit the explicit terminal projection under the report writer."""
+        if assignment_id is None:
+            changed = conn.execute(
+                """
+                UPDATE operator_campaigns SET status = ?, summary = ?, updated_at = ?, completed_at = ?
+                WHERE campaign_id = ? AND completed_at IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM operator_campaign_assignments a
+                                  WHERE a.campaign_id = operator_campaigns.campaign_id
+                                    AND a.completed_at IS NULL)
+                """,
+                (state, summary, current, current, campaign_id),
+            ).rowcount
+        else:
+            changed = conn.execute(
+                """
+                UPDATE operator_campaign_assignments SET state = ?, last_report_id = ?, updated_at = ?, completed_at = ?
+                WHERE campaign_id = ? AND assignment_id = ? AND completed_at IS NULL
+                  AND EXISTS (SELECT 1 FROM operator_campaigns c
+                              WHERE c.campaign_id = operator_campaign_assignments.campaign_id
+                                AND c.completed_at IS NULL)
+                """,
+                (state, report_id, current, current, campaign_id, assignment_id),
+            ).rowcount
+            if changed:
+                conn.execute(
+                    "UPDATE operator_campaigns SET updated_at = ? WHERE campaign_id = ?",
+                    (current, campaign_id),
+                )
+        if changed != 1:
+            raise ValueError("campaign or assignment changed before terminal report")
 
     def record_or_reserve(
         self,
@@ -174,7 +294,9 @@ class AssignmentDeliveryReceipts:
                     else "recipient_acknowledgement" if authenticated_recipient_session_id is not None
                     else "controller_attested_recipient_acknowledgement"
                 )
-                return self._acknowledge(conn, row, request, attempt, automation, provenance)
+                return self._acknowledge(
+                    conn, row, request, attempt, automation, provenance, authenticated_recipient_session_id,
+                )
             if (
                 not retryable
                 or row["state"] != "waiting"
@@ -263,7 +385,7 @@ class AssignmentDeliveryReceipts:
     def _event(conn, row, event_type):
         return conn.execute(
             """
-            SELECT event_id, detail_json FROM operator_campaign_events
+            SELECT event_id, operator_agent_id, detail_json FROM operator_campaign_events
             WHERE campaign_id = ? AND assignment_id = ? AND event_type = ?
             ORDER BY event_id DESC LIMIT 1
             """,
@@ -271,32 +393,64 @@ class AssignmentDeliveryReceipts:
         ).fetchone()
 
     def _retry_is_unsettled(self, conn, row) -> bool:
-        return self._event(conn, row, CLAIM_EVENT) is not None and self._event(conn, row, RESULT_EVENT) is None
+        return bool(self.outstanding_retries(
+            conn, row["campaign_id"], row["assignment_id"], active_only=False,
+        ))
 
-    def _acknowledge(self, conn, row, request, original, automation, provenance) -> dict:
+    def _acknowledge(self, conn, row, request, original, automation, provenance, recipient_session_id) -> dict:
         if self._retry_is_unsettled(conn, row):
             raise ValueError("assignment delivery retry is in flight or unresolved")
-        existing = self._event(conn, row, ACK_EVENT)
-        if existing is not None:
-            detail = json.loads(existing["detail_json"])
+        existing = conn.execute(
+            """
+            SELECT event_id, detail_json FROM operator_campaign_events
+            WHERE campaign_id = ? AND assignment_id = ? AND event_type = ?
+            ORDER BY event_id
+            """,
+            (row["campaign_id"], row["assignment_id"], ACK_EVENT),
+        )
+        for event in existing:
+            detail = json.loads(event["detail_json"])
+            if detail.get("original") != original:
+                raise ValueError("assignment acknowledgement belongs to a different original attempt")
+            saved = dict(detail.get("acknowledgement_provenance") or {})
+            kind = saved.get("kind")
+            if kind == "recipient_acknowledgement" and not saved.get("recipient_session_id"):
+                # A historical ACK remains valid evidence with no reopenable session binding.
+                continue
+            if kind != provenance:
+                continue
             if (
-                detail["original"] == original and detail["acknowledgement"] == request.action
-                and detail["acknowledgement_provenance"]["kind"] == provenance
+                detail.get("acknowledgement") != request.action
+                or saved.get("actor_agent_id") != request.operator_agent_id
+                or saved.get("recipient_session_id") != recipient_session_id
             ):
-                return {"event_id": existing["event_id"], **detail}
-            raise ValueError("assignment delivery already has a different acknowledgement")
+                raise ValueError("assignment acknowledgement provenance changed")
+            return {"event_id": event["event_id"], **detail}
+        witness = {"kind": provenance, "actor_agent_id": request.operator_agent_id}
+        if recipient_session_id is not None:
+            witness["recipient_session_id"] = recipient_session_id
+        label = {
+            "owner_attestation": "Assignment owner relay attested",
+            "controller_attested_recipient_acknowledgement": "Controller attested recipient acknowledgement",
+            "recipient_acknowledgement": "Authenticated recipient acknowledged assignment",
+        }[provenance]
         return self._append(
-            conn, row, request.operator_agent_id, ACK_EVENT, "Exact assignment acknowledgement recorded",
+            conn, row, request.operator_agent_id, ACK_EVENT, label,
             request.original_command_id,
             {
                 "original": original,
                 "automation": automation,
                 "acknowledgement": request.action,
-                "acknowledgement_provenance": {
-                    "kind": provenance,
-                    "actor_agent_id": request.operator_agent_id,
-                },
+                "acknowledgement_provenance": witness,
             },
+        )
+
+    @staticmethod
+    def _matches_claim(row: Row | None, claim: dict) -> bool:
+        return (
+            row is not None
+            and row["event_id"] == claim["event_id"]
+            and json.loads(row["detail_json"]) == {key: value for key, value in claim.items() if key != "event_id"}
         )
 
     def retry_is_current(self, claim: dict) -> bool:
@@ -319,7 +473,7 @@ class AssignmentDeliveryReceipts:
             if row is None or self._event(conn, row, ACK_EVENT):
                 return False
             reserved = self._event(conn, row, CLAIM_EVENT)
-            return reserved is not None and reserved["event_id"] == claim["event_id"]
+            return self._matches_claim(reserved, claim)
 
     def settle_retry(self, claim: dict, actor: str, result: dict) -> dict:
         original = claim["original"]
@@ -329,13 +483,32 @@ class AssignmentDeliveryReceipts:
                 "SELECT * FROM operator_campaign_assignments WHERE assignment_id = ? AND campaign_id = ?",
                 (original["assignment_id"], original["campaign_id"]),
             ).fetchone()
+            if row is None:
+                raise ValueError("exact assignment retry disappeared")
             reserved = self._event(conn, row, CLAIM_EVENT)
+            command = conn.execute(
+                "SELECT agent_id, status, acked_at, payload_json, result_json FROM commands WHERE command_id = ?",
+                (result["command_id"],),
+            ).fetchone()
+            payload = json.loads(command["payload_json"]) if command is not None else {}
             if (
-                reserved is None
-                or reserved["event_id"] != claim["event_id"]
+                not self._matches_claim(reserved, claim)
+                or reserved["operator_agent_id"] != actor
                 or self._event(conn, row, RESULT_EVENT)
                 or result["request_id"] != claim["request_id"]
                 or result["entity_id"] != original["recipient_agent_id"]
+                or result.get("replayed") is not False
+                or command is None or command["agent_id"] != original["recipient_agent_id"]
+                or command["acked_at"] is None
+                or command["status"] != ("sent" if result["outcome"] == "delivered" else result["outcome"])
+                or json.loads(command["result_json"] or "{}") != result
+                or payload.get("source") != RETRY_SOURCE
+                or payload.get("delivery_request_id") != claim["request_id"]
+                or payload.get("campaign_id") != original["campaign_id"]
+                or payload.get("assignment_id") != original["assignment_id"]
+                or payload.get("operator_fork_id") != original["operator_fork_id"]
+                or payload.get("original_command_id") != original["command_id"]
+                or payload.get("message_sha256") != original["payload_sha256"]
             ):
                 raise ValueError("exact assignment retry reservation changed")
             if result["outcome"] == "delivered":
@@ -355,6 +528,8 @@ class AssignmentDeliveryReceipts:
                 conn, row, actor, RESULT_EVENT, "Exact assignment retry settled", result["command_id"],
                 {
                     "original": original,
+                    "claim_event_id": claim["event_id"],
+                    "request_id": claim["request_id"],
                     "retry": {
                         "command_id": result["command_id"],
                         "outcome": result["outcome"],
