@@ -9,7 +9,7 @@ from ..agent_adoption import AgentPaneAdoptionService
 from ..auth import get_store, require_token
 from ..codex_sessions import enrich_codex_session_metadata
 from ..lifecycle import LifecycleService
-from ..managed_runtime import ManagedRuntimeService
+from ..managed_runtime import ManagedProjectRootError, ManagedRuntimeService
 from ..mcp_inventory import MCP_TOOL_MANIFEST_STORE_KEY
 from ..schemas import (
     AgentActiveRequest,
@@ -206,6 +206,8 @@ def register_agent_lifecycle_routes(
                 source_codex_session_id=payload.source_codex_session_id,
                 workerbee_profile=payload.workerbee_profile,
             )
+        except ManagedProjectRootError as exc:
+            raise HTTPException(status_code=409, detail=exc.public_detail()) from exc
         except (OSError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -231,6 +233,8 @@ def register_agent_lifecycle_routes(
                 source_codex_session_id=payload.source_codex_session_id,
                 workerbee_profile=payload.workerbee_profile,
             )
+        except ManagedProjectRootError as exc:
+            raise HTTPException(status_code=409, detail=exc.public_detail()) from exc
         except (OSError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 

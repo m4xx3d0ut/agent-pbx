@@ -168,6 +168,7 @@ from .terminal import (
     normalize_embedded_scroll_mode,
 )
 from .terminal_delivery import codex_composer_is_empty
+from .ui.screens.message_scope import MessageScopeScreen
 from .runtime_tmux import (
     RuntimePopPlan,
     RuntimeServerMode,
@@ -4742,6 +4743,8 @@ class AgentPBXTUI(App[None]):
         self.embedded_terminal_agent_id: str | None = None
         self.embedded_terminal_target: str | None = None
         self.parked_tmux_writers: dict[str, dict[str, Any]] = {}
+        self.tmux_view_only_agents: set[str] = set()
+        self.dm_scope_review_enabled = env_flag("AGENT_PBX_DM_SCOPE_REQUESTS")
         self.embedded_terminal_transition_agent_id: str | None = None
         self.embedded_terminal_scroll_pending = 0
         self.embedded_terminal_scroll_worker_active = False
@@ -6687,6 +6690,10 @@ class AgentPBXTUI(App[None]):
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         yield Static("", id="attention")
+        if self.dm_scope_review_enabled:
+            banner = Button("DM SCOPE", id="dm-scope-banner")
+            banner.display = False
+            yield banner
         with Horizontal(id="main"):
             with Vertical(id="left"):
                 yield Static("Agents (g 1-0)", id="agents-title")
@@ -7084,6 +7091,9 @@ class AgentPBXTUI(App[None]):
         yield Footer()
 
     async def on_mount(self) -> None:
+        if self.dm_scope_review_enabled:
+            await self.refresh_message_scope_banner()
+            self.set_interval(5, self.refresh_message_scope_banner)
         self.api_client()
         self.apply_theme_class()
         self.update_effective_layout()
@@ -7450,6 +7460,39 @@ class AgentPBXTUI(App[None]):
     def palette_toggle_embedded_terminal(self) -> None:
         self.set_embedded_terminal_enabled(not self.embedded_terminal_v2_enabled)
 
+    def palette_tmux_return_to_view(self) -> None:
+        self.run_async_worker(
+            self.return_tmux_to_view, name="tmux-return-to-view", exclusive=True,
+        )
+
+    async def return_tmux_to_view(self) -> None:
+        agent_id = self.selected_agent_id
+        if not agent_id:
+            return
+        if self.embedded_terminal_agent_id == agent_id:
+            if not self.park_embedded_tmux_writer():
+                self.notify("Refresh the pane before returning its writer to View.", severity="warning")
+                return
+            self.tmux_view_only_agents.add(agent_id)
+            await self.detach_embedded_tmux_terminal(release_lease=False)
+        else:
+            self.tmux_view_only_agents.add(agent_id)
+        await self.renew_parked_tmux_writers(only_agent=agent_id)
+        parked = self.parked_tmux_writers.get(agent_id)
+        if parked:
+            self.notify(
+                f"Writer retained for pane {parked['pane_id']}. Use /tmux take control to inspect its composer.",
+                severity="warning",
+            )
+        if self.selected_agent_id == agent_id:
+            await self.load_tmux_capture(agent_id)
+
+    def palette_tmux_take_control(self) -> None:
+        agent_id = self.selected_agent_id
+        if agent_id:
+            self.tmux_view_only_agents.discard(agent_id)
+            self.run_async_worker(lambda: self.load_tmux_capture(agent_id), name="tmux-take-control", exclusive=True)
+
     def palette_tmux_scrollback(self) -> None:
         self.run_async_worker(
             self.enter_embedded_tmux_scrollback,
@@ -7610,6 +7653,8 @@ class AgentPBXTUI(App[None]):
                 detail = exc.response.json().get("detail")
             except (ValueError, AttributeError):
                 detail = None
+            if isinstance(detail, dict):
+                detail = " ".join(str(detail.get(key) or "") for key in ("message", "next_action")).strip()
             message = detail[:420] if isinstance(detail, str) and detail else str(exc)
             self.notify(f"Managed Agent launch failed: {message}", severity="error")
             return False
@@ -8704,6 +8749,47 @@ class AgentPBXTUI(App[None]):
             name="palette-issue-clear",
             exclusive=True,
         )
+
+    async def message_scope_payload(
+        self, method: str, path: str, payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            response = await self.api_client().request(
+                method, path, json=payload, headers=auth_headers(self.token), timeout=5,
+            )
+            if response.is_error:
+                detail = response.json().get("detail")
+                raise RuntimeError(detail if isinstance(detail, str) else "DM scope request was rejected.")
+            return response.json()
+        except (httpx.HTTPError, ValueError) as error:
+            raise RuntimeError(f"Unable to read DM scope review · {error}") from error
+
+    async def refresh_message_scope_banner(self) -> None:
+        banner = self.query_one_or_none("#dm-scope-banner", Button)
+        if banner is None or self.remote_client_role == "observer":
+            return
+        try:
+            summary = await self.message_scope_payload("GET", "/v2/messages/scopes?summary=true")
+        except RuntimeError:
+            return
+        count = int(summary["pending_count"])
+        banner.display = count > 0
+        banner.label = f"DM SCOPE · {count} pending"
+        accent = os.getenv("AGENT_PBX_DM_SCOPE_ACCENT", "")
+        banner.styles.background = accent if re.fullmatch(r"#[0-9a-fA-F]{6}", accent) else "#65409a"
+        banner.styles.color = "white"
+        banner.styles.width = "100%"
+
+    async def open_message_scope_review(self) -> None:
+        try:
+            data = await self.message_scope_payload("GET", "/v2/messages/scopes")
+        except RuntimeError as error:
+            self.notify(str(error), severity="warning")
+            return
+        self.push_screen(MessageScopeScreen(self, data, self.selected_agent_id))
+
+    def palette_message_scope_review(self) -> None:
+        self.run_async_worker(self.open_message_scope_review, name="message-scope-review", exclusive=True)
 
     def palette_operator_start(self) -> None:
         self.run_worker(
@@ -14437,6 +14523,9 @@ class AgentPBXTUI(App[None]):
         stream = self.query_one_or_none("#tmux-stream", TextArea)
         if status is None or stream is None:
             return
+        if agent_id in self.tmux_view_only_agents:
+            await self.load_managed_tmux_view(agent_id, status, stream)
+            return
         if self.embedded_terminal_v2_enabled:
             mapping = await self.fetch_tmux_runtime_mapping(agent_id)
             if (
@@ -14624,6 +14713,40 @@ class AgentPBXTUI(App[None]):
             cache_key=agent_id,
         )
         self.render_agents()
+
+    async def load_managed_tmux_view(self, agent_id: str, status: Static, stream: TextArea) -> None:
+        generation = self.agent_selection_generation
+        mapping = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+        if not self.agent_selection_is_current(agent_id, generation):
+            return
+        if not mapping or mapping.get("state") != "ready":
+            self.update_tmux_status(status, "View · managed pane unavailable", cache_key=agent_id)
+            stream.text = "The retained managed pane needs reconciliation."
+            return
+        pane_id = mapping["pane_id"]
+        try:
+            frame = await asyncio.to_thread(
+                tmux_support.capture_pane_frame, pane_id,
+                tmux_bin=runtime_mapping_tmux_binary(mapping), socket_path=mapping["socket_path"],
+            )
+            ticks = await asyncio.to_thread(runtime_process_start_ticks, mapping["pane_pid"])
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            frame = None
+            ticks = None
+        if not self.agent_selection_is_current(agent_id, generation) or agent_id not in self.tmux_view_only_agents:
+            return
+        writer = mapping.get("writer_client_id") if mapping.get("writer_lease_active") else None
+        owner = f" · writer {writer}" if writer and writer != self.tmux_terminal_client_id else (
+            " · writer parked by this TUI" if writer else ""
+        )
+        self.update_tmux_status(
+            status, f"View · {pane_id}{owner} · /tmux take control", cache_key=agent_id,
+        )
+        if frame and frame.pane_pid == mapping["pane_pid"] and ticks == mapping["process_start_ticks"]:
+            displayed = self.crop_tmux_capture_for_display("\n".join(frame.lines))
+            self.update_tmux_stream(stream, displayed, cache_key=f"{mapping['server_id']}:{pane_id}")
+        else:
+            stream.text = "The exact pane frame is unavailable."
 
     async def ensure_tmux_runtime_mapping(
         self,
@@ -15101,6 +15224,7 @@ class AgentPBXTUI(App[None]):
             not self.embedded_terminal_v2_enabled
             or self.active_agent_tab != "latest-tab"
             or agent_id != self.selected_agent_id
+            or agent_id in self.tmux_view_only_agents
             or str(mapping.get("state") or "") != "ready"
             or (
                 selection_generation is not None
@@ -15437,9 +15561,9 @@ class AgentPBXTUI(App[None]):
             "pane_pid", "process_start_ticks", "codex_session_id", "cwd",
         ))
 
-    async def renew_parked_tmux_writers(self) -> None:
+    async def renew_parked_tmux_writers(self, *, only_agent: str | None = None) -> None:
         for agent_id, parked in tuple(self.parked_tmux_writers.items()):
-            if self.embedded_terminal_agent_id == agent_id:
+            if self.embedded_terminal_agent_id == agent_id or (only_agent and agent_id != only_agent):
                 continue
             if time.time() >= parked["writer_lease_expires_at"]:
                 self.parked_tmux_writers.pop(agent_id, None)
@@ -16368,6 +16492,9 @@ class AgentPBXTUI(App[None]):
         )
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "dm-scope-banner":
+            await self.open_message_scope_review()
+            return
         await route_button_pressed(self, str(event.button.id or ""))
 
     def on_select_changed(self, event: Select.Changed) -> None:
@@ -16555,6 +16682,10 @@ class AgentPBXTUI(App[None]):
                 message_input, message.strip()
             ):
                 return
+            return
+        if agent_id in self.tmux_view_only_agents:
+            if not await self.execute_local_slash_command_from_input(message_input, message.strip()):
+                self.notify("This pane is in View. Use /tmux take control to send input.", severity="warning")
             return
         if is_plan_toggle_message(message):
             toggled = await self.toggle_plan_mode_from_input(agent_id, via_tmux=True)

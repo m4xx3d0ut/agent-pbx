@@ -17,12 +17,12 @@
       "lines": 11871
     },
     "src/agent_pbx/tui.py": {
-      "ast_nodes": 172771,
-      "bytes": 1307201,
+      "ast_nodes": 173802,
+      "bytes": 1313905,
       "classes": 18,
-      "functions": 1194,
-      "imports": 72,
-      "lines": 32846
+      "functions": 1202,
+      "imports": 73,
+      "lines": 32977
     }
   },
   "baseline_commit": "56f46179863fed13f339ab3e55481a895b994921",
@@ -60,12 +60,12 @@
       "lines": 559
     },
     "src/agent_pbx/ui/command_catalog.py": {
-      "ast_nodes": 3449,
-      "bytes": 35858,
+      "ast_nodes": 3499,
+      "bytes": 36370,
       "classes": 3,
       "functions": 6,
       "imports": 7,
-      "lines": 722
+      "lines": 729
     },
     "src/agent_pbx/ui/controllers/github.py": {
       "ast_nodes": 6966,

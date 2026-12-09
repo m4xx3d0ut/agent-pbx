@@ -101,6 +101,7 @@ REVIEWED_COMMAND_TITLES = (
     '/commands reload',
     '/ctrlc',
     '/detail',
+    '/dm scopes',
     '/editor',
     '/editor check',
     '/editor close',
@@ -242,9 +243,11 @@ REVIEWED_COMMAND_TITLES = (
     '/tmux',
     '/tmux pop in',
     '/tmux pop out',
+    '/tmux return to view',
     '/tmux scroll mode child',
     '/tmux scroll mode history',
     '/tmux scrollback',
+    '/tmux take control',
     '/tmux terminal',
     '/unblock',
     '/unhide agent',
@@ -309,6 +312,8 @@ def iter_system_commands(
     terminal_modes: CodexTerminalModes,
 ) -> Iterable[SystemCommand]:
     catalog = CommandCatalog()
+    if getattr(app, "dm_scope_review_enabled", False):
+        yield catalog.command("/dm scopes", "Review and grant direct-message scopes", app.palette_message_scope_review)
     yield catalog.command("/refresh", "Refresh agents, events, and selected agent", app.palette_refresh)
     yield catalog.command("/detail", "Request detail for the selected agent", app.palette_request_detail)
     yield catalog.command("/ping", "Ping the selected nohup-mode agent", app.palette_ping)
@@ -348,6 +353,8 @@ def iter_system_commands(
     yield catalog.command("/esc", "Send Escape to the selected agent", app.palette_escape)
     yield catalog.command("/ctrlc", "Send Ctrl+C to the selected tmux pane", app.palette_ctrl_c)
     yield from model_commands.iter_restart_commands(app, catalog)
+    yield catalog.command("/tmux return to view", "Release a verified clear writer for the selected pane", app.palette_tmux_return_to_view)
+    yield catalog.command("/tmux take control", "Acquire the selected managed pane's writer", app.palette_tmux_take_control)
     yield catalog.command("/codex", "Open global Codex config", app.palette_codex_config)
     yield catalog.command("/codex config", "Open global Codex config", app.palette_codex_config)
     yield catalog.command("/codex config refresh", "Refresh global Codex config", app.palette_codex_config_refresh)

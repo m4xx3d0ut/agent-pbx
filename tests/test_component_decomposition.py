@@ -218,7 +218,8 @@ def test_tui_widget_action_tab_and_keymap_ownership_is_versioned() -> None:
     assert expected == actual
     assert expected["schema"] == "agent-pbx.tui-compatibility-contract/v1"
     assert expected["widget_owner"] == "AgentPBXTUI.compose"
-    assert len(expected["widgets"]) == 242
+    assert len(expected["widgets"]) == 243
+    assert "dm-scope-banner:Button" in expected["widgets"]
     assert len(expected["tabs"]) == 11
     assert expected["action_owner"] == "AgentPBXTUI"
     assert len(expected["bound_actions"]) == 32

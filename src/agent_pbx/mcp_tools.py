@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from contextvars import ContextVar
 import logging
 import math
@@ -15,9 +16,11 @@ from .agent_messaging import (
     AgentMessagingService,
     CALLER_TOOLS,
     MESSAGE_TOOLS,
+    MESSAGE_SCOPE_TOOLS,
     TOKEN_KIND as MESSAGING_TOKEN_KIND,
     MessageRouteError,
     messaging_identity,
+    message_uuid,
 )
 from .codex_sessions import enrich_codex_session_metadata
 from .config import ServerConfig
@@ -215,8 +218,8 @@ class AgentPBXMCP(FastMCP):
         available = await super().list_tools()
         identity = messaging_identity.get()
         if identity is None:
-            return [tool for tool in available if tool.name not in (*MESSAGE_TOOLS, *SCOPED_OPERATOR_TOOLS)]
-        allowed = MESSAGE_TOOLS + (CALLER_TOOLS if identity.agent_type == "caller" else SCOPED_OPERATOR_TOOLS)
+            return [tool for tool in available if tool.name not in (*MESSAGE_TOOLS, *MESSAGE_SCOPE_TOOLS, *SCOPED_OPERATOR_TOOLS)]
+        allowed = MESSAGE_TOOLS + MESSAGE_SCOPE_TOOLS + (CALLER_TOOLS if identity.agent_type == "caller" else SCOPED_OPERATOR_TOOLS)
         return [tool for tool in available if tool.name in allowed]
 
     async def call_tool(self, name: str, arguments: dict[str, Any]):
@@ -226,9 +229,9 @@ class AgentPBXMCP(FastMCP):
                 raise ValueError("tool requires the authenticated assigned Operator fork")
             return await super().call_tool(name, arguments)
         if identity is None:
-            if name in MESSAGE_TOOLS:
+            if name in (*MESSAGE_TOOLS, *MESSAGE_SCOPE_TOOLS):
                 raise ValueError("managed Agent credential required")
-        elif name not in MESSAGE_TOOLS:
+        elif name not in (*MESSAGE_TOOLS, *MESSAGE_SCOPE_TOOLS):
             if identity.agent_type != "caller" or name not in CALLER_TOOLS:
                 raise ValueError("tool is outside the managed Agent credential scope")
             if name not in {"pbx_agent_runbook", "pbx_joplin_status"}:
@@ -300,6 +303,7 @@ def build_mcp_server(
         def pbx_message_send(
             recipient_id: str, message: str, message_id: str, reply_to: str | None = None,
             assignment_id: str | None = None,
+            scope_request_id: str | None = None,
         ) -> dict[str, Any]:
             """Send a conversation message or an assigned request tied to active work."""
             actor = messaging_identity.get()
@@ -308,14 +312,67 @@ def build_mcp_server(
             try:
                 return messaging.send(
                     actor, recipient_id=recipient_id, message=message, message_id=message_id,
-                    reply_to=reply_to, assignment_id=assignment_id,
+                    reply_to=reply_to, assignment_id=assignment_id, scope_request_id=scope_request_id,
                 )
             except MessageRouteError as error:
                 return {
                     "ok": False, "code": "MESSAGE_ROUTE_NOT_ALLOWED", "message": str(error),
                     "permitted_peers": error.permitted_peers,
-                    "next_action": "Ask the paired Operator to propose an owner-reviewed handoff.",
+                    "next_action": (
+                        "Use pbx_message_scope_request to ask the owner to approve the exact route."
+                        if messaging.scopes is not None
+                        else "Ask the paired Operator to propose an owner-reviewed handoff."
+                    ),
                 }
+
+        if messaging.scopes is not None:
+            scopes = messaging.scopes
+
+            @mcp.tool()
+            def pbx_message_scope_request(
+                request_id: str, recipient_id: str, reason: str,
+                message_id: str | None = None, campaign_id: str | None = None,
+            ) -> dict[str, Any]:
+                """Ask the owner to approve a DM route from this exact retained thread."""
+                actor = messaging_identity.get()
+                if actor is None:
+                    raise ValueError("managed Agent credential required")
+                return scopes.request(
+                    request_id=message_uuid(request_id), sender=actor.agent_id,
+                    recipient=recipient_id, reason=reason,
+                    message_id=message_uuid(message_id or request_id),
+                    campaign_id=message_uuid(campaign_id) if campaign_id else None,
+                    requested_by=actor.agent_id, expected_sender_session=actor.session_id,
+                )
+
+            @mcp.tool()
+            def pbx_message_scope_status(request_id: str) -> dict[str, Any]:
+                """Read the owner decision for a request addressed to this retained thread."""
+                actor = messaging_identity.get()
+                if actor is None:
+                    raise ValueError("managed Agent credential required")
+                return scopes.status(message_uuid(request_id), actor.agent_id, actor.session_id)
+
+            @mcp.tool()
+            async def pbx_message_scope_wait(request_id: str, wait_seconds: int = 25) -> dict[str, Any]:
+                """Wait briefly in this turn for the exact DM scope decision."""
+                if not 1 <= wait_seconds <= 30:
+                    raise ValueError("wait_seconds must be between 1 and 30")
+                end = asyncio.get_running_loop().time() + wait_seconds
+                while True:
+                    result = await asyncio.to_thread(pbx_message_scope_status, request_id)
+                    remaining = end - asyncio.get_running_loop().time()
+                    if result["state"] != "pending" or remaining <= 0:
+                        return result
+                    await asyncio.sleep(min(0.5, remaining))
+
+            @mcp.tool()
+            def pbx_message_acknowledge(message_id: str) -> dict[str, Any]:
+                """Record receipt as the current recipient of the exact delivered message."""
+                actor = messaging_identity.get()
+                if actor is None:
+                    raise ValueError("managed Agent credential required")
+                return messaging.acknowledge_message(actor, message_id)
 
         @mcp.tool()
         def pbx_message_status(message_id: str) -> dict[str, Any]:

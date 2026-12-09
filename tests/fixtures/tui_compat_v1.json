@@ -376,6 +376,7 @@
   "widget_owner": "AgentPBXTUI.compose",
   "widgets": [
     "attention:Static",
+    "dm-scope-banner:Button",
     "main:Horizontal",
     "left:Vertical",
     "agents-title:Static",

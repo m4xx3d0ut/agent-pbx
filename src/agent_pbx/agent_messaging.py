@@ -28,6 +28,8 @@ from .codex.queue_delivery import (
     QueueTarget,
     QueueUnavailable,
 )
+from .message_scope import MessageScopes
+from .persistence.transactions import begin_immediate
 from .security import generate_token
 from .terminal_delivery import (
     IdleTargetDeliveryOutcome,
@@ -39,6 +41,10 @@ from .terminal_delivery import (
 TOKEN_KIND = "managed-agent-messaging"
 TOKEN_ENV = "AGENT_PBX_MESSAGING_TOKEN"
 MESSAGE_TOOLS = ("pbx_message_send", "pbx_message_status")
+MESSAGE_SCOPE_TOOLS = (
+    "pbx_message_scope_request", "pbx_message_scope_status",
+    "pbx_message_scope_wait", "pbx_message_acknowledge",
+)
 CALLER_TOOLS = (
     "pbx_agent_runbook", "pbx_register_agent", "pbx_report_turn", "pbx_set_active",
     "pbx_pr_context", "pbx_issue_context", "pbx_joplin_status",
@@ -97,6 +103,8 @@ class AgentMessagingService:
     def __init__(
         self, store: Any, path: Path, *, orchestrator: str, audience: str,
         codex_queue: CodexQueueDelivery | None = None,
+        scope_requests: bool = False,
+        scope_agents: frozenset[str] = frozenset(),
     ) -> None:
         self.store = store
         self.path = path
@@ -129,6 +137,9 @@ class AgentMessagingService:
                 );
                 """
             )
+
+        scope_store = MessageScopes(self._connect, self.store, scope_agents, session_id)
+        self.scopes = scope_store if scope_requests else None
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -194,14 +205,7 @@ class AgentMessagingService:
         if source == target:
             raise ValueError("a message must target another registered participant")
         if reply_to:
-            root = self._get(reply_to)
-            if not (
-                root and root["sender"] == target and root["recipient"] == source
-                and root["recipient_session"] == session_id(sender)
-                and root["sender_session"] == session_id(recipient)
-                and root["state"] in {"delivered", "queued"}
-            ):
-                raise ValueError("reply must reference a delivered message between these sessions")
+            self._validate_reply(sender, recipient, reply_to)
             if target == self.orchestrator and recipient["agent_type"] == "caller":
                 return
         if source == self.orchestrator and sender["agent_type"] == "caller":
@@ -215,6 +219,68 @@ class AgentMessagingService:
         ):
             return
         raise MessageRouteError(self.permitted_peers(sender))
+
+    def _validate_reply(self, sender: dict[str, Any], recipient: dict[str, Any], reply_to: str) -> None:
+        root = self._get(reply_to)
+        if not (
+            root and root["sender"] == recipient["agent_id"] and root["recipient"] == sender["agent_id"]
+            and root["recipient_session"] == session_id(sender)
+            and root["sender_session"] == session_id(recipient)
+            and root["state"] in {"delivered", "queued"}
+        ):
+            raise ValueError("reply must reference a delivered message between these sessions")
+
+    def require_message_scopes(self) -> MessageScopes:
+        if self.scopes is None:
+            raise ValueError("DM scope requests are disabled")
+        return self.scopes
+
+    def acknowledge_message(self, identity: MessagingIdentity, message_id: str) -> dict[str, Any]:
+        self.require_message_scopes()
+        row = self._get(message_uuid(message_id))
+        recipient = self.store.get_agent(identity.agent_id)
+        if (
+            not row or row["state"] != "delivered" or not recipient
+            or row["recipient"] != identity.agent_id or row["recipient_session"] != identity.session_id
+            or session_id(recipient) != identity.session_id
+        ):
+            raise ValueError("only the current recipient can acknowledge a delivered message")
+        with self._connect() as db:
+            db.execute(
+                """
+                INSERT OR IGNORE INTO agent_message_acknowledgements
+                    (message_id, recipient, recipient_session, acknowledged_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (row["id"], identity.agent_id, identity.session_id, time.time()),
+            )
+        return self.status(identity, row["id"])
+
+    def prompt_scope_sender(self, grant: dict[str, Any]) -> dict[str, Any]:
+        scopes = self.require_message_scopes()
+        request_id = grant["request_id"]
+        sender = grant["sender"]
+        sender_session = grant["sender_session"]
+
+        def approved() -> bool:
+            return scopes.status(request_id, sender, sender_session)["state"] == "approved"
+
+        if not approved():
+            raise ValueError("DM scope grant is no longer approved")
+        recipient = grant["recipient"]
+        prompt = (
+            f"Agent PBX owner-approved DM scope {request_id}. "
+            f"Contact {recipient} using pbx_message_send and scope_request_id={request_id}. "
+            f"For Once, use message_id={grant['message_id']}. "
+            f"Reason: {grant['reason']}\n"
+            "Use your existing project authority for any work the exchange proposes."
+        )
+        return self.delivery.deliver(IdleTargetDeliveryRequest(
+            request_id=f"owner-dm-scope-prompt-{request_id}",
+            expected_codex_session_id=sender_session, entity_id=sender, message=prompt,
+            requested_delivery="tmux", source="owner_dm_scope_prompt",
+            payload={"scope_request_id": request_id}, before_send=approved,
+        )).public_dict()
 
     def _paired_or_none(self, caller: str) -> str | None:
         try:
@@ -270,8 +336,11 @@ class AgentMessagingService:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT m.*, w.assignment_id, w.work_revision
+                SELECT m.*, w.assignment_id, w.work_revision, s.request_id AS scope_request_id,
+                       a.acknowledged_at
                 FROM agent_messages m LEFT JOIN agent_message_work_items w ON w.message_id = m.id
+                LEFT JOIN agent_message_scope_links s ON s.message_id = m.id
+                LEFT JOIN agent_message_acknowledgements a ON a.message_id = m.id
                 WHERE m.id = ?
                 """, (message_id,)
             ).fetchone()
@@ -281,8 +350,12 @@ class AgentMessagingService:
     def _public(row: dict[str, Any]) -> dict[str, Any]:
         result = {key: row[key] for key in ("id", "sender", "recipient", "reply_to", "state", "reason")}
         result["created_at"] = row["created_at"]
-        if row.get("assignment_id"):
-            result["assignment_id"] = row["assignment_id"]
+        result["delivery_phase"] = "acknowledged" if row.get("acknowledged_at") else {
+            "pending": "pending", "queued": "accepted", "delivered": "delivered",
+        }.get(row["state"], row["state"])
+        for key in ("assignment_id", "scope_request_id", "acknowledged_at"):
+            if row.get(key) is not None:
+                result[key] = row[key]
         if str(row["reason"] or "").startswith("codex_queue_"):
             result["delivery_transport"] = "codex_queue"
             result["status_label"] = {
@@ -305,7 +378,8 @@ class AgentMessagingService:
 
     def send(self, identity: MessagingIdentity, *, recipient_id: str, message: str,
              message_id: str, reply_to: str | None = None,
-             assignment_id: str | None = None) -> dict[str, Any]:
+             assignment_id: str | None = None,
+             scope_request_id: str | None = None) -> dict[str, Any]:
         message_id = message_uuid(message_id)
         reply_to = message_uuid(reply_to) if reply_to else None
         body = message.strip()
@@ -319,12 +393,21 @@ class AgentMessagingService:
             raise ValueError("sender session changed")
         if not recipient or not session_id(recipient):
             raise ValueError("recipient has no registered Codex thread")
-        self._authorize(sender, recipient, reply_to)
+        scope_request_id = message_uuid(scope_request_id) if scope_request_id is not None else None
+        if scope_request_id is None:
+            self._authorize(sender, recipient, reply_to)
+        else:
+            self.require_message_scopes()
+            if reply_to is not None:
+                self._validate_reply(sender, recipient, reply_to)
         binding = (identity.agent_id, identity.session_id, recipient_id, session_id(recipient), reply_to)
         digest = hashlib.sha256(body.encode()).hexdigest()
         assignment_id = message_uuid(assignment_id) if assignment_id is not None else None
-        exact = (*binding, digest, assignment_id)
-        binding_keys = ("sender", "sender_session", "recipient", "recipient_session", "reply_to", "digest", "assignment_id")
+        exact = (*binding, digest, assignment_id, scope_request_id)
+        binding_keys = (
+            "sender", "sender_session", "recipient", "recipient_session",
+            "reply_to", "digest", "assignment_id", "scope_request_id",
+        )
         existing = self._get(message_id)
         if existing is not None:
             if tuple(existing[k] for k in binding_keys) != exact:
@@ -333,6 +416,12 @@ class AgentMessagingService:
         revision = self._work_revision(assignment_id, identity.agent_id, recipient_id) if assignment_id else None
         now = time.time()
         with self._connect() as conn:
+            if scope_request_id is not None:
+                begin_immediate(conn)
+                self.require_message_scopes().authorize(
+                    conn, scope_request_id, sender=binding[0], sender_session=binding[1],
+                    recipient=binding[2], recipient_session=binding[3], message_id=message_id,
+                )
             inserted = conn.execute(
                 """
                 INSERT OR IGNORE INTO agent_messages
@@ -342,6 +431,11 @@ class AgentMessagingService:
                 """,
                 (message_id, *binding, body, digest, now, now),
             )
+            if inserted.rowcount and scope_request_id:
+                conn.execute(
+                    "INSERT INTO agent_message_scope_links (message_id, request_id) VALUES (?, ?)",
+                    (message_id, scope_request_id),
+                )
             if inserted.rowcount and assignment_id:
                 conn.execute(
                     "INSERT INTO agent_message_work_items (message_id, assignment_id, work_revision) VALUES (?, ?, ?)",
@@ -365,9 +459,11 @@ class AgentMessagingService:
                 rows = conn.execute(
                     """
                     SELECT m.*, q.client_id AS codex_client_id, q.runtime_sha256 AS queue_runtime_sha256,
-                           q.server_generation, q.queue_id, w.assignment_id, w.work_revision
+                           q.server_generation, q.queue_id, w.assignment_id, w.work_revision,
+                           s.request_id AS scope_request_id
                     FROM agent_messages m LEFT JOIN agent_message_codex_queue q ON q.message_id = m.id
                     LEFT JOIN agent_message_work_items w ON w.message_id = m.id
+                    LEFT JOIN agent_message_scope_links s ON s.message_id = m.id
                     WHERE m.next_attempt <= ? AND (
                         m.state = 'pending' OR
                         (q.message_id IS NOT NULL AND m.state IN ('queued', 'ambiguous') AND m.created_at > ?)
@@ -385,7 +481,17 @@ class AgentMessagingService:
             session_id(sender), session_id(recipient)
         ) != (row["sender_session"], row["recipient_session"]):
             raise ValueError("participant_thread_changed")
-        self._authorize(sender, recipient, row["reply_to"])
+        if row.get("scope_request_id"):
+            with self._connect() as db:
+                self.require_message_scopes().authorize(
+                    db, row["scope_request_id"], sender=row["sender"],
+                    sender_session=row["sender_session"], recipient=row["recipient"],
+                    recipient_session=row["recipient_session"], message_id=row["id"],
+                )
+            if row["reply_to"]:
+                self._validate_reply(sender, recipient, row["reply_to"])
+        else:
+            self._authorize(sender, recipient, row["reply_to"])
         if row["created_at"] + 86400 < time.time():
             raise ValueError("delivery_expired")
         if row.get("assignment_id"):
@@ -410,7 +516,8 @@ class AgentMessagingService:
             "Act within your existing project and campaign authority.\n\n"
             f"{row['body']}"
         )
-        if self.codex_queue and self.codex_queue.target.entity_id == row["recipient"]:
+        has_scope = bool(row.get("scope_request_id"))
+        if not has_scope and self.codex_queue and self.codex_queue.target.entity_id == row["recipient"]:
             self._deliver_codex_queue(row, recipient, prompt)
             return
         refusal: str | None = None
@@ -426,11 +533,11 @@ class AgentMessagingService:
 
         result = self.delivery.deliver(IdleTargetDeliveryRequest(
             request_id=f"agent-message-{row['id']}-{row['attempt']}",
-            entity_id=row["recipient"], message=prompt, requested_delivery="auto",
+            entity_id=row["recipient"], message=prompt, requested_delivery="tmux" if has_scope else "auto",
             source="agent_message",
             payload={"message_id": row["id"], "sender_agent_id": row["sender"]},
             expected_codex_session_id=row["recipient_session"],
-            before_send=work_is_current if row.get("assignment_id") else None,
+            before_send=work_is_current if has_scope or row.get("assignment_id") else None,
         ))
         if refusal is not None:
             self._record(row, "blocked", refusal)
@@ -612,4 +719,9 @@ def configured_messaging(
         store, path, orchestrator=os.environ.get("AGENT_PBX_MESSAGING_ORCHESTRATOR", "").strip(),
         audience=audience,
         codex_queue=codex_queue,
+        scope_requests=os.environ.get("AGENT_PBX_DM_SCOPE_REQUESTS") == "1",
+        scope_agents=frozenset(
+            agent.strip() for agent in os.environ.get("AGENT_PBX_DM_SCOPE_AGENTS", "").split(",")
+            if agent.strip()
+        ),
     )
