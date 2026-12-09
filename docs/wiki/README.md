@@ -23,6 +23,7 @@ Start with [Home](Home.md). The recommended page order is:
 10. [Security and Remote Access](Security-and-Remote-Access.md)
 11. [Troubleshooting and Recovery](Troubleshooting-and-Recovery.md)
 12. [Packaging, Releases, and Upgrades](Packaging-Releases-and-Upgrades.md)
+13. [Caller and Operator delivery](Caller-and-Operator-delivery.md)
 
 Before publication, run:
 

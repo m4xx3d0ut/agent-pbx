@@ -736,7 +736,8 @@ async def test_extracted_handoff_approval_preserves_selection_and_nested_screens
             "Created",
             "Target",
             "Class",
-            "Status",
+            "Phase",
+            "Receipt",
             "Objective",
             "ID",
         ]
@@ -746,6 +747,7 @@ async def test_extracted_handoff_approval_preserves_selection_and_nested_screens
             "operator-7",
             "test_validation",
             "proposed",
+            "-",
             "Validate the release.",
             "handoff-1",
         ]

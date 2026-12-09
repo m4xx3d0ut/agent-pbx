@@ -27,7 +27,7 @@ from .auth import (
 )
 from .config import OPERATOR_WORKERBEE_DEFAULT_PROFILE_ENV, ServerConfig
 from .compat import compatibility_posture
-from .codex_cli import inspect_codex_model_catalog, update_codex_cli_package
+from .codex_cli import update_codex_cli_package
 from .codex_config import load_codex_config_view, patch_codex_config
 from .codex.capabilities import CodexCapabilityProbe
 from .codex.event_bridge import CodexAppServerEventBridge
@@ -98,6 +98,8 @@ from .issues import (
     IssueService,
 )
 from .mcp_tools import create_mcp_asgi_app
+from .agent_messaging import configured_messaging
+from .api_routes.agent_messaging import register_messaging_issuer
 from .managed_runtime import ManagedRuntimeService
 from .agent_adoption import AgentPaneAdoptionService
 from .operator import (
@@ -240,12 +242,19 @@ def create_app(
             ),
         )
     )
+    messaging = configured_messaging(
+        store,
+        resolved_config.db_path.parent / "agent-messages.sqlite",
+        resolved_config.remote_audience,
+        allow_codex_queue=not resolved_config.lan_bound,
+    )
     mcp_asgi_app, mcp_server = create_mcp_asgi_app(
         store,
         resolved_config,
         joplin,
         pull_requests=pull_requests,
         issues=issues,
+        messaging=messaging,
     )
     workerbee_state_root = resolved_config.db_path.parent / "workerbee-runtime"
     workerbee = WorkerBeeStatusService(
@@ -329,6 +338,10 @@ def create_app(
                 await asyncio.to_thread(app.state.workerbee_application.reconcile_gateway_startup)
             smoke_task: asyncio.Task[None] | None = None
             joplin_sync_task: asyncio.Task[None] | None = None
+            messaging_task = (
+                asyncio.create_task(messaging.run(), name="agent-pbx-messaging")
+                if messaging is not None else None
+            )
             if resolved_config.debug_smoke:
                 smoke_config = DebugSmokeConfig(
                     duration_seconds=resolved_config.debug_smoke_duration_seconds,
@@ -355,6 +368,10 @@ def create_app(
             try:
                 yield
             finally:
+                if messaging_task is not None:
+                    messaging_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await messaging_task
                 await app.state.workerbee_controlled_run_executor.stop()
                 await app.state.codex_event_bridge.stop()
                 with suppress(Exception):
@@ -381,6 +398,8 @@ def create_app(
     )
     app.state.config = resolved_config
     app.state.store = store
+    if messaging is not None:
+        register_messaging_issuer(app, messaging)
     app.state.evidence_exports = EvidenceExportService(
         store,
         root=(
@@ -517,7 +536,6 @@ def create_app(
     register_runtime_routes(
         app,
         inspect_tmux_runtime_mapping_live=inspect_tmux_runtime_mapping_live,
-        inspect_codex_model_catalog=inspect_codex_model_catalog,
         list_runtime_panes=list_runtime_panes,
         load_codex_config_view=load_codex_config_view,
         patch_codex_config=patch_codex_config,

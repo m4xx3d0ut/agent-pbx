@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from typing import Any, Literal
+from urllib.parse import quote
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 from pydantic.json_schema import SkipJsonSchema
 
 
@@ -228,6 +229,7 @@ class TmuxRuntimeMappingRequest(BaseModel):
 class TmuxWriterLeaseRequest(BaseModel):
     client_id: str = Field(min_length=1, max_length=240)
     ttl_seconds: float = Field(default=30.0, ge=5.0, le=300.0)
+    expected_updated_at: float | None = Field(default=None, gt=0)
 
 
 class ManagedRuntimeStopPrepareRequest(BaseModel):
@@ -2093,6 +2095,11 @@ class JoplinNoteResponse(JoplinNoteSummary):
     revision: str = ""
     title_hash: str = ""
     body_hash: str = ""
+
+    @computed_field
+    @property
+    def note_link(self) -> str:
+        return f"joplin://x-callback-url/openNote?id={quote(self.id, safe='')}"
 
 
 class JoplinCopyRequest(BaseModel):

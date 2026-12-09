@@ -19,6 +19,7 @@ from ..screens import (
     OperatorReadyActionScreen,
     operator_ready_action_control,
 )
+from ..screens.operator_handoffs import handoff_approval_phase
 from ._base import TUIController
 
 
@@ -633,13 +634,17 @@ class OperatorHandoffController(TUIController[Any]):
         handoff_id: str,
         *,
         delivery: str = "auto",
+        retry_command_id: str | None = None,
     ) -> dict[str, Any]:
+        metadata = {"approved_by": "agent-pbx-tui"}
+        if retry_command_id is not None:
+            metadata["retry_delivery_command_id"] = retry_command_id
         response = await self.api_client().post(
             f"/v1/operator/handoffs/{handoff_id}/approve",
             json={
                 "operator_agent_id": logical_operator_id,
                 "delivery": delivery,
-                "metadata": {"approved_by": "agent-pbx-tui"},
+                "metadata": metadata,
             },
             headers=auth_headers(self.token),
         )
@@ -965,7 +970,11 @@ class OperatorHandoffController(TUIController[Any]):
         handoff_ids: tuple[str, ...],
         *,
         approval_screen: OperatorHandoffApprovalScreen | None = None,
+        retry_command_id: str | None = None,
     ) -> None:
+        if retry_command_id is not None and len(handoff_ids) != 1:
+            self.notify("A retry requires one exact handoff.", severity="warning")
+            return
         approved: list[str] = []
         for handoff_id in handoff_ids:
             try:
@@ -979,10 +988,20 @@ class OperatorHandoffController(TUIController[Any]):
                 ):
                     reason = str(preflight.get("reason") or "preflight failed")
                     raise RuntimeError(reason)
-                await self.approve_operator_handoff(
+                options = {"retry_command_id": retry_command_id} if retry_command_id is not None else {}
+                result = await self.approve_operator_handoff(
                     logical_operator_id,
                     handoff_id,
+                    **options,
                 )
+                handoff = result.get("handoff") or {}
+                phase = handoff_approval_phase(handoff)
+                if phase in {"refused", "ambiguous · held", "delivery unresolved"}:
+                    self.notify(
+                        f"Handoff {handoff_id} · {phase} · receipt {handoff.get('command_id') or '-'}",
+                        severity="warning",
+                    )
+                    break
             except Exception as exc:
                 self.notify(
                     f"Stopped after {len(approved)} approval(s); {handoff_id}: {exc}",
@@ -1312,6 +1331,7 @@ class OperatorHandoffController(TUIController[Any]):
                 "Operator handoff approval result.\n\n"
                 f"Handoff: {handoff_id}\n"
                 f"Status: {updated.get('status') or '-'}\n"
+                f"Phase: {handoff_approval_phase(updated)}\n"
                 f"Target operator: {updated.get('target_operator_agent_id') or '-'}\n"
                 f"Target caller: {updated.get('target_caller_agent_id') or '-'}\n"
                 f"Target fork: {updated.get('target_operator_fork_id') or '-'}\n"
@@ -1326,6 +1346,8 @@ class OperatorHandoffController(TUIController[Any]):
         status = str(updated.get("status") or "")
         if status == "pending_launch":
             self.notify("Handoff is pending required fork launch.", severity="warning")
+        elif handoff_approval_phase(updated) in {"refused", "ambiguous · held", "delivery unresolved"}:
+            self.notify(f"Handoff {handoff_id} · {handoff_approval_phase(updated)}", severity="warning")
         elif preflight_warning:
             self.notify(
                 f"Operator handoff approved with preflight warning: {preflight_warning}",
@@ -1452,6 +1474,8 @@ class OperatorHandoffController(TUIController[Any]):
                     f"  pane: {evidence.get('tmux_pane_id') or '-'}  target command: {evidence.get('target_command') or '-'}",
                     f"  codex-like: {evidence.get('codex_like_target')}  submitted: {evidence.get('submitted_to_codex')}",
                     f"  ack: {evidence.get('agent_acknowledged')}  started: {evidence.get('agent_started')}",
+                    f"  phase: {handoff_approval_phase(handoff)}",
+                    f"  prior receipt: {(evidence.get('prior_receipt') or {}).get('command_id') or '-'}",
                     f"  preflight: {preflight_state}",
                     f"  monitor: {monitor_state}",
                     f"  artifacts: {artifact_count}",

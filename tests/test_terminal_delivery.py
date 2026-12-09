@@ -949,6 +949,26 @@ def test_terminal_capture_classifier_accepts_bottom_composer_band_and_ansi() -> 
     assert classify_codex_terminal_capture("response\n\x1b[2m› \x1b[0m").ready is True
 
 
+@pytest.mark.parametrize(
+    ("prompt", "footer", "ready"),
+    [
+        ("Ask Codex to do anything", "← for agents · f2 to view", True),
+        ("Draft input", "← for agents · f2 to view", False),
+        ("Ask Codex to do anything", "response output · unrelated text", False),
+        ("Ask Codex to do anything", "", False),
+    ],
+)
+def test_terminal_capture_classifier_checks_current_composer_divider(
+    prompt: str, footer: str, ready: bool
+) -> None:
+    divider = "─" * 160
+    capture = (
+        f"completed response\n› {prompt}\n{divider}\n"
+        f"gpt-6.2-sol · /srv/work/project · scoped edit\n{footer}"
+    )
+    assert classify_codex_terminal_capture(capture).ready is ready
+
+
 def test_runtime_thinking_rejects_bottom_placeholder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

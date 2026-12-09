@@ -14,6 +14,7 @@ from ..auth import (
 )
 from ..operator import IdleTargetDeliveryError, operator_runbook_payload
 from ..operator_authority import OperatorAuthorityError
+from ..operator_assignment_delivery import OperatorAssignmentDeliveryRequest
 from ..schemas import (
     CommandResponse,
     OperatorAlertAcknowledgementResponse,
@@ -1825,6 +1826,29 @@ def register_operator_routes(app: FastAPI) -> None:
             error=payload.error,
             metadata=payload.metadata,
         )
+
+    @app.post(
+        "/v1/operator/campaigns/{campaign_id}/assignments/{assignment_id}/delivery",
+        dependencies=[Depends(require_global_controller)],
+    )
+    async def act_on_operator_assignment_delivery(
+        campaign_id: str,
+        assignment_id: str,
+        payload: OperatorAssignmentDeliveryRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        try:
+            return await asyncio.to_thread(
+                request.app.state.operator_service.act_on_assignment_delivery,
+                campaign_id=campaign_id,
+                assignment_id=assignment_id,
+                request=payload,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "ASSIGNMENT_DELIVERY_REJECTED", "message": str(exc), "retryable": False},
+            ) from exc
 
     @app.post(
         "/v1/operator/campaigns/{campaign_id}/assignments/{assignment_id}/report",

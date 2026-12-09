@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
@@ -40,6 +40,14 @@ from .operator_delegation import (
     normalize_execution_scope,
 )
 from .operator_actions import project_handoff_action
+from .operator_assignment_delivery import (
+    RETRY_SOURCE,
+    START_SOURCE,
+    AssignmentDeliveryReceipts,
+    OperatorAssignmentDeliveryRequest,
+    proved_pre_paste,
+)
+from .operator_handoff_delivery import HandoffDeliveryAttempts, delivery_phase
 from .operator_kb_sync import (
     OperatorKbBundleV2Service,
     logical_project_identity,
@@ -316,6 +324,8 @@ class OperatorService:
         self.durable_helpers = durable_helpers
         self.dynamic_resources = dynamic_resources
         snapshot = getattr(codex_runtime, "snapshot", None)
+        self.handoff_delivery_attempts = HandoffDeliveryAttempts(store)
+        self.assignment_delivery_receipts = AssignmentDeliveryReceipts(store)
         self.idle_target_delivery = IdleTargetDeliveryService(
             store,
             runtime_snapshot=snapshot if callable(snapshot) else None,
@@ -2973,7 +2983,10 @@ class OperatorService:
             status=status,
             limit=limit,
         )
-        return [self._expire_handoff_if_due(handoff) for handoff in handoffs]
+        return [
+            self.handoff_delivery_attempts.project(self._expire_handoff_if_due(handoff))
+            for handoff in handoffs
+        ]
 
     def get_handoff(
         self,
@@ -2990,7 +3003,7 @@ class OperatorService:
                 str(handoff.get("target_operator_agent_id") or ""),
             }:
                 raise ValueError("handoff belongs to a different operator")
-        return self._expire_handoff_if_due(handoff)
+        return self.handoff_delivery_attempts.project(self._expire_handoff_if_due(handoff))
 
     def preflight_handoff_execution(
         self,
@@ -3474,21 +3487,45 @@ class OperatorService:
             raise ValueError("handoff has expired")
         if str(handoff.get("status") or "") in HANDOFF_TERMINAL_STATUSES:
             raise ValueError("handoff is already terminal")
+        payload = dict(metadata or {})
+        retry_command_id = payload.pop("retry_delivery_command_id", None)
+        if retry_command_id is not None and (
+            not isinstance(retry_command_id, str) or not retry_command_id or len(retry_command_id) > 120
+        ):
+            raise ValueError("retry requires an exact prior delivery command ID")
+        if retry_command_id is None:
+            projection = self.handoff_delivery_attempts.project(handoff)
+            command_id = projection.get("command_id")
+            if command_id or (projection.get("delivery_evidence") or {}).get("phase") == "dispatching":
+                return {
+                    "handoff": projection,
+                    "command": self.store.get_command(command_id) if command_id else None,
+                }
+        if retry_command_id is not None and delivery not in {"auto", "tmux"}:
+            raise ValueError("handoff retry is limited to the original managed terminal")
         approval_metadata = self._handoff_approval_metadata(
             handoff=handoff,
             operator_agent_id=operator_agent_id,
-            metadata=metadata,
+            metadata=payload,
         )
-        target_fork = self._handoff_required_target_fork(handoff)
+        if retry_command_id is None:
+            target_fork = self._handoff_required_target_fork(handoff)
+        else:
+            target_fork = self._existing_handoff_target_fork(handoff)
+            if handoff.get("target_operator_fork_id") and target_fork is None:
+                raise ValueError("the original target fork is unavailable")
         preflight = self.preflight_handoff_delivery(
             operator_agent_id=operator_agent_id,
             handoff_id=handoff_id,
             delivery=delivery,
         )
         if target_fork is not None and not self._handoff_target_fork_ready(target_fork):
+            if retry_command_id is not None:
+                raise ValueError("the original target fork is unavailable")
             updated = self.store.update_operator_handoff(
                 str(handoff["handoff_id"]),
                 status="pending_launch",
+                expected_updated_at=handoff["updated_at"],
                 target_operator_fork_id=str(target_fork.get("operator_fork_id") or ""),
                 summary="Required target operator fork is not launched.",
                 metadata={
@@ -3512,8 +3549,10 @@ class OperatorService:
             updated = self.store.update_operator_handoff(
                 str(handoff["handoff_id"]),
                 status="approved",
+                expected_updated_at=handoff["updated_at"],
                 delivery_status="recorded",
                 delivery_evidence={
+                    "phase": "record_only",
                     "delivery_mode": "record_only",
                     "requested_delivery": resolved_delivery,
                     "resolved_delivery": "record_only",
@@ -3546,38 +3585,33 @@ class OperatorService:
                 summary="Operator handoff approved without delivery.",
             )
             return {"handoff": updated, "command": None}
-        command = self._deliver_handoff(
+        attempt, command = self._deliver_handoff(
             handoff=handoff,
             target_fork=target_fork,
-            operator_agent_id=operator_agent_id,
             delivery=resolved_delivery,
+            retry_command_id=retry_command_id,
         )
         evidence = self._handoff_delivery_evidence(command)
         evidence["preflight"] = preflight
-        updated = self.store.update_operator_handoff(
-            str(handoff["handoff_id"]),
-            status="sent",
-            command_id=str(command.get("command_id") or ""),
-            tmux_pane_id=str(evidence.get("tmux_pane_id") or "") or None,
-            delivery_status=str(command.get("status") or ""),
-            delivery_evidence=evidence,
-            metadata={
+        updated = self.handoff_delivery_attempts.finish(
+            attempt,
+            command,
+            evidence,
+            {
                 **approval_metadata,
                 "delivery_preflight": preflight,
                 "approved_by_operator_agent_id": operator_agent_id,
             },
         )
-        if updated is None:
-            raise RuntimeError("handoff delivery update failed")
-        self._mark_handoff_knowledge_turn_delivered(
-            updated,
-            delivery_status=str(command.get("status") or "sent"),
-            command=command,
-        )
+        phase = delivery_phase(command)
+        if phase in {"submitted", "queued"}:
+            self._mark_handoff_knowledge_turn_delivered(
+                updated, delivery_status=str(command["status"]), command=command,
+            )
         self._record_handoff_event(
-            "operator_handoff_sent",
+            "operator_handoff_sent" if phase in {"submitted", "queued"} else "operator_handoff_delivery_held",
             updated,
-            summary="Operator handoff sent to target operator.",
+            summary=f"Operator handoff delivery: {phase}.",
             command=command,
         )
         return {"handoff": updated, "command": command}
@@ -4181,7 +4215,7 @@ class OperatorService:
         superseded_by_handoff_ids: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Withdraw one source-owned handoff before it enters delivery."""
+        """Withdraw one source-owned handoff with no proven terminal input."""
 
         handoff = self._require_handoff_for_source_operator(
             operator_agent_id=operator_agent_id,
@@ -4233,8 +4267,7 @@ class OperatorService:
                 f"current status is {current_status or 'unknown'}"
             )
         if (
-            handoff.get("command_id")
-            or handoff.get("acknowledged_at") is not None
+            handoff.get("acknowledged_at") is not None
             or handoff.get("started_at") is not None
         ):
             raise ValueError("handoff delivery has already started and cannot be canceled")
@@ -4296,7 +4329,7 @@ class OperatorService:
         self._record_handoff_event(
             "operator_handoff_canceled",
             updated,
-            summary=summary,
+            summary=updated["summary"],
             extra={
                 "previous_status": current_status,
                 "reason": normalized_reason,
@@ -4374,15 +4407,27 @@ class OperatorService:
                         message=message,
                         assignment_id=assignment["assignment_id"],
                         delivery=delivery,
-                        source="operator_campaign_start",
+                        source=START_SOURCE,
                         operator_fork_id=assignment.get("operator_fork_id"),
                         fork_track_id=assignment.get("fork_track_id"),
                     )
             except IdleTargetDeliveryError as exc:
+                result = exc.result.public_dict()
+                command = self.store.get_command(exc.result.command_id)
+                payload = command["payload"] if command else {}
+                retryable = (
+                    topology == "operator_fork"
+                    and payload.get("source") == START_SOURCE
+                    and payload.get("operator_fork_id")
+                    and proved_pre_paste(result)
+                )
                 self.store.update_operator_assignment(
                     assignment["assignment_id"],
-                    state="blocked",
-                    complete=True,
+                    state="waiting" if retryable else "blocked",
+                    last_command_id=exc.result.command_id,
+                    operator_fork_id=payload.get("operator_fork_id"),
+                    fork_track_id=payload.get("fork_track_id"),
+                    complete=not retryable,
                 )
                 self.store.add_operator_campaign_event(
                     campaign_id=campaign["campaign_id"],
@@ -4394,8 +4439,13 @@ class OperatorService:
                     detail={
                         "error": str(exc),
                         "delivery": delivery,
-                        "delivery_error": exc.result.public_dict(),
+                        "delivery_error": result,
+                        "pre_paste_retry_candidate": bool(retryable),
+                        "payload_sha256": payload.get("message_sha256"),
+                        "operator_fork_id": payload.get("operator_fork_id"),
+                        "fork_agent_id": payload.get("fork_agent_id"),
                     },
+                    command_id=exc.result.command_id,
                 )
                 continue
             except Exception as exc:  # noqa: BLE001 - delivery failure becomes state.
@@ -4442,6 +4492,7 @@ class OperatorService:
                 summary=f"Assignment dispatched to {dispatch_target}",
                 detail={
                     "delivery_status": command["status"],
+                    "payload_sha256": command["payload"].get("message_sha256"),
                     "delivery": delivery,
                     "delivery_topology": topology,
                     "direct_delivery_id": (
@@ -4470,6 +4521,51 @@ class OperatorService:
         )
         return self.campaign_status(campaign_id=campaign["campaign_id"])[0]
 
+    def act_on_assignment_delivery(
+        self,
+        *,
+        campaign_id: str,
+        assignment_id: str,
+        request: OperatorAssignmentDeliveryRequest,
+        authenticated_recipient_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        if request.action == "human_ack":
+            self._require_operator(request.operator_agent_id)
+        else:
+            self._require_root_operator(request.operator_agent_id)
+        campaign = self._require_campaign(campaign_id)
+        assignment = self.store.get_operator_campaign_assignment(assignment_id)
+        if assignment is None or assignment["campaign_id"] != campaign_id:
+            raise ValueError("assignment not found for campaign")
+        message = self._initial_assignment_message(campaign=campaign, assignment=assignment)
+        if hashlib.sha256(message.encode("utf-8")).hexdigest() != request.payload_sha256:
+            raise ValueError("current assignment delivery payload does not match the original")
+        if request.action == "retry":
+            fork = self.store.get_operator_fork(request.operator_fork_id)
+            if fork is None or str(fork.get("status") or "").lower() not in FORK_READY_STATUSES:
+                raise ValueError("assignment delivery fork is unavailable")
+        claim = self.assignment_delivery_receipts.record_or_reserve(
+            campaign_id, assignment_id, request,
+            authenticated_recipient_session_id=authenticated_recipient_session_id,
+        )
+        if request.action != "retry":
+            return claim
+        result = self.idle_target_delivery.deliver(IdleTargetDeliveryRequest(
+            request_id=claim["request_id"],
+            entity_id=request.recipient_agent_id,
+            message=message,
+            requested_delivery="tmux",
+            source=RETRY_SOURCE,
+            payload={"campaign_id": campaign_id, "assignment_id": assignment_id,
+                     "operator_fork_id": request.operator_fork_id,
+                     "original_command_id": request.original_command_id},
+            expected_target_sha256=claim["automation"]["target_identity_sha256"],
+            before_send=lambda: self.assignment_delivery_receipts.retry_is_current(claim),
+        ))
+        return self.assignment_delivery_receipts.settle_retry(
+            claim, request.operator_agent_id, result.public_dict(),
+        )
+
     def send_followup(
         self,
         *,
@@ -4491,6 +4587,13 @@ class OperatorService:
             target_agent_id=target_agent_id,
             assignment_id=assignment_id,
         )
+        initial_message = self._initial_assignment_message(campaign=campaign, assignment=assignment)
+        if message.strip() == initial_message.strip() or self.assignment_delivery_receipts.is_original_payload(
+            campaign_id, assignment["assignment_id"], hashlib.sha256(message.strip().encode("utf-8")).hexdigest(),
+        ):
+            raise ValueError("initial assignment delivery requires the guarded retry action")
+        if not self.assignment_delivery_receipts.followup_is_available(campaign_id, assignment["assignment_id"]):
+            raise ValueError("assignment delivery retry is in flight or unresolved")
         topology = str(assignment.get("delivery_topology") or "operator_fork")
         requested_topology = str(delivery_topology or topology).strip().lower()
         if requested_topology != topology:
@@ -4526,19 +4629,12 @@ class OperatorService:
                 fork_track_id=fork_track_id or assignment.get("fork_track_id"),
                 delivery_request_id=delivery_request_id,
             )
-        state = "sent" if command["status"] == "sent" else "waiting"
         self._append_command_delivery_event(
             command,
             campaign_id=campaign_id,
             assignment_id=assignment["assignment_id"],
         )
-        self.store.update_operator_assignment(
-            assignment["assignment_id"],
-            state=state,
-            last_command_id=command["command_id"],
-            operator_fork_id=command["payload"].get("operator_fork_id"),
-            fork_track_id=command["payload"].get("fork_track_id"),
-        )
+        self.assignment_delivery_receipts.link_followup(assignment["assignment_id"], command)
         fork_agent_id = command["payload"].get("fork_agent_id")
         dispatch_target = (
             f"{target_agent_id} via {fork_agent_id}" if fork_agent_id else target_agent_id
@@ -4565,7 +4661,6 @@ class OperatorService:
             },
             command_id=command["command_id"],
         )
-        _ = campaign
         return command
 
     def route_review_escalation(
@@ -4883,6 +4978,8 @@ class OperatorService:
         if not normalized_state:
             raise ValueError("assignment state is required")
         prior_state = str(assignment.get("state") or "").strip().lower()
+        if normalized_state == "sent" and prior_state != "sent":
+            raise ValueError("assignment delivery cannot be established by a work report")
         if assignment.get("completed_at") is not None and normalized_state != prior_state:
             raise ValueError("terminal assignment cannot transition to another state")
         target = self.store.get_agent(str(assignment.get("target_agent_id") or ""))
@@ -5175,6 +5272,17 @@ class OperatorService:
                 deduplicate=source == "operator_campaign_start",
             )
         )
+        before_send = None
+        if source == START_SOURCE and assignment_id is not None:
+            def assignment_is_current() -> bool:
+                return self.assignment_delivery_receipts.initial_send_is_current(campaign_id, assignment_id)
+
+            before_send = assignment_is_current
+        elif source == "operator_campaign_followup" and assignment_id is not None:
+            def followup_is_current() -> bool:
+                return self.assignment_delivery_receipts.followup_is_available(campaign_id, assignment_id)
+
+            before_send = followup_is_current
         return self._deliver_idle_target_command(
             target=target,
             message=message,
@@ -5182,6 +5290,7 @@ class OperatorService:
             request_id=request_id,
             source=source,
             payload=payload,
+            before_send=before_send,
         )
 
     def _deliver_root_operator_message(
@@ -5239,6 +5348,7 @@ class OperatorService:
         request_id: str,
         source: str,
         payload: Mapping[str, Any],
+        before_send: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         entity_id = str(target.get("agent_id") or "").strip()
         result = self.idle_target_delivery.deliver(
@@ -5249,6 +5359,7 @@ class OperatorService:
                 requested_delivery=requested_delivery,
                 source=source,
                 payload=payload,
+                before_send=before_send,
             )
         )
         if result.outcome not in {
@@ -5648,6 +5759,7 @@ class OperatorService:
             summary="Handoff expired before the receiving operator started.",
             error="expired before start",
             complete=True,
+            expected_updated_at=handoff["updated_at"],
         )
         if updated is None:
             return handoff
@@ -5730,33 +5842,57 @@ class OperatorService:
         *,
         handoff: dict[str, Any],
         target_fork: dict[str, Any] | None,
-        operator_agent_id: str,
         delivery: str,
-    ) -> dict[str, Any]:
+        retry_command_id: str | None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         target_operator_agent_id = str(
             handoff.get("target_operator_agent_id") or ""
         ).strip()
         message = self._handoff_message(handoff=handoff, target_fork=target_fork)
-        return self._deliver_root_operator_message(
-            operator_agent_id=operator_agent_id,
-            logical_operator_id=target_operator_agent_id,
+        target = self._require_agent(target_operator_agent_id)
+        if target.get("agent_type") != OPERATOR_AGENT_TYPE:
+            raise ValueError("logical root operator is not registered")
+        mode = delivery
+        if mode == "auto":
+            nohup = (target.get("metadata") or {}).get("pbx_mode") == NOHUP_MODE
+            mode = "queue" if nohup else "tmux"
+        if mode not in {"queue", "tmux"}:
+            raise ValueError("handoff delivery must be auto, queue, tmux, or record_only")
+        request_id = "operator-handoff-" + uuid.uuid4().hex
+        target_fork_id = target_fork.get("operator_fork_id") if target_fork else None
+        attempt = self.handoff_delivery_attempts.reserve(
+            handoff,
+            request_id=request_id,
+            entity_id=target_operator_agent_id,
+            target_fork_id=target_fork_id,
+            mode=mode,
+            message_sha256=hashlib.sha256(message.encode("utf-8")).hexdigest(),
+            retry_command_id=retry_command_id,
+        )
+        result = self.idle_target_delivery.deliver(IdleTargetDeliveryRequest(
+            request_id=request_id,
+            entity_id=target_operator_agent_id,
             message=message,
-            delivery=delivery,
+            requested_delivery=mode,
+            source="operator_handoff",
+            expected_target_sha256=attempt["expected_target_sha256"],
+            before_send=lambda: self.handoff_delivery_attempts.can_dispatch(attempt),
             payload={
                 "source": "operator_handoff",
+                "logical_operator_id": target_operator_agent_id,
+                "handoff_attempt": attempt["attempt"],
                 "handoff_id": handoff.get("handoff_id"),
                 "source_operator_agent_id": handoff.get("source_operator_agent_id"),
                 "target_operator_agent_id": target_operator_agent_id,
                 "source_agent_id": handoff.get("source_agent_id"),
                 "source_operator_fork_id": handoff.get("source_operator_fork_id"),
                 "target_caller_agent_id": handoff.get("target_caller_agent_id"),
-                "target_operator_fork_id": (
-                    target_fork.get("operator_fork_id") if target_fork else None
-                ),
+                "target_operator_fork_id": target_fork_id,
                 "knowledge_link_id": handoff.get("knowledge_link_id"),
                 "knowledge_turn_id": handoff.get("knowledge_turn_id"),
             },
-        )
+        ))
+        return attempt, self.idle_target_delivery.command_for_result(result)
 
     def _handoff_message(
         self,
@@ -5774,12 +5910,9 @@ class OperatorService:
         )
         kb_context_lines = self._handoff_kb_context_lines(handoff)
         expires_at = handoff.get("expires_at")
-        time_remaining = handoff.get("time_remaining_seconds")
         expiry_line = "Expires: -"
         if expires_at is not None:
             expiry_line = f"Expires: {expires_at}"
-            if time_remaining is not None:
-                expiry_line += f" ({time_remaining:.0f}s remaining)"
         target_fork_lines = ["Target fork: -"]
         if target_fork is not None:
             target_fork_lines = [
@@ -5854,11 +5987,9 @@ class OperatorService:
             else {}
         )
         tmux_pane_id = payload.get("tmux_pane_id") or target_identity.get("pane_id")
-        delivered_to_pane = (
-            str(result.get("outcome") or "") == "delivered"
-            or bool(payload.get("tmux_pane_id"))
-        )
-        codex_like_target = delivered_to_pane and bool(tmux_pane_id)
+        phase = delivery_phase(command)
+        delivered_to_pane = None if phase == "ambiguous" else phase == "submitted"
+        codex_like_target = bool(delivered_to_pane and tmux_pane_id)
         return {
             "command_id": command.get("command_id"),
             "command_status": command.get("status"),
@@ -5868,12 +5999,12 @@ class OperatorService:
             "requested_delivery": payload.get("requested_delivery"),
             "resolved_delivery": payload.get("resolved_delivery")
             or ("tmux" if delivered_to_pane else "queue"),
-            "pane_resolved": delivered_to_pane,
+            "pane_resolved": bool(tmux_pane_id),
             "delivered_to_pane": delivered_to_pane,
             "text_pasted": delivered_to_pane,
             "pasted_to_input": delivered_to_pane,
             "enter_sent": delivered_to_pane,
-            "submitted_to_codex": delivered_to_pane and codex_like_target,
+            "submitted_to_codex": delivered_to_pane,
             "target_command": payload.get("tmux_target_command"),
             "target_title": payload.get("tmux_target_title"),
             "target_cwd": payload.get("tmux_target_cwd")

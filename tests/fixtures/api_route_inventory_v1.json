@@ -466,6 +466,11 @@
   },
   {
     "method": "POST",
+    "operation_id": "act_on_operator_assignment_delivery_v1_operator_campaigns__campaign_id__assignments__assignment_id__delivery_post",
+    "path": "/v1/operator/campaigns/{campaign_id}/assignments/{assignment_id}/delivery"
+  },
+  {
+    "method": "POST",
     "operation_id": "report_operator_campaign_assignment_v1_operator_campaigns__campaign_id__assignments__assignment_id__report_post",
     "path": "/v1/operator/campaigns/{campaign_id}/assignments/{assignment_id}/report"
   },

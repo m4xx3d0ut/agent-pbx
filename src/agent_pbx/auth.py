@@ -145,6 +145,11 @@ def authenticate_request(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="invalid bearer token",
         )
+    if record.kind == "managed-agent-messaging":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="managed Agent credentials are limited to the MCP messaging surface",
+        )
     if record.audience and record.audience != config.remote_audience:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

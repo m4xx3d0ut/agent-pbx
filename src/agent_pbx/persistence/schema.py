@@ -701,6 +701,20 @@ def initialize_schema(store: SchemaStore, *, schema_version: int) -> None:
                     ON DELETE SET NULL
             );
 
+            CREATE TABLE IF NOT EXISTS operator_handoff_delivery_attempts (
+                handoff_id TEXT NOT NULL REFERENCES operator_handoffs(handoff_id) ON DELETE CASCADE,
+                attempt INTEGER NOT NULL CHECK (attempt IN (1, 2)),
+                request_id TEXT NOT NULL UNIQUE,
+                entity_id TEXT NOT NULL,
+                target_fork_id TEXT,
+                mode TEXT NOT NULL,
+                message_sha256 TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                command_id TEXT,
+                receipt_json TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY (handoff_id, attempt)
+            );
+
             CREATE TABLE IF NOT EXISTS operator_handoff_completion_deliveries (
                 completion_delivery_id TEXT PRIMARY KEY,
                 handoff_id TEXT NOT NULL,

@@ -198,6 +198,11 @@ class ManagedRuntimeService:
                 "managed caller launches are fixed to the local-deploy WorkerBee profile"
             )
         catalog = self.catalog_loader(self.codex_bin)
+        if not catalog:
+            raise ValueError(
+                "The daemon could not load the Codex model catalog. Set AGENT_PBX_CODEX_BIN "
+                "to an approved executable and verify it supports codex debug models."
+            )
         validation = validate_managed_profile(profile, catalog)
         if not validation.valid:
             raise ValueError("; ".join(validation.errors))

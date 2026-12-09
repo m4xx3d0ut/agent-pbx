@@ -11,6 +11,14 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .agent import runbook_payload
+from .agent_messaging import (
+    AgentMessagingService,
+    CALLER_TOOLS,
+    MESSAGE_TOOLS,
+    TOKEN_KIND as MESSAGING_TOKEN_KIND,
+    MessageRouteError,
+    messaging_identity,
+)
 from .codex_sessions import enrich_codex_session_metadata
 from .config import ServerConfig
 from .host_process_evidence import (
@@ -18,9 +26,11 @@ from .host_process_evidence import (
     HostProcessExpectation,
 )
 from .joplin import JoplinService
+from .joplin_evidence import read_handoff_note
 from .issues import IssueService
 from .mcp_inventory import publish_mcp_tool_manifest
 from .operator import OperatorService, operator_runbook_payload
+from .operator_assignment_delivery import OperatorAssignmentDeliveryRequest
 from .terminal_delivery import IdleTargetDeliveryError
 from .operator_broker import OperatorBrokerService
 from .polling import poll_commands as poll_commands_until
@@ -40,6 +50,7 @@ logger = logging.getLogger("agent_pbx.mcp")
 _authenticated_controller: ContextVar[bool] = ContextVar(
     "agent_pbx_authenticated_controller", default=False
 )
+SCOPED_OPERATOR_TOOLS = ("pbx_joplin_get_shared_note", "pbx_operator_ack_assignment_delivery")
 
 
 class HostProcessAttestationRequest(BaseModel):
@@ -199,6 +210,39 @@ def _host_process_authority_error(
     return None
 
 
+class AgentPBXMCP(FastMCP):
+    async def list_tools(self):
+        available = await super().list_tools()
+        identity = messaging_identity.get()
+        if identity is None:
+            return [tool for tool in available if tool.name not in (*MESSAGE_TOOLS, *SCOPED_OPERATOR_TOOLS)]
+        allowed = MESSAGE_TOOLS + (CALLER_TOOLS if identity.agent_type == "caller" else SCOPED_OPERATOR_TOOLS)
+        return [tool for tool in available if tool.name in allowed]
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]):
+        identity = messaging_identity.get()
+        if name in SCOPED_OPERATOR_TOOLS:
+            if identity is None or identity.agent_type != "operator":
+                raise ValueError("tool requires the authenticated assigned Operator fork")
+            return await super().call_tool(name, arguments)
+        if identity is None:
+            if name in MESSAGE_TOOLS:
+                raise ValueError("managed Agent credential required")
+        elif name not in MESSAGE_TOOLS:
+            if identity.agent_type != "caller" or name not in CALLER_TOOLS:
+                raise ValueError("tool is outside the managed Agent credential scope")
+            if name not in {"pbx_agent_runbook", "pbx_joplin_status"}:
+                if arguments.get("agent_id") != identity.agent_id:
+                    raise ValueError("tool requires the authenticated Agent identity")
+                if arguments.get("reporting_agent_id") not in (None, identity.agent_id):
+                    raise ValueError("reporter must match the authenticated Agent")
+                if name == "pbx_joplin_create_document" and arguments.get("session_id") not in (
+                    None, identity.session_id,
+                ):
+                    raise ValueError("note session must match the authenticated Agent")
+        return await super().call_tool(name, arguments)
+
+
 def build_mcp_server(
     store: Store,
     joplin: JoplinService | None = None,
@@ -206,8 +250,9 @@ def build_mcp_server(
     issues: IssueService | None = None,
     legacy_polling_enabled: bool = True,
     host_process_attestor: HostProcessAttestor | None = None,
+    messaging: AgentMessagingService | None = None,
 ) -> FastMCP:
-    mcp = FastMCP(
+    mcp = AgentPBXMCP(
         "Agent PBX",
         instructions=(
             "Report agent turn status in report mode, poll queued follow-up "
@@ -220,6 +265,65 @@ def build_mcp_server(
     operator_service = OperatorService(store)
     operator_broker_service = OperatorBrokerService(store)
     process_attestor = host_process_attestor or HostProcessAttestor()
+
+    if messaging is not None:
+        @mcp.tool()
+        def pbx_operator_ack_assignment_delivery(
+            campaign_id: str, assignment_id: str, original_command_id: str,
+            operator_fork_id: str, payload_sha256: str,
+        ) -> dict[str, Any]:
+            """Acknowledge an exact assignment using the receiving fork's credential."""
+            actor = messaging_identity.get()
+            if actor is None or actor.agent_type != "operator":
+                raise ValueError("assignment receipt requires the authenticated Operator fork")
+            return operator_service.act_on_assignment_delivery(
+                campaign_id=campaign_id,
+                assignment_id=assignment_id,
+                request=OperatorAssignmentDeliveryRequest(
+                    operator_agent_id=actor.agent_id, action="human_ack",
+                    original_command_id=original_command_id, recipient_agent_id=actor.agent_id,
+                    operator_fork_id=operator_fork_id, payload_sha256=payload_sha256,
+                ),
+                authenticated_recipient_session_id=actor.session_id,
+            )
+
+        if joplin is not None:
+            @mcp.tool()
+            def pbx_joplin_get_shared_note(handoff_id: str, note_id: str) -> dict[str, Any]:
+                """Read the exact Joplin note revision explicitly shared with your fork."""
+                actor = messaging_identity.get()
+                if actor is None:
+                    raise ValueError("managed Agent credential required")
+                return read_handoff_note(store, joplin, actor, handoff_id, note_id)
+
+        @mcp.tool()
+        def pbx_message_send(
+            recipient_id: str, message: str, message_id: str, reply_to: str | None = None,
+            assignment_id: str | None = None,
+        ) -> dict[str, Any]:
+            """Send a conversation message or an assigned request tied to active work."""
+            actor = messaging_identity.get()
+            if actor is None:
+                raise ValueError("managed Agent credential required")
+            try:
+                return messaging.send(
+                    actor, recipient_id=recipient_id, message=message, message_id=message_id,
+                    reply_to=reply_to, assignment_id=assignment_id,
+                )
+            except MessageRouteError as error:
+                return {
+                    "ok": False, "code": "MESSAGE_ROUTE_NOT_ALLOWED", "message": str(error),
+                    "permitted_peers": error.permitted_peers,
+                    "next_action": "Ask the paired Operator to propose an owner-reviewed handoff.",
+                }
+
+        @mcp.tool()
+        def pbx_message_status(message_id: str) -> dict[str, Any]:
+            """Read the delivery status for a message involving this retained session."""
+            actor = messaging_identity.get()
+            if actor is None:
+                raise ValueError("managed Agent credential required")
+            return messaging.status(actor, message_id)
 
     def operator_delivery_call(func: Any, /, **kwargs: Any) -> dict[str, Any]:
         try:
@@ -1209,6 +1313,22 @@ def build_mcp_server(
         pbx_active: bool = True,
     ) -> dict[str, Any]:
         logger.debug("mcp.tool.start name=pbx_register_agent agent_id=%s", agent_id)
+        actor = messaging_identity.get()
+        if actor is not None:
+            current = store.get_agent(actor.agent_id)
+            if not current or current["project"] != project or agent_type != "caller":
+                raise ValueError("managed registration requires the existing caller identity")
+            goal = {
+                key: value for key, value in (metadata or {}).items()
+                if key in {"goal", "task_goal"} and isinstance(value, str)
+            }
+            if goal:
+                current = store.merge_agent_metadata(actor.agent_id, goal)
+            if current and current["pbx_active"] != pbx_active:
+                current = store.set_agent_pbx_active(actor.agent_id, pbx_active)
+            if current is None:
+                raise ValueError("managed Agent is no longer registered")
+            return current
         request_metadata = metadata or {}
         enriched_metadata = (
             enrich_codex_session_metadata(request_metadata)
@@ -1228,6 +1348,7 @@ def build_mcp_server(
             store.append_event("agent_registration_identity_violation", violation, agent_id)
             raise ValueError(str(violation["reason"]))
         agent = store.register_agent(request)
+        store.bind_registered_managed_tmux_session(agent)
         registered_project = str(agent.get("project") or project)
         registered_agent_type = str(agent.get("agent_type") or agent_type)
         store.append_event(
@@ -1746,6 +1867,7 @@ def create_mcp_asgi_app(
     joplin: JoplinService | None = None,
     pull_requests: PullRequestService | None = None,
     issues: IssueService | None = None,
+    messaging: AgentMessagingService | None = None,
 ) -> tuple[ASGIApp, FastMCP]:
     mcp = build_mcp_server(
         store,
@@ -1753,15 +1875,20 @@ def create_mcp_asgi_app(
         pull_requests=pull_requests,
         issues=issues,
         legacy_polling_enabled=config.legacy_polling_enabled,
+        messaging=messaging,
     )
-    return BearerAuthASGIMiddleware(mcp.streamable_http_app(), store, config), mcp
+    return BearerAuthASGIMiddleware(mcp.streamable_http_app(), store, config, messaging), mcp
 
 
 class BearerAuthASGIMiddleware:
-    def __init__(self, app: ASGIApp, store: Store, config: ServerConfig) -> None:
+    def __init__(
+        self, app: ASGIApp, store: Store, config: ServerConfig,
+        messaging: AgentMessagingService | None = None,
+    ) -> None:
         self.app = app
         self.store = store
         self.config = config
+        self.messaging = messaging
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not self._auth_required():
@@ -1789,6 +1916,19 @@ class BearerAuthASGIMiddleware:
                 await JSONResponse(
                     {"detail": "controller role required"}, status_code=403
                 )(scope, receive, send)
+                return
+            if record.kind == MESSAGING_TOKEN_KIND:
+                identity = self.messaging.authenticate(record) if self.messaging else None
+                if identity is None:
+                    await JSONResponse(
+                        {"detail": "managed Agent credential is stale or unavailable"}, status_code=403,
+                    )(scope, receive, send)
+                    return
+                context = messaging_identity.set(identity)
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    messaging_identity.reset(context)
                 return
             if record.allowed_agent_ids:
                 await JSONResponse(

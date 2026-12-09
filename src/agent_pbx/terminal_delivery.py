@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import hashlib
 import json
@@ -25,6 +25,13 @@ ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 CODEX_INPUT_PROMPT_RE = re.compile(r"^\s*›\s*(?P<body>.*?)\s*$")
 CODEX_INPUT_PLACEHOLDERS = ("ask codex to do anything", "write a task")
+CODEX_FOOTER_RE = re.compile(
+    r"^(?:\? for shortcuts|← for agents|(?:gpt-[\w.\-]+|o[134][\w.\-]*|codex[\w.\-]*)\b.* · )",
+    re.IGNORECASE,
+)
+CODEX_STYLED_HINT_RE = re.compile(
+    r"^(?P<styles>(?:\s|\x1b\[[0-9;]*m)*)(?P<text>[^\x1b]+?)(?:\x1b\[0?m)?\s*$"
+)
 
 SECURITY_PROMPT_MARKERS = (
     "approval required",
@@ -108,6 +115,9 @@ class IdleTargetDeliveryRequest:
     requested_delivery: str
     source: str
     payload: Mapping[str, Any]
+    expected_codex_session_id: str | None = None
+    expected_target_sha256: str | None = None
+    before_send: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,9 +177,11 @@ class IdleTargetDeliveryResult:
     replayed: bool
     writer_client_id: str | None
     readiness_provenance: Mapping[str, Any] | None = None
+    tmux_progress: Mapping[str, Any] | None = None
+    input_phase: str | None = None
 
     def public_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "api_version": TERMINAL_DELIVERY_API_VERSION,
             "request_id": self.request_id,
             "command_id": self.command_id,
@@ -183,6 +195,11 @@ class IdleTargetDeliveryResult:
             "writer_client_id": self.writer_client_id,
             "readiness_provenance": dict(self.readiness_provenance or {}),
         }
+        if self.tmux_progress:
+            result["tmux_progress"] = dict(self.tmux_progress)
+        if self.input_phase:
+            result["input_phase"] = self.input_phase
+        return result
 
 
 class IdleTargetDeliveryError(ValueError):
@@ -205,6 +222,15 @@ class _ClassifiedDeliveryError(RuntimeError):
         self.reason = reason
         self.readiness_provenance = dict(readiness_provenance or {})
         super().__init__(reason)
+
+
+def _has_codex_divider_footer(lines: list[str]) -> bool:
+    return bool(
+        len(lines) == 3
+        and re.fullmatch("─+", lines[0])
+        and CODEX_FOOTER_RE.match(lines[1])
+        and lines[2].casefold().startswith(("← for agents", "? for shortcuts"))
+    )
 
 
 def classify_codex_terminal_capture(captured: str) -> TerminalReadiness:
@@ -248,6 +274,8 @@ def classify_codex_terminal_capture(captured: str) -> TerminalReadiness:
         if not known_body:
             continue
         footer = bottom_band[index + 1 :]
+        if _has_codex_divider_footer(footer):
+            footer = footer[1:]
         footer_is_composer_status = all(
             " · " in item
             or item.casefold().startswith(("← for agents", "? for shortcuts"))
@@ -264,6 +292,53 @@ def classify_codex_terminal_capture(captured: str) -> TerminalReadiness:
         outcome=IdleTargetDeliveryOutcome.TARGET_NOT_READY,
         reason_code="input_prompt_not_ready",
     )
+
+
+def codex_composer_is_empty(frame: tmux_support.TmuxPaneFrame) -> bool:
+    """Require the live cursor at an empty composer, away from transcript history."""
+
+    if not 0 <= frame.cursor_y < len(frame.lines):
+        return False
+    raw_prompt = frame.lines[frame.cursor_y]
+    prompt = ANSI_CSI_RE.sub("", raw_prompt)
+    marker = len(prompt) - len(prompt.lstrip(" "))
+    if frame.cursor_x not in range(marker + 1, marker + 4):
+        return False
+    matched = CODEX_INPUT_PROMPT_RE.fullmatch(prompt)
+    if matched is None or prompt[: frame.cursor_x].strip() != "›":
+        return False
+    body = matched.group("body").strip().casefold()
+    if body:
+        hint = CODEX_STYLED_HINT_RE.fullmatch(raw_prompt.partition("›")[2])
+        styles = re.findall(r"\x1b\[([0-9;]*)m", hint["styles"]) if hint else []
+        if (
+            body not in CODEX_INPUT_PLACEHOLDERS
+            or not styles
+            or styles[-1] not in {"2", "90", "38;5;8", "0;2", "0;90", "0;38;5;8"}
+        ):
+            return False
+    tail = [
+        ANSI_CSI_RE.sub("", line).strip()
+        for line in frame.lines[frame.cursor_y + 1 :]
+    ]
+    while tail and not tail[-1]:
+        tail.pop()
+    if not tail:
+        return True
+    # A literal rule in a multiline draft does not have Codex's rendered
+    # separator style. Keep the new form as strict as the styled prompt hint.
+    if _has_codex_divider_footer(tail):
+        return bool(
+            re.match(
+                r"^\s*\x1b\[38;2;128;128;128m─",
+                frame.lines[frame.cursor_y + 1],
+            )
+        )
+    # A multiline draft may itself contain footer-looking text. Accept only
+    # the consecutive status rows directly after the composer's blank separator.
+    if tail[0] or not 2 <= len(tail) <= 3:
+        return False
+    return all(CODEX_FOOTER_RE.match(line) for line in tail[1:])
 
 
 class IdleTargetDeliveryService:
@@ -310,6 +385,17 @@ class IdleTargetDeliveryService:
                 reason="target entity is not registered",
             )
         metadata = agent.get("metadata") if isinstance(agent.get("metadata"), dict) else {}
+        expected_session = request.expected_codex_session_id
+        if expected_session and expected_session != (
+            metadata.get("fork_codex_session_id") or metadata.get("last_resume_codex_session_id")
+            or metadata.get("codex_session_id")
+        ):
+            return self._record_without_agent(
+                request,
+                outcome=IdleTargetDeliveryOutcome.STALE_MAPPING,
+                reason_code="recipient_thread_changed",
+                reason="target Codex thread differs from the accepted message",
+            )
         pbx_mode = str(metadata.get("pbx_mode") or "report").strip().lower()
         resolved = requested
         if requested == "auto":
@@ -406,8 +492,26 @@ class IdleTargetDeliveryService:
         readiness_provenance: dict[str, Any] = {}
         lease_acquired = False
         send_attempted = False
+        progress: dict[str, Any] = {}
         try:
-            identity = self._resolve_identity(agent)
+            identity = self.resolve_managed_identity(agent)
+            if (
+                request.expected_target_sha256 is not None
+                and identity.digest() != request.expected_target_sha256
+            ):
+                raise _ClassifiedDeliveryError(
+                    IdleTargetDeliveryOutcome.STALE_MAPPING,
+                    "handoff_retry_target_changed",
+                    "managed runtime no longer matches the prior handoff target",
+                )
+            if request.expected_codex_session_id and (
+                identity.codex_session_id != request.expected_codex_session_id
+            ):
+                raise _ClassifiedDeliveryError(
+                    IdleTargetDeliveryOutcome.STALE_MAPPING,
+                    "recipient_thread_changed",
+                    "managed terminal belongs to a different Codex thread",
+                )
             runtime_provenance = self._validate_runtime_snapshot(identity)
             readiness_provenance = {
                 "runtime": runtime_provenance.public_dict(),
@@ -446,7 +550,7 @@ class IdleTargetDeliveryService:
                     "entity_changed_after_writer_lease",
                     "target entity disappeared after writer lease acquisition",
                 )
-            refreshed = self._resolve_identity(refreshed_agent)
+            refreshed = self.resolve_managed_identity(refreshed_agent)
             if refreshed != identity:
                 raise _ClassifiedDeliveryError(
                     IdleTargetDeliveryOutcome.STALE_MAPPING,
@@ -462,14 +566,52 @@ class IdleTargetDeliveryService:
                 runtime_provenance,
                 terminal_readiness,
             )
+            tmux_bin = runtime_mapping_tmux_binary(
+                self.store.get_tmux_runtime_mapping(refreshed.entity_id) or {}
+            )
+            if request.before_send is not None and not request.before_send():
+                raise _ClassifiedDeliveryError(
+                    IdleTargetDeliveryOutcome.BLOCKED,
+                    "handoff_approval_no_longer_current",
+                    "handoff approval is expired or no longer current",
+                )
+
+            def record_stage(stage: str) -> None:
+                if stage in {"paste_started", "submit_started"}:
+                    current = self.store.get_tmux_runtime_mapping(refreshed.entity_id) or {}
+                    if (
+                        current.get("writer_client_id") != writer_client_id
+                        or current.get("writer_lease_active") is not True
+                        or runtime_mapping_tmux_binary(current) != tmux_bin
+                        or self.resolve_managed_identity(
+                            self.store.get_agent(refreshed.entity_id) or {}
+                        ) != refreshed
+                    ):
+                        raise tmux_support.TmuxDeliveryError(stage, "writer_or_runtime_changed")
+                    self.validate_managed_pane_identity(refreshed)
+                if (
+                    stage == "paste_started"
+                    and request.before_send is not None
+                    and not request.before_send()
+                ):
+                    raise tmux_support.TmuxDeliveryError(stage, "handoff_approval_no_longer_current")
+                progress.update(
+                    stage=stage,
+                    paste_may_remain=True,
+                )
+                self.repository.record_progress(command_id, {
+                    "target_identity_sha256": refreshed.digest(),
+                    "target_identity": refreshed.public_dict(),
+                    "tmux_progress": progress,
+                })
+
             send_attempted = True
             tmux_support.send_text(
                 refreshed.pane_id,
                 request.message,
-                tmux_bin=runtime_mapping_tmux_binary(
-                    self.store.get_tmux_runtime_mapping(refreshed.entity_id) or {}
-                ),
+                tmux_bin=tmux_bin,
                 socket_path=refreshed.socket_path,
+                on_delivery_stage=record_stage,
             )
             result = self._result(
                 request=request,
@@ -487,14 +629,20 @@ class IdleTargetDeliveryService:
             result = self._result(
                 request=request,
                 command_id=command_id,
-                outcome=exc.outcome,
-                reason_code=exc.reason_code,
+                outcome=IdleTargetDeliveryOutcome.AMBIGUOUS if progress else exc.outcome,
+                reason_code="delivery_result_ambiguous" if progress else exc.reason_code,
                 reason=exc.reason,
                 identity=identity,
                 writer_client_id=writer_client_id if lease_acquired else None,
                 readiness_provenance=readiness_provenance,
             )
         except Exception as exc:  # noqa: BLE001 - partial tmux delivery is ambiguous.
+            if isinstance(exc, tmux_support.TmuxDeliveryError):
+                progress.update(
+                    failed_step=exc.stage,
+                    diagnostic=exc.diagnostic,
+                    exit_code=exc.exit_code,
+                )
             result = self._result(
                 request=request,
                 command_id=command_id,
@@ -533,16 +681,26 @@ class IdleTargetDeliveryService:
                 writer_client_id=writer_client_id,
                 readiness_provenance=readiness_provenance,
             )
+        if request.before_send is not None:
+            if result.outcome == IdleTargetDeliveryOutcome.DELIVERED:
+                result = replace(result, input_phase="submitted")
+            elif result.outcome == IdleTargetDeliveryOutcome.AMBIGUOUS or send_attempted:
+                result = replace(result, input_phase="unknown")
+            else:
+                result = replace(result, input_phase="pre_paste")
         terminal_status = (
             "sent"
             if result.outcome == IdleTargetDeliveryOutcome.DELIVERED
             else result.outcome.value
         )
+        payload = result.public_dict()
+        if progress:
+            payload["tmux_progress"] = progress
         command = self.repository.finish_command(
             command_id,
             expected_status="preparing",
             status=terminal_status,
-            result=result.public_dict(),
+            result=payload,
         )
         final_result = IdleTargetDeliveryResult(
             request_id=result.request_id,
@@ -556,11 +714,23 @@ class IdleTargetDeliveryService:
             replayed=False,
             writer_client_id=result.writer_client_id,
             readiness_provenance=result.readiness_provenance,
+            tmux_progress=progress,
+            input_phase=result.input_phase,
         )
         self._append_audit(final_result)
         return final_result
 
-    def _resolve_identity(self, agent: Mapping[str, Any]) -> ManagedTerminalIdentity:
+    def latest_message_interruption(self, entity_id: str) -> str | None:
+        agent = self.store.get_agent(entity_id)
+        if agent is None:
+            return None
+        try:
+            identity = self.resolve_managed_identity(agent)
+        except _ClassifiedDeliveryError:
+            return None
+        return self.repository.latest_message_interruption(entity_id, identity.digest())
+
+    def resolve_managed_identity(self, agent: Mapping[str, Any]) -> ManagedTerminalIdentity:
         entity_id = str(agent.get("agent_id") or "").strip()
         mapping = self.store.get_tmux_runtime_mapping(entity_id)
         if mapping is None:
@@ -767,6 +937,17 @@ class IdleTargetDeliveryService:
             )
         state = str(snapshot.get("state") or "").strip().lower()
         evidence = snapshot.get("evidence")
+        if state == "unknown" and "evidence" in snapshot and evidence is None:
+            # A freshly hydrated runtime can lack a Codex observation. The
+            # exact managed terminal still has to prove readiness, including
+            # after the writer lease is acquired.
+            return RuntimeReadinessProvenance(
+                source="runtime_snapshot",
+                state=state,
+                observed_at=None,
+                projection_only=True,
+                reason_code="runtime_observation_absent",
+            )
         evidence_mapping = evidence if isinstance(evidence, Mapping) else {}
         source = str(evidence_mapping.get("source") or "runtime_snapshot_legacy").strip()
         projection_only = source == "pbx_report"
@@ -792,7 +973,7 @@ class IdleTargetDeliveryService:
             )
         return provenance
 
-    def _validate_terminal(self, identity: ManagedTerminalIdentity) -> TerminalReadiness:
+    def validate_managed_pane_identity(self, identity: ManagedTerminalIdentity) -> str:
         tmux_bin = runtime_mapping_tmux_binary(
             self.store.get_tmux_runtime_mapping(identity.entity_id) or {}
         )
@@ -851,6 +1032,10 @@ class IdleTargetDeliveryService:
                 "process_start_changed",
                 "managed runtime process start identity changed",
             )
+        return tmux_bin
+
+    def _validate_terminal(self, identity: ManagedTerminalIdentity) -> TerminalReadiness:
+        tmux_bin = self.validate_managed_pane_identity(identity)
         try:
             captured = tmux_support.capture_pane(
                 identity.pane_id,
@@ -986,7 +1171,7 @@ class IdleTargetDeliveryService:
         command: Mapping[str, Any],
     ) -> IdleTargetDeliveryResult:
         raw = command.get("result")
-        if isinstance(raw, Mapping):
+        if isinstance(raw, Mapping) and command.get("status") != "preparing":
             outcome_text = str(raw.get("outcome") or "").strip()
             try:
                 outcome = IdleTargetDeliveryOutcome(outcome_text)
@@ -1014,6 +1199,8 @@ class IdleTargetDeliveryService:
                     if isinstance(raw.get("readiness_provenance"), Mapping)
                     else None
                 ),
+                tmux_progress=raw.get("tmux_progress"),
+                input_phase=raw.get("input_phase"),
             )
         if str(command.get("status") or "") == "queued":
             return IdleTargetDeliveryResult(
@@ -1028,6 +1215,7 @@ class IdleTargetDeliveryService:
                 replayed=True,
                 writer_client_id=None,
             )
+        progress = raw if isinstance(raw, Mapping) else {}
         result = IdleTargetDeliveryResult(
             request_id=request.request_id,
             command_id=str(command.get("command_id") or ""),
@@ -1035,10 +1223,11 @@ class IdleTargetDeliveryService:
             outcome=IdleTargetDeliveryOutcome.AMBIGUOUS,
             reason_code="delivery_replay_ambiguous",
             reason="a prior delivery attempt has no terminal result; retry is suppressed",
-            target_identity_sha256=None,
-            target_identity=None,
+            target_identity_sha256=progress.get("target_identity_sha256"),
+            target_identity=progress.get("target_identity"),
             replayed=True,
             writer_client_id=None,
+            tmux_progress=progress.get("tmux_progress"),
         )
         finalized = self.repository.finish_command(
             str(command.get("command_id") or ""),
@@ -1057,6 +1246,7 @@ class IdleTargetDeliveryService:
             target_identity=result.target_identity,
             replayed=True,
             writer_client_id=result.writer_client_id,
+            tmux_progress=result.tmux_progress,
         )
         self._append_audit(
             result,
@@ -1130,6 +1320,10 @@ class IdleTargetDeliveryService:
                 "resolved_delivery": resolved_delivery,
                 "message_sha256": message_sha256,
                 "payload": dict(request.payload),
+                **(
+                    {"expected_codex_session_id": request.expected_codex_session_id}
+                    if request.expected_codex_session_id else {}
+                ),
             },
             sort_keys=True,
             separators=(",", ":"),

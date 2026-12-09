@@ -167,6 +167,7 @@ from .terminal import (
     TerminalScrollRequested,
     normalize_embedded_scroll_mode,
 )
+from .terminal_delivery import codex_composer_is_empty
 from .runtime_tmux import (
     RuntimePopPlan,
     RuntimeServerMode,
@@ -4740,6 +4741,7 @@ class AgentPBXTUI(App[None]):
         self.tmux_stop_in_progress_agent_ids: set[str] = set()
         self.embedded_terminal_agent_id: str | None = None
         self.embedded_terminal_target: str | None = None
+        self.parked_tmux_writers: dict[str, dict[str, Any]] = {}
         self.embedded_terminal_transition_agent_id: str | None = None
         self.embedded_terminal_scroll_pending = 0
         self.embedded_terminal_scroll_worker_active = False
@@ -7603,6 +7605,14 @@ class AgentPBXTUI(App[None]):
             )
             launched.raise_for_status()
             payload = launched.json()
+        except httpx.HTTPStatusError as exc:
+            try:
+                detail = exc.response.json().get("detail")
+            except (ValueError, AttributeError):
+                detail = None
+            message = detail[:420] if isinstance(detail, str) and detail else str(exc)
+            self.notify(f"Managed Agent launch failed: {message}", severity="error")
+            return False
         except Exception as exc:
             self.notify(f"Managed Agent launch failed: {exc}", severity="error")
             return False
@@ -13967,8 +13977,9 @@ class AgentPBXTUI(App[None]):
         if smooth_terminal_handoff:
             self.begin_embedded_terminal_transition(agent_id)
         if agent_id != previous_agent_id:
+            parked = self.park_embedded_tmux_writer()
             await self.detach_embedded_tmux_terminal(
-                release_lease=True,
+                release_lease=not parked,
                 preserve_transition=smooth_terminal_handoff,
             )
             await self.detach_terminal_editor_surface()
@@ -14711,11 +14722,14 @@ class AgentPBXTUI(App[None]):
     async def fetch_tmux_runtime_mapping(
         self,
         agent_id: str,
+        *,
+        force: bool = False,
     ) -> dict[str, Any] | None:
         cached = self.tmux_runtime_mapping_by_agent.get(agent_id)
         validated_at = self.tmux_runtime_mapping_validated_at_by_agent.get(agent_id, 0.0)
         if (
-            cached is not None
+            not force
+            and cached is not None
             and str(cached.get("state") or "") == "ready"
             and time.monotonic() - validated_at < TMUX_RUNTIME_MAPPING_CACHE_SECONDS
         ):
@@ -14979,7 +14993,9 @@ class AgentPBXTUI(App[None]):
     ) -> bool:
         return ui_runtime.runtime_mapping_is_on_distinct_server(mapping)
 
-    async def acquire_tmux_writer_lease(self, agent_id: str) -> dict[str, Any] | None:
+    async def acquire_tmux_writer_lease(
+        self, agent_id: str, *, expected_updated_at: float | None = None,
+    ) -> dict[str, Any] | None:
         if self.host_liveness_lost:
             self.tmux_runtime_mapping_error_by_agent.setdefault(
                 agent_id,
@@ -14994,6 +15010,8 @@ class AgentPBXTUI(App[None]):
                 json={
                     "client_id": self.tmux_terminal_client_id,
                     "ttl_seconds": TMUX_WRITER_LEASE_SECONDS,
+                    **({"expected_updated_at": expected_updated_at}
+                       if expected_updated_at is not None else {}),
                 },
                 headers=auth_headers(self.token),
             )
@@ -15015,13 +15033,17 @@ class AgentPBXTUI(App[None]):
         self.tmux_runtime_mapping_error_by_agent.pop(agent_id, None)
         return mapping
 
-    async def release_tmux_writer_lease(self, agent_id: str) -> bool:
+    async def release_tmux_writer_lease(
+        self, agent_id: str, *, expected_updated_at: float | None = None,
+    ) -> bool:
         try:
             response = await self.api_client().post(
                 f"/v2/tmux/runtimes/{quote(agent_id, safe='')}/writer/release",
                 json={
                     "client_id": self.tmux_terminal_client_id,
                     "ttl_seconds": TMUX_WRITER_LEASE_SECONDS,
+                    **({"expected_updated_at": expected_updated_at}
+                       if expected_updated_at is not None else {}),
                 },
                 headers=auth_headers(self.token),
             )
@@ -15131,6 +15153,7 @@ class AgentPBXTUI(App[None]):
             await self.release_tmux_writer_lease(agent_id)
             return False
         try:
+            self.parked_tmux_writers.pop(agent_id, None)
             self.embedded_terminal_agent_id = agent_id
             self.embedded_terminal_target = target
             self.apply_tmux_class()
@@ -15393,12 +15416,81 @@ class AgentPBXTUI(App[None]):
         self.notify("Tmux scrollback active; use arrows, Page Up/Down, or swipe.")
         return True
 
-    def schedule_tmux_writer_lease_renewal(self) -> None:
+    def park_embedded_tmux_writer(self) -> bool:
+        agent_id = self.embedded_terminal_agent_id
+        mapping = self.tmux_runtime_mapping_by_agent.get(agent_id or "")
         if (
-            self.host_liveness_lost
-            or
-            not self.embedded_terminal_agent_id
-            or self.embedded_terminal_agent_id in self.tmux_stop_in_progress_agent_ids
+            not agent_id or not mapping or mapping.get("state") != "ready"
+            or not mapping.get("writer_lease_active")
+            or mapping.get("writer_client_id") != self.tmux_terminal_client_id
+            or not isinstance(mapping.get("process_start_ticks"), int)
+            or not isinstance(mapping.get("writer_lease_expires_at"), (int, float))
+        ):
+            return False
+        self.parked_tmux_writers[agent_id] = mapping.copy()
+        return True
+
+    @staticmethod
+    def parked_tmux_pane_identity(mapping: Mapping[str, Any]) -> tuple[Any, ...]:
+        return tuple(mapping.get(key) for key in (
+            "server_id", "socket_path", "session_name", "window_id", "pane_id",
+            "pane_pid", "process_start_ticks", "codex_session_id", "cwd",
+        ))
+
+    async def renew_parked_tmux_writers(self) -> None:
+        for agent_id, parked in tuple(self.parked_tmux_writers.items()):
+            if self.embedded_terminal_agent_id == agent_id:
+                continue
+            if time.time() >= parked["writer_lease_expires_at"]:
+                self.parked_tmux_writers.pop(agent_id, None)
+                continue
+            current = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+            if current is None:
+                continue
+            if (
+                current.get("state") != "ready" or not current.get("writer_lease_active")
+                or current.get("writer_client_id") != self.tmux_terminal_client_id
+                or self.parked_tmux_pane_identity(parked) != self.parked_tmux_pane_identity(current)
+            ):
+                if self.parked_tmux_writers.get(agent_id) is parked:
+                    self.parked_tmux_writers.pop(agent_id, None)
+                continue
+            try:
+                frame = await asyncio.to_thread(
+                    tmux_support.capture_pane_frame, current["pane_id"],
+                    tmux_bin=runtime_mapping_tmux_binary(current),
+                    socket_path=current["socket_path"],
+                )
+                ticks = await asyncio.to_thread(runtime_process_start_ticks, current["pane_pid"])
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                frame = None
+                ticks = await asyncio.to_thread(runtime_process_start_ticks, current["pane_pid"])
+            if (
+                self.shutting_down
+                or self.parked_tmux_writers.get(agent_id) is not parked
+                or self.embedded_terminal_agent_id == agent_id
+                or agent_id in self.tmux_stop_in_progress_agent_ids
+                or ticks != current["process_start_ticks"]
+                or (frame is not None and frame.pane_pid != current["pane_pid"])
+            ):
+                continue
+            revision = current["updated_at"]
+            if frame is not None and codex_composer_is_empty(frame):
+                released = await self.release_tmux_writer_lease(agent_id, expected_updated_at=revision)
+                if released and self.parked_tmux_writers.get(agent_id) is parked:
+                    self.parked_tmux_writers.pop(agent_id, None)
+                continue
+            renewed = await self.acquire_tmux_writer_lease(agent_id, expected_updated_at=revision)
+            if (
+                renewed and self.parked_tmux_writers.get(agent_id) is parked
+                and self.parked_tmux_pane_identity(parked) == self.parked_tmux_pane_identity(renewed)
+                and renewed.get("writer_client_id") == self.tmux_terminal_client_id
+            ):
+                self.parked_tmux_writers[agent_id] = renewed
+
+    def schedule_tmux_writer_lease_renewal(self) -> None:
+        if self.host_liveness_lost or not (
+            self.embedded_terminal_agent_id or self.parked_tmux_writers
         ):
             return
         self.run_async_worker(
@@ -15412,8 +15504,7 @@ class AgentPBXTUI(App[None]):
         agent_id = self.embedded_terminal_agent_id
         if (
             self.host_liveness_lost
-            or not agent_id
-            or agent_id in self.tmux_stop_in_progress_agent_ids
+            or (not agent_id and not self.parked_tmux_writers)
         ):
             return
         if self.host_terminal_identity is not None:
@@ -15429,11 +15520,15 @@ class AgentPBXTUI(App[None]):
                 diagnostic, notice = ui_runtime.orphan_tui_host_diagnostics(
                     liveness.reason_code
                 )
-                self.tmux_runtime_mapping_error_by_agent[agent_id] = diagnostic
+                if agent_id:
+                    self.tmux_runtime_mapping_error_by_agent[agent_id] = diagnostic
                 await self.detach_embedded_tmux_terminal(release_lease=True)
                 self.notify(notice, severity="error")
                 self.exit()
                 return
+        await self.renew_parked_tmux_writers()
+        if not agent_id or agent_id in self.tmux_stop_in_progress_agent_ids:
+            return
         if self.embedded_terminal_surface() is None:
             await self.detach_embedded_tmux_terminal(release_lease=True)
             return
@@ -30926,6 +31021,10 @@ class AgentPBXTUI(App[None]):
             agent_id,
             note_id or None,
         )
+        note_link = note.get("note_link")
+        if isinstance(note_link, str) and note_link:
+            # The write response proves local custody even while refresh is unavailable.
+            self.notify(f"Note saved locally · {note_link}")
         if self.query_one_or_none("#joplin-notes", DataTable) is not None:
             self.render_joplin_notes(
                 agent_id,
