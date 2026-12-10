@@ -110,8 +110,8 @@ selected runtime.
 
 ## Reboot or power interruption
 
-Verify persistent storage, the daemon version and authentication, and daemon
-adoption of the managed tmux socket. Read the selected agent's current mapping
+Verify persistent storage, the daemon version and authentication, and reachability
+of the configured managed tmux socket. Read the selected agent's current mapping
 before a restart. If its provider is unavailable and the recorded mapping is
 missing or foreign, use `/resume without workerbee` and confirm the retained
 thread. Restore the provider separately before `/workerbee rebind`. See the

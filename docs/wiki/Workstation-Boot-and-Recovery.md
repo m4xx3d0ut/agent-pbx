@@ -159,12 +159,15 @@ runtime before selecting it for service startup.
 ## Verify before opening the TUI
 
 Run the matching installed binary and check that the daemon and TUI versions
-agree. Read `/healthz` on the configured origin and verify the expected
-version and a ready `managed_tmux_startup` record. Check `/v1/auth/check`
-with the same private bearer the TUI uses. Treat a missing bearer, version
-mismatch, or wrong socket as a configuration problem before touching any
-retained session. With the controller bearer available in the TUI's private
-configuration, open the client on the matching address.
+agree. Read `/healthz` on the configured origin for the daemon version and
+check `/v1/auth/check` with the same private bearer the TUI uses. Run
+`list-sessions` against the explicit managed socket as shown above. A successful
+empty list is a ready server. Run `agent-pbx doctor` with the same state root
+and port to check the managed tmux executable. A missing credential, version
+mismatch, or wrong socket must be resolved before touching any retained
+session. Give the TUI the matching controller bearer, dedicated mode, and
+`AGENT_PBX_TMUX_RUNTIME_SOCKET` through its private configuration, then open
+it on that address.
 
 ```sh
 "$HOME/.local/agent-pbx/bin/agent-pbx" tui --server http://127.0.0.1:8765
@@ -182,15 +185,15 @@ configuration, open the client on the matching address.
    [Packaging, Releases, and Upgrades](Packaging-Releases-and-Upgrades.md).
 3. Use the normal operating-system reboot. After login, confirm expected
    storage is mounted and writable. Verify the configured service manager,
-   daemon version and authentication, and managed tmux socket and adoption.
-   An authenticated daemon can adopt a fresh tmux server with zero sessions.
+   daemon version and authentication, and the configured managed tmux socket.
+   A fresh managed tmux server can have zero sessions.
 4. Open one TUI in View. Check the roster, then verify the retained thread and
    new live pane mapping as you resume each identity. Pane numbers can change
    after a reboot. Outer tmux layouts may be restored independently.
 
 ## Unexpected power loss or unavailable WorkerBee
 
-1. Repeat the host, daemon, and socket checks above. Use current-boot service
+1. Repeat the host, daemon, and managed socket checks above. Use current-boot service
    logs when a component is missing. Restart only the affected component.
    Preserve the current database and any incomplete-operation evidence.
 2. Select the retained Caller or Operator and inspect its Codex thread and
