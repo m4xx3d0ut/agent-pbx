@@ -1698,9 +1698,52 @@ classes are excluded, and persistence is off by default. Use `/palette history`
 to inspect it, `/palette history clear` to erase it, and `/palette history
 persistence on|off` to control private local persistence.
 
+### Additional Theme Presets
+
+The following presets are available alongside the original Cyberpunk,
+Cyberpunk Accessible, Minimal, Cosmec Crisp, and dynamic custom themes.
+Choose one in `Settings -> Theme`, use `/theme <selector>`, or set
+`AGENT_PBX_TUI_THEME` for a launch.
+
+| Theme | Mode | Selector |
+|---|---|---|
+| Dracula | Dark | `dracula` |
+| Catppuccin Latte | Light | `catppuccin-latte` |
+| Catppuccin Frappé | Dark | `catppuccin-frappe` |
+| Catppuccin Macchiato | Dark | `catppuccin-macchiato` |
+| Catppuccin Mocha | Dark | `catppuccin-mocha` |
+| GitHub Light | Light | `github-light-default` |
+| GitHub Dark | Dark | `github-dark-default` |
+| Solarized Light | Light | `solarized-light` |
+| Solarized Dark | Dark | `solarized-dark` |
+
+![Nine additional Agent PBX theme presets](docs/assets/theme-pack.png)
+
+```bash
+AGENT_PBX_TUI_THEME=catppuccin-mocha agent-pbx tui
+```
+
+The original theme palettes and default selection are unchanged. Legacy
+`github`, `github dark`, and `github-dark` selectors continue to select
+Cyberpunk; use the explicit `-default` selectors for the new GitHub themes.
+Custom themes keep their names and palettes. If a custom name matches a
+preset, the custom theme takes precedence; rename the custom theme to use
+that preset.
+
+These presets style the PBX frame, controls, and status labels. They preserve
+the layout, shortcuts, status meanings, and labels. Native terminal output
+keeps an independent dark canvas, and the code editor retains its selected
+syntax theme. Selection text and status foregrounds are adapted for readable
+contrast without changing the source accent palettes.
+
+Palette references: [Dracula](https://spec.draculatheme.com/),
+[Catppuccin](https://catppuccin.com/palette/),
+[GitHub Primer](https://github.com/primer/github-vscode-theme), and
+[Solarized](https://ethanschoonover.com/solarized/).
+
 ### Custom Theme Creation Guide
 
-Agent PBX ships with the original `cyberpunk`, the opt-in
+The original theme choices include `cyberpunk`, the opt-in
 deuteranopia-friendly `cyberpunk-accessible` with visibly distinct deep-teal
 surfaces and stronger foreground contrast, `minimal`, the light Apple-inspired
 `cosmec-crisp`, and the bundled custom `1337` theme. To create your own theme,

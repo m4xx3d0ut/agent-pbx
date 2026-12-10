@@ -1132,12 +1132,9 @@ def workflow_projection_event_requires_agent_refresh(event_type: str) -> bool:
 build_theme = ui_theme_styles.build_theme
 
 
-THEME_CYBERPUNK = build_theme(DEFAULT_TUI_THEME, CYBERPUNK_PALETTE)
-THEME_CYBERPUNK_ACCESSIBLE = build_theme(
-    ACCESSIBLE_TUI_THEME,
-    CYBERPUNK_ACCESSIBLE_PALETTE,
-)
-THEME_MINIMAL = build_theme(MINIMAL_TUI_THEME, MINIMAL_PALETTE)
+THEME_CYBERPUNK = ui_theme_styles.THEMES_BY_NAME[DEFAULT_TUI_THEME]
+THEME_CYBERPUNK_ACCESSIBLE = ui_theme_styles.THEMES_BY_NAME[ACCESSIBLE_TUI_THEME]
+THEME_MINIMAL = ui_theme_styles.THEMES_BY_NAME[MINIMAL_TUI_THEME]
 THEME_COSMEC_CRISP = ui_theme_styles.THEME_COSMEC_CRISP
 
 
@@ -1260,17 +1257,7 @@ def env_theme_value(custom_name: str | None = None) -> str | None:
     if "AGENT_PBX_TUI_THEME" not in os.environ:
         return None
     theme = os.getenv("AGENT_PBX_TUI_THEME", "").strip().lower()
-    if is_custom_theme_selector(theme, resolved_custom_name):
-        return resolved_custom_name
-    if is_cosmec_crisp_theme_selector(theme):
-        return COSMEC_CRISP_TUI_THEME
-    if is_minimal_theme_selector(theme):
-        return MINIMAL_TUI_THEME
-    if is_accessible_theme_selector(theme):
-        return ACCESSIBLE_TUI_THEME
-    if is_default_theme_selector(theme):
-        return DEFAULT_TUI_THEME
-    return None
+    return ui_theme_styles.resolve_theme_selector(theme, custom_name=resolved_custom_name, default=None)
 
 
 def resolve_layout(layout_name: str) -> str:
@@ -4146,7 +4133,7 @@ class AgentPBXTUI(App[None]):
         min-height: 4;
         max-height: 5;
     }
-    """ + ui_theme_styles.COSMEC_CRISP_CSS
+    """ + ui_theme_styles.THEME_CSS
 
     BINDINGS = [
         ("r", "refresh", "Refresh"),
@@ -4287,10 +4274,8 @@ class AgentPBXTUI(App[None]):
         self.custom_theme_name = env_custom_theme_name()
         self.custom_palette = env_custom_palette()
         self.custom_theme = build_theme(self.custom_theme_name, self.custom_palette)
-        self.register_theme(THEME_CYBERPUNK)
-        self.register_theme(THEME_CYBERPUNK_ACCESSIBLE)
-        self.register_theme(THEME_MINIMAL)
-        self.register_theme(THEME_COSMEC_CRISP)
+        for theme in ui_theme_styles.STATIC_THEMES:
+            self.register_theme(theme)
         self.register_theme(self.custom_theme)
         self.server = server.rstrip("/")
         self.token = token
@@ -12141,10 +12126,10 @@ class AgentPBXTUI(App[None]):
                 if not value:
                     continue
                 style = state_style if name != "New" else "bold yellow"
-                styled[index] = Text(value, style=ui_theme_styles.agent_row_style(self.ui_theme, style))
+                styled[index] = Text(value, style=ui_theme_styles.agent_row_style(self.ui_theme, style, self.custom_theme_name))
             if self.is_hidden_agent(agent):
                 return [
-                    Text(str(cell), style=ui_theme_styles.agent_row_style(self.ui_theme, "dim yellow"))
+                    Text(str(cell), style=ui_theme_styles.agent_row_style(self.ui_theme, "dim yellow", self.custom_theme_name))
                     if not isinstance(cell, Text)
                     else cell
                     for cell in styled
@@ -12176,7 +12161,7 @@ class AgentPBXTUI(App[None]):
                 style = "bold green"
         if style is None:
             return cells
-        return [Text(cell, style=ui_theme_styles.agent_row_style(self.ui_theme, style)) for cell in cells]
+        return [Text(cell, style=ui_theme_styles.agent_row_style(self.ui_theme, style, self.custom_theme_name)) for cell in cells]
 
     def normalized_latest_report_status(self, agent: dict[str, Any] | None) -> str:
         if agent is None:
@@ -33207,6 +33192,7 @@ class AgentPBXTUI(App[None]):
         )
 
     def apply_theme_class(self) -> None:
+        ui_theme_styles.apply_frame_classes(self, self.ui_theme, self.custom_theme_name)
         use_custom_theme = self.ui_theme == self.custom_theme_name
         try:
             screens = list(self.screen_stack)
@@ -33467,17 +33453,7 @@ class AgentPBXTUI(App[None]):
             self.apply_layout_class()
 
     def resolve_theme(self, theme_name: str) -> str:
-        if is_cosmec_crisp_theme_selector(theme_name):
-            return COSMEC_CRISP_TUI_THEME
-        if is_custom_theme_selector(theme_name, self.custom_theme_name):
-            return self.custom_theme_name
-        if is_minimal_theme_selector(theme_name):
-            return MINIMAL_TUI_THEME
-        if is_accessible_theme_selector(theme_name):
-            return ACCESSIBLE_TUI_THEME
-        if is_default_theme_selector(theme_name):
-            return DEFAULT_TUI_THEME
-        return DEFAULT_TUI_THEME
+        return ui_theme_styles.resolve_theme_selector(theme_name, custom_name=self.custom_theme_name) or DEFAULT_TUI_THEME
 
     def save_settings(self) -> None:
         self.settings = {
