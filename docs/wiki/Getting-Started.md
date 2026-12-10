@@ -12,9 +12,8 @@ missing host tools but does not silently install operating-system packages.
 
 ## Install
 
-Use a virtual environment for a package-index installation. Prereleases require
-explicit selection, for example `python -m pip install agent-pbx==2.8.0rc1` after
-that build is published.
+Use a virtual environment for a package-index installation. Pin
+`agent-pbx==2.8.0` when validating this release or preparing a rollback.
 
 ```bash
 python3 -m venv .venv

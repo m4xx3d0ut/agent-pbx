@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## v2.8.0rc1 - 2026-12-10
+## v2.8.0 - 2026-12-10
 
 ### Delivery and runtime
 
