@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Mapping
-import math
 import subprocess
 import time
 from typing import Any
@@ -349,17 +348,6 @@ class OperatorHandoffController(TUIController[Any]):
                 if str(action.get("target_operator_agent_id") or "")
                 == logical_operator_id
             ]
-            oldest = min(
-                (
-                    float_value(action.get("updated_at")) or math.inf
-                    for action in matching
-                ),
-                default=None,
-            )
-            self.reviewed_handoff_action_signatures[logical_operator_id] = (
-                len(matching),
-                oldest,
-            )
             if not matching:
                 self.notify(f"No ready actions for {logical_operator_id}.")
                 return
@@ -793,9 +781,6 @@ class OperatorHandoffController(TUIController[Any]):
                 )
                 await self.refresh_agents()
                 return False
-            self.reviewed_completion_receipt_signatures[recipient_agent_id] = (
-                self.completion_receipt_signature(recipient_agent_id)
-            )
             await self.push_screen(
                 OperatorHandoffCompletionScreen(
                     recipient_agent_id=recipient_agent_id,
@@ -902,9 +887,6 @@ class OperatorHandoffController(TUIController[Any]):
                 self.notify(f"No pending operator handoffs for {logical_operator_id}.")
                 await self.refresh_agents()
                 return False
-            self.reviewed_handoff_approval_signatures[logical_operator_id] = (
-                self.handoff_approval_signature(logical_operator_id)
-            )
             await self.push_screen(
                 OperatorHandoffApprovalScreen(
                     operator_agent_id=logical_operator_id,

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- Add Cosmec Crisp and nine optional theme presets while preserving existing
+  theme names and defaults.
+
+### Changed
+
+- Use F8 to review pending DM scopes first and then visit ordinary alerts
+  from oldest to newest. DM approval still requires an explicit decision.
+- Show the newest Events first, preserve the view when reviewing older Events,
+  and show PBX reporting mode in lifecycle inspection.
+- Use Tab or Shift-Tab to reach clipped Agents and Operators actions. Show a
+  compact shortcut guide in narrow terminals.
+- Update the pinned GitHub Actions used for Python setup and PyPI publishing.
+
 ## v2.7.0rc2 - 2026-11-19
 
 ### Fixed

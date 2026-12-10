@@ -88,9 +88,6 @@ class WorkerBeeController(WorkerBeeSelectorController):
                 )
                 await self.refresh_agents()
                 return False
-            self.reviewed_workerbee_run_signatures[operator_agent_id] = (
-                self.workerbee_controlled_run_signature(operator_agent_id)
-            )
             await self.push_screen(
                 WorkerBeeControlledRunScreen(
                     operator_agent_id=operator_agent_id,

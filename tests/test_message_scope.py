@@ -208,3 +208,51 @@ async def test_banner_uses_a_distinct_configurable_accent_and_pending_count(monk
     api.return_value = {"pending_count": 0}
     await AgentPBXTUI.refresh_message_scope_banner(app)
     assert not banner.display
+
+
+async def test_f8_cycles_exact_dm_requests_then_advances_to_an_ordinary_alert(monkeypatch):
+    monkeypatch.setenv("AGENT_PBX_DM_SCOPE_REQUESTS", "1")
+    app = AgentPBXTUI(server="http://127.0.0.1:8765")
+    oldest, newest = [
+        {
+            "request_id": request_id,
+            "state": "pending",
+            "policy": None,
+            "sender": SENDER.agent_id,
+            "recipient": RECIPIENT.agent_id,
+            "sender_session": SENDER.session_id,
+            "recipient_session": RECIPIENT.session_id,
+            "created_at": created_at,
+            "campaign_id": None,
+            "message_id": request_id,
+            "reason": "Request review",
+        }
+        for request_id, created_at in (("oldest", 10), ("newest", 20))
+    ]
+    requests = [newest, oldest]
+
+    async def api(method, path, payload=None):
+        assert method == "GET" and payload is None
+        if path.endswith("?summary=true"):
+            return {"pending_count": len(requests)}
+        assert path == "/v2/messages/scopes"
+        return {"roster": [], "requests": list(requests)}
+
+    app.message_scope_payload = api
+    app.open_agent_latest = AsyncMock(return_value=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        app.agents = {"caller": {"agent_id": "caller", "project": "fixture", "status": "done", "last_seen_at": 1}}
+        app.unseen_latest_agent_ids = {"caller"}
+        await app.refresh_message_scope_banner()
+        await pilot.press("f8")
+        assert isinstance(app.screen, MessageScopeScreen)
+        assert app.screen.selected_id == "oldest"
+        requests.remove(oldest)
+
+        await pilot.press("f8")
+        assert isinstance(app.screen, MessageScopeScreen)
+        assert app.screen.selected_id == "newest"
+        assert app.screen.query_one("#once", Button).disabled is False
+        await pilot.press("f8")
+        assert not isinstance(app.screen, MessageScopeScreen)
+        app.open_agent_latest.assert_awaited_once_with("caller")

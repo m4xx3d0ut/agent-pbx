@@ -26,7 +26,7 @@ from rich.color import Color, ColorParseError
 from rich.text import Text
 from textual.app import App, ComposeResult, ScreenStackError, SystemCommand
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.css.query import NoMatches
 from textual.events import Click, DescendantFocus, Key, MouseDown, Resize
 from textual.timer import Timer
@@ -202,6 +202,7 @@ from .ui import (
 )
 from .ui.async_jobs import AsyncGenerationGate
 from .ui.button_router import route_button_pressed
+from .ui.controllers.alerts import AlertNavigationController
 from .ui.command_catalog import (
     REVIEWED_COMMAND_TITLES,
     CodexTerminalModes,
@@ -3385,21 +3386,34 @@ class AgentPBXTUI(App[None]):
         height: 1fr;
     }
 
-    #agent-actions {
+    #agent-actions, #operator-actions {
         height: 3;
+        scrollbar-size-horizontal: 0;
     }
 
-    #operator-actions {
-        height: 3;
+    #compact-hotkeys {
+        display: none;
+        dock: bottom;
+        height: 1;
+        color: $footer-foreground;
+        background: $footer-background;
+    }
+
+    Screen.narrow-footer #main-hotkeys {
+        display: none;
+    }
+
+    Screen.narrow-footer #compact-hotkeys {
+        display: block;
     }
 
     #agent-actions Button {
         width: 1fr;
+        min-width: 18;
     }
 
     #operator-actions Button {
         width: 12;
-        min-width: 7;
     }
 
     #agent-tabs {
@@ -4201,6 +4215,8 @@ class AgentPBXTUI(App[None]):
     ) -> None:
         super().__init__()
         self._campaign_controller = CampaignController(self)
+        self._alert_navigation_controller = AlertNavigationController(self)
+        self.pending_message_scope_count = 0
         self._operator_handoff_controller = OperatorHandoffController(self)
         self._workerbee_controller = WorkerBeeController(self)
         self._workerbee_lifecycle_controller = WorkerBeeLifecycleController(self)
@@ -4447,21 +4463,9 @@ class AgentPBXTUI(App[None]):
         self.active_agent_tab = "latest-tab"
         self.unseen_latest_agent_ids: set[str] = set()
         self.pending_handoff_approval_operator_ids: set[str] = set()
-        self.reviewed_workerbee_run_signatures: dict[
-            str, tuple[int, float | None]
-        ] = {}
         self.workerbee_run_opening_operator_id: str | None = None
-        self.reviewed_handoff_approval_signatures: dict[
-            str, tuple[int, float | None]
-        ] = {}
         self.handoff_approval_opening_operator_id: str | None = None
-        self.reviewed_handoff_action_signatures: dict[
-            str, tuple[int, float | None]
-        ] = {}
         self.handoff_action_opening_operator_id: str | None = None
-        self.reviewed_completion_receipt_signatures: dict[
-            str, tuple[int, float | None]
-        ] = {}
         self.completion_receipt_opening_operator_id: str | None = None
         self.local_starred_agent_ids = str_set_setting(
             self.settings,
@@ -6656,7 +6660,7 @@ class AgentPBXTUI(App[None]):
                     cursor_type="row",
                     show_row_labels=False,
                 )
-                with Horizontal(id="agent-actions"):
+                with HorizontalScroll(id="agent-actions"):
                     yield Button("Start Operator", id="start-operator")
                     yield Button("Star/Unstar (p)", id="star-agent")
                     yield Button("Show Hidden (h)", id="toggle-hidden-agents")
@@ -6670,7 +6674,7 @@ class AgentPBXTUI(App[None]):
                     cursor_type="row",
                     show_row_labels=False,
                 )
-                with Horizontal(id="operator-actions"):
+                with HorizontalScroll(id="operator-actions"):
                     yield Button("Start O", id="operator-start")
                     yield Button("Hist y", id="operator-history")
                     yield Button("Resume u", id="operator-resume")
@@ -7042,7 +7046,8 @@ class AgentPBXTUI(App[None]):
                                     variant="error",
                                 )
                             yield Static(self.joplin_hotkeys_text(), id="joplin-hotkeys")
-        yield Footer()
+        yield Footer(id="main-hotkeys")
+        yield Static("F8 Alerts · F10 Project · Ctrl+P Commands", id="compact-hotkeys")
 
     async def on_mount(self) -> None:
         if self.dm_scope_review_enabled:
@@ -8726,7 +8731,7 @@ class AgentPBXTUI(App[None]):
             summary = await self.message_scope_payload("GET", "/v2/messages/scopes?summary=true")
         except RuntimeError:
             return
-        count = int(summary["pending_count"])
+        count = self.pending_message_scope_count = int(summary["pending_count"])
         banner.display = count > 0
         banner.label = f"DM SCOPE · {count} pending"
         accent = os.getenv("AGENT_PBX_DM_SCOPE_ACCENT", "")
@@ -10622,8 +10627,6 @@ class AgentPBXTUI(App[None]):
             STARRED_AGENT_COLUMN,
             "New",
             "Agent",
-            "Type",
-            "PBX",
             "Plan",
             "Status",
             "Project",
@@ -10657,7 +10660,6 @@ class AgentPBXTUI(App[None]):
                 "Flow",
                 "Camp",
                 *live,
-                "PBX",
                 "Hidden",
             )
         return (
@@ -10665,7 +10667,6 @@ class AgentPBXTUI(App[None]):
             "New",
             "State",
             "Operator",
-            "PBX",
             "Flow",
             "Camp",
             *live,
@@ -10755,8 +10756,6 @@ class AgentPBXTUI(App[None]):
             "New": self.format_agent_alert(agent_id),
             "Agent": agent_id,
             "Operator": agent_id,
-            "Type": self.format_agent_type(agent),
-            "PBX": self.format_pbx_active(agent),
             "Plan": self.format_plan_state(agent),
             "Status": self.format_agent_status(agent),
             "State": self.format_operator_workflow_state(agent),
@@ -11611,9 +11610,6 @@ class AgentPBXTUI(App[None]):
             value = str(metadata.get("agent_type") or "").strip().lower()
         return OPERATOR_AGENT_TYPE if value == OPERATOR_AGENT_TYPE else CALLER_AGENT_TYPE
 
-    def format_agent_type(self, agent: dict[str, Any]) -> str:
-        return "op" if self.agent_type(agent) == OPERATOR_AGENT_TYPE else "call"
-
     def operator_role(self, agent: dict[str, Any]) -> str:
         metadata = agent.get("metadata") if isinstance(agent.get("metadata"), dict) else {}
         role = str(metadata.get("operator_role") or "").strip().lower()
@@ -12233,22 +12229,6 @@ class AgentPBXTUI(App[None]):
             return False
         return await self.open_agent_latest(agent_id)
 
-    def next_alert_agent_id(self) -> str | None:
-        """Resolve exactly the alert currently represented by the top banner."""
-
-        attention = self.query_one_or_none("#attention", Static)
-        if (
-            attention is not None
-            and attention.has_class("attention-active")
-            and self.attention_agent_id in self.agents
-        ):
-            return self.attention_agent_id
-        for _label, agent_ids in self.unseen_latest_alert_groups():
-            for agent_id in agent_ids:
-                if agent_id in self.agents:
-                    return agent_id
-        return None
-
     def pending_handoff_operators(self) -> list[str]:
         """Return source Operators with durable approvals, oldest request first."""
 
@@ -12267,11 +12247,6 @@ class AgentPBXTUI(App[None]):
             )
         )
         self.pending_handoff_approval_operator_ids = set(operator_ids)
-        self.reviewed_handoff_approval_signatures = {
-            agent_id: signature
-            for agent_id, signature in self.reviewed_handoff_approval_signatures.items()
-            if agent_id in self.pending_handoff_approval_operator_ids
-        }
         return operator_ids
 
     def pending_workerbee_controlled_run_operators(self) -> list[str]:
@@ -12293,48 +12268,7 @@ class AgentPBXTUI(App[None]):
                 agent_id,
             )
         )
-        valid = set(operator_ids)
-        self.reviewed_workerbee_run_signatures = {
-            agent_id: signature
-            for agent_id, signature in self.reviewed_workerbee_run_signatures.items()
-            if agent_id in valid
-        }
         return operator_ids
-
-    def workerbee_controlled_run_signature(
-        self, operator_agent_id: str
-    ) -> tuple[int, float | None]:
-        agent = self.agents.get(operator_agent_id) or {}
-        return (
-            int(agent.get("pending_workerbee_controlled_run_count") or 0),
-            float_value(agent.get("oldest_workerbee_controlled_run_created_at")),
-        )
-
-    def unreviewed_workerbee_controlled_run_operators(self) -> list[str]:
-        return [
-            operator_agent_id
-            for operator_agent_id in self.pending_workerbee_controlled_run_operators()
-            if self.reviewed_workerbee_run_signatures.get(operator_agent_id)
-            != self.workerbee_controlled_run_signature(operator_agent_id)
-        ]
-
-    def handoff_approval_signature(
-        self,
-        operator_agent_id: str,
-    ) -> tuple[int, float | None]:
-        agent = self.agents.get(operator_agent_id) or {}
-        return (
-            int(agent.get("pending_handoff_approval_count") or 0),
-            float_value(agent.get("oldest_pending_handoff_created_at")),
-        )
-
-    def unreviewed_handoff_operators(self) -> list[str]:
-        return [
-            operator_agent_id
-            for operator_agent_id in self.pending_handoff_operators()
-            if self.reviewed_handoff_approval_signatures.get(operator_agent_id)
-            != self.handoff_approval_signature(operator_agent_id)
-        ]
 
     def pending_completion_operators(self) -> list[str]:
         """Return receipt recipients with unacknowledged terminal results."""
@@ -12351,31 +12285,7 @@ class AgentPBXTUI(App[None]):
                 agent_id,
             )
         )
-        valid_ids = set(operator_ids)
-        self.reviewed_completion_receipt_signatures = {
-            agent_id: signature
-            for agent_id, signature in self.reviewed_completion_receipt_signatures.items()
-            if agent_id in valid_ids
-        }
         return operator_ids
-
-    def completion_receipt_signature(
-        self,
-        operator_agent_id: str,
-    ) -> tuple[int, float | None]:
-        agent = self.agents.get(operator_agent_id) or {}
-        return (
-            int(agent.get("pending_completion_delivery_count") or 0),
-            float_value(agent.get("oldest_completion_delivery_at")),
-        )
-
-    def unreviewed_completion_operators(self) -> list[str]:
-        return [
-            operator_agent_id
-            for operator_agent_id in self.pending_completion_operators()
-            if self.reviewed_completion_receipt_signatures.get(operator_agent_id)
-            != self.completion_receipt_signature(operator_agent_id)
-        ]
 
     def ready_handoff_action_operators(self) -> list[str]:
         operator_ids = [
@@ -12392,30 +12302,7 @@ class AgentPBXTUI(App[None]):
                 agent_id,
             )
         )
-        self.reviewed_handoff_action_signatures = {
-            agent_id: signature
-            for agent_id, signature in self.reviewed_handoff_action_signatures.items()
-            if agent_id in operator_ids
-        }
         return operator_ids
-
-    def handoff_action_signature(
-        self,
-        operator_agent_id: str,
-    ) -> tuple[int, float | None]:
-        agent = self.agents.get(operator_agent_id) or {}
-        return (
-            int(agent.get("ready_handoff_action_count") or 0),
-            float_value(agent.get("oldest_ready_handoff_action_at")),
-        )
-
-    def unreviewed_handoff_action_operators(self) -> list[str]:
-        return [
-            operator_agent_id
-            for operator_agent_id in self.ready_handoff_action_operators()
-            if self.reviewed_handoff_action_signatures.get(operator_agent_id)
-            != self.handoff_action_signature(operator_agent_id)
-        ]
 
     def active_ready_action_screen(self) -> OperatorReadyActionScreen | None:
         try:
@@ -12494,138 +12381,7 @@ class AgentPBXTUI(App[None]):
         )
 
     async def action_focus_next_alert(self) -> None:
-        try:
-            active_screen = self.screen
-        except ScreenStackError:
-            active_screen = None
-        if isinstance(active_screen, DynamicResourceApprovalScreen):
-            active_screen.action_approve_selected()
-            return
-        if (
-            self.handoff_approval_opening_operator_id is not None
-            or self.handoff_action_opening_operator_id is not None
-            or self.completion_receipt_opening_operator_id is not None
-            or self.workerbee_run_opening_operator_id is not None
-        ):
-            self.notify(
-                "Operator handoff approvals are already opening.",
-                severity="information",
-            )
-            return
-        active_workerbee = self.active_workerbee_controlled_run_screen()
-        closed_workerbee = False
-        if active_workerbee is not None:
-            if self.screen is not active_workerbee:
-                self.notify(
-                    "Finish or cancel the current WorkerBee run action before cycling alerts.",
-                    severity="warning",
-                )
-                return
-            await active_workerbee.dismiss()
-            closed_workerbee = True
-        active_action = self.active_ready_action_screen()
-        if active_action is not None:
-            if self.screen is not active_action:
-                self.notify(
-                    "Finish or close the current ready action before cycling alerts.",
-                    severity="warning",
-                )
-                return
-            await active_action.dismiss()
-        active_approval = self.active_handoff_approval_screen()
-        closed_approval = False
-        if active_approval is not None:
-            if self.screen is not active_approval:
-                self.notify(
-                    "Finish or cancel the current handoff action before cycling alerts.",
-                    severity="warning",
-                )
-                return
-            await active_approval.dismiss()
-            closed_approval = True
-        active_completion = self.active_completion_receipt_screen()
-        closed_completion = False
-        if active_completion is not None:
-            if self.screen is not active_completion:
-                self.notify(
-                    "Finish or close the current completion action before cycling alerts.",
-                    severity="warning",
-                )
-                return
-            await active_completion.dismiss()
-            closed_completion = True
-        workerbee_ids = self.unreviewed_workerbee_controlled_run_operators()
-        if workerbee_ids:
-            await self.open_workerbee_controlled_run_center(workerbee_ids[0])
-            return
-        approval_ids = self.unreviewed_handoff_operators()
-        if approval_ids:
-            await self.open_operator_handoff_approval_center(approval_ids[0])
-            return
-        completion_ids = self.unreviewed_completion_operators()
-        if completion_ids:
-            await self.open_operator_completion_center(completion_ids[0])
-            return
-        action_ids = self.unreviewed_handoff_action_operators()
-        if action_ids:
-            await self.open_operator_ready_action(action_ids[0])
-            return
-        agent_id = self.next_alert_agent_id()
-        if agent_id is not None:
-            if not await self.open_agent_latest(agent_id):
-                self.notify(
-                    f"Alert target {agent_id} is no longer available.",
-                    severity="warning",
-                )
-                return
-            # End any temporary event flash immediately. open_agent_latest() has
-            # already acknowledged this entity's latest report and rerendering now
-            # advances the banner to the next pending alert, if one exists.
-            self.clear_flash(self.flash_generation)
-            return
-        remaining_workerbee = self.pending_workerbee_controlled_run_operators()
-        if remaining_workerbee:
-            if closed_workerbee:
-                self.notify(
-                    "No other alerts are pending; WorkerBee run review remains openable with F8."
-                )
-                return
-            for operator_agent_id in remaining_workerbee:
-                self.reviewed_workerbee_run_signatures.pop(operator_agent_id, None)
-            await self.open_workerbee_controlled_run_center(remaining_workerbee[0])
-            return
-        remaining_approvals = self.pending_handoff_operators()
-        if remaining_approvals:
-            if closed_approval:
-                self.notify(
-                    "No other Agent or Operator alerts are pending; approval review remains openable with F8.",
-                )
-                return
-            for operator_agent_id in remaining_approvals:
-                self.reviewed_handoff_approval_signatures.pop(operator_agent_id, None)
-            await self.open_operator_handoff_approval_center(remaining_approvals[0])
-            return
-        remaining_completions = self.pending_completion_operators()
-        if remaining_completions:
-            if closed_completion:
-                self.notify(
-                    "No other alerts are pending; completion receipts remain openable with F8.",
-                )
-                return
-            for operator_agent_id in remaining_completions:
-                self.reviewed_completion_receipt_signatures.pop(
-                    operator_agent_id,
-                    None,
-                )
-            await self.open_operator_completion_center(remaining_completions[0])
-            return
-        remaining_actions = self.ready_handoff_action_operators()
-        if remaining_actions:
-            for operator_agent_id in remaining_actions:
-                self.reviewed_handoff_action_signatures.pop(operator_agent_id, None)
-            await self.open_operator_ready_action(remaining_actions[0])
-            return
-        self.notify("No Agent or Operator alerts are pending.")
+        await self._alert_navigation_controller.action_focus_next_alert()
 
     async def open_agent_latest(self, agent_id: str) -> bool:
         if agent_id not in self.agents:
@@ -20307,8 +20063,7 @@ class AgentPBXTUI(App[None]):
         await self.refresh_events()
         self.notify(f"Repaired runtime mapping for {agent_id}.")
 
-    @staticmethod
-    def format_lifecycle_inspection(payload: dict[str, Any]) -> str:
+    def format_lifecycle_inspection(self, payload: dict[str, Any]) -> str:
         agent = payload.get("agent") if isinstance(payload.get("agent"), dict) else {}
         codex = payload.get("codex") if isinstance(payload.get("codex"), dict) else {}
         workspace = (
@@ -20316,11 +20071,13 @@ class AgentPBXTUI(App[None]):
         )
         runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
         actions = payload.get("actions") if isinstance(payload.get("actions"), dict) else {}
+        roster_agent = self.agents.get(str(payload.get("entity_id")), {})
+        pbx_mode = self.format_pbx_active({**roster_agent, **agent})
         lines = [
             f"Lifecycle: {payload.get('entity_id') or '-'}",
             f"Kind: {payload.get('entity_kind') or '-'}",
             f"State: {payload.get('lifecycle_state') or '-'}",
-            f"PBX active: {agent.get('pbx_active')}",
+            f"PBX mode: {pbx_mode}",
             f"Starred: {agent.get('starred')} · Archived: {agent.get('archived')}",
             f"Codex session: {codex.get('session_id') or '-'}",
             f"Workspace: {workspace.get('path') or '-'} ({'ready' if workspace.get('available') else 'missing'})",
@@ -31767,6 +31524,7 @@ class AgentPBXTUI(App[None]):
             right.styles.display = "block"
             left.styles.width = "100%"
             right.styles.width = "100%"
+        self.screen.set_class(self.size.width < 88, "narrow-footer")
         self.apply_tiny_events_visibility()
 
     def apply_tiny_events_visibility(self) -> None:
@@ -31774,10 +31532,10 @@ class AgentPBXTUI(App[None]):
         agents = self.query_one_or_none("#agents", DataTable)
         operators_title = self.query_one_or_none("#operators-title", Static)
         operators = self.query_one_or_none("#operators", DataTable)
-        operator_actions = self.query_one_or_none("#operator-actions", Horizontal)
+        operator_actions = self.query_one_or_none("#operator-actions", HorizontalScroll)
         events_title = self.query_one_or_none("#events-title", Static)
         events = self.query_one_or_none("#events", DataTable)
-        agent_actions = self.query_one_or_none("#agent-actions", Horizontal)
+        agent_actions = self.query_one_or_none("#agent-actions", HorizontalScroll)
         widgets = [
             agents_title,
             agents,
@@ -31870,6 +31628,11 @@ class AgentPBXTUI(App[None]):
             focused = None
         focused_id = str(getattr(focused, "id", "") or "")
         if self.compact_view == "home":
+            if not self.is_tiny_layout() and focused is not None and any(
+                parent.id in {"agent-actions", "operator-actions"}
+                for parent in focused.ancestors
+            ):
+                return
             visible_home_focus_ids = {
                 "agents",
                 "operators",
@@ -32553,14 +32316,29 @@ class AgentPBXTUI(App[None]):
         if table is None:
             return
         position = self.data_table_position(table)
+        top_row = int(table.scroll_y)
+        top_id = (
+            str(table.get_row_at(top_row)[0])
+            if top_row and table.is_valid_row_index(top_row)
+            else None
+        )
         table.clear()
-        for event in self.events[-50:]:
+        newest_first = sorted(
+            self.events[-50:], key=lambda event: int(event["event_id"]), reverse=True
+        )
+        for event in newest_first:
             table.add_row(
                 str(event["event_id"]),
                 event["type"],
                 event.get("subject_id") or "",
                 key=str(event["event_id"]),
             )
+        if top_id is not None and top_id in table.rows:
+            offset = table.get_row_index(top_id) - top_row
+            position["scroll_y"] += offset
+            position["scroll_target_y"] += offset
+        elif top_row == 0 and position["row"] == 0:
+            position["row_key"] = ""
         self.restore_data_table_position(table, position)
 
     def render_thread(self, thread: list[dict[str, Any]]) -> None:

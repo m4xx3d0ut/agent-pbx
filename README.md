@@ -1496,6 +1496,12 @@ acknowledgements. The Agents table also highlights unseen latest reports with
 the blinking alert to jump directly to the first unseen agent's `Latest` tab.
 Disable that with `AGENT_PBX_TUI_AGENT_BLINK=0` or the `Unseen blink` setting.
 
+Press `F8` to review pending DM scopes, then cycle ordinary alerts from oldest
+to newest. Approve or deny a scope using the review screen. Events show the
+latest entries first. In the Agents and Operators action rows, `Tab` and
+`Shift+Tab` scroll clipped buttons into view. Inspect the selected agent to
+see its PBX reporting mode.
+
 The TUI layout defaults to `adaptive`: wide terminals use a side-by-side
 Agents/right-pane split, narrow terminals use compact full-width agent views,
 and very small terminals use a tiny mode that shows only Agents or Events on

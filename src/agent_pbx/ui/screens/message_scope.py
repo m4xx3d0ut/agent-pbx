@@ -28,13 +28,20 @@ class MessageScopeScreen(ModalScreen[None]):
     """
     BINDINGS = [("escape", "dismiss", "Close")]
 
-    def __init__(self, controller: MessageScopeScreenApp, initial: dict[str, Any], sender: str | None) -> None:
+    def __init__(
+        self,
+        controller: MessageScopeScreenApp,
+        initial: dict[str, Any],
+        sender: str | None,
+        *,
+        selected_id: str | None = None,
+    ) -> None:
         super().__init__()
         self.controller = controller
         self.initial = initial
         self.sender = sender
         self.rows: dict[str, dict[str, Any]] = {}
-        self.selected_id: str | None = None
+        self.selected_id = selected_id
 
     def compose(self) -> ComposeResult:
         options = [(f"{row['id']} ({row['type']})", row["id"]) for row in self.initial["roster"]]

@@ -2517,6 +2517,73 @@ async def test_tui_resize_preserves_manual_tmux_scrollback() -> None:
     assert stream.scroll_y == scroll_y
 
 
+async def test_tui_action_rows_scroll_with_focus_and_footer_compacts():
+    app = AgentPBXTUI(server="http://127.0.0.1:8765")
+    async with app.run_test(size=(82, 40)) as pilot:
+        app.agents = {
+            "operator-0": {
+                "agent_id": "operator-0",
+                "agent_type": "operator",
+                "status": "waiting",
+                "project": "fixture",
+                "last_seen_at": 1,
+            }
+        }
+        app.render_agents()
+        app.apply_layout_dimensions()
+        await pilot.pause()
+        assert app.query_one("#compact-hotkeys").display
+        assert not app.query_one("#main-hotkeys").display
+        for row_id in ("agent-actions", "operator-actions"):
+            row = app.query_one(f"#{row_id}")
+            buttons = list(row.query(Button))
+            buttons[0].focus()
+            await pilot.pause()
+            await pilot.press(*(["tab"] * (len(buttons) - 1)))
+            await pilot.pause(0.4)
+            assert app.focused == buttons[-1]
+            assert row.scroll_x > 0
+            assert row.region.height == 3 and row.scrollbar_size_horizontal == 0
+            await pilot.press(*(["shift+tab"] * (len(buttons) - 1)))
+            await pilot.pause(0.4)
+            assert app.focused == buttons[0]
+            assert row.scroll_x == 0
+        await pilot.resize_terminal(120, 40)
+        await pilot.pause()
+        assert app.query_one("#main-hotkeys").display
+        assert not app.query_one("#compact-hotkeys").display
+
+
+async def test_tui_events_follow_newest_and_anchor_scrolled_history():
+    app = AgentPBXTUI(server="http://127.0.0.1:8765")
+
+    def event(number):
+        return {"event_id": number, "type": "fixture", "subject_id": "test"}
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        app.events = [event(i) for i in range(1, 41)]
+        app.render_events()
+        table = app.query_one("#events", DataTable)
+        await pilot.pause()
+        assert table.get_row_at(0)[0] == "40"
+        app.events.append(event(41))
+        app.render_events()
+        await pilot.pause()
+        assert (table.scroll_y, table.cursor_row, table.get_row_at(0)[0]) == (0, 0, "41")
+
+        table.move_cursor(row=12, animate=False, scroll=False)
+        table.scroll_to(y=8, animate=False, immediate=True)
+        await pilot.pause()
+        top_id = table.get_row_at(int(table.scroll_y))[0]
+        selected_id = table.get_row_at(table.cursor_row)[0]
+        app.events.append(event(42))
+        app.render_events()
+        await pilot.pause()
+        assert table.get_row_at(0)[0] == "42"
+        assert table.get_row_at(int(table.scroll_y))[0] == top_id
+        assert table.get_row_at(table.cursor_row)[0] == selected_id
+
+
 async def test_tui_mouse_down_focuses_tapped_sections() -> None:
     app = AgentPBXTUI(server="http://127.0.0.1:8765", tmux_direct=True)
 
@@ -23646,14 +23713,14 @@ async def test_tui_f8_focuses_and_clears_one_alert_at_a_time() -> None:
 
         await pilot.press("f8")
         await pilot.pause()
-        assert focused == ["operator-failed"]
-        assert app.unseen_latest_agent_ids == {"agent-done"}
-        assert "agent-done" in str(app.query_one("#attention", Static).renderable)
+        assert focused == ["agent-done"]
+        assert app.unseen_latest_agent_ids == {"operator-failed"}
+        assert "operator-failed" in str(app.query_one("#attention", Static).renderable)
 
         await pilot.press("f8")
         await pilot.pause()
 
-    assert focused == ["operator-failed", "agent-done"]
+    assert focused == ["agent-done", "operator-failed"]
     assert app.unseen_latest_agent_ids == set()
 
 
@@ -23744,7 +23811,7 @@ async def test_tui_f8_single_flight_approval_then_advances_report_alert() -> Non
         await app.action_focus_next_alert()
         await asyncio.sleep(0)
 
-        assert fetch_count == 2
+        assert fetch_count == 3
         assert sum(
             isinstance(screen, OperatorHandoffApprovalScreen)
             for screen in app.screen_stack
@@ -31303,57 +31370,89 @@ def test_tui_pending_source_handoffs_are_exact_and_oldest_first() -> None:
     assert [item["handoff_id"] for item in pending] == ["oldest", "newest"]
 
 
-@pytest.mark.asyncio
-async def test_tui_f8_routes_durable_handoff_approval_before_report_alert() -> None:
-    app = AgentPBXTUI(server="http://127.0.0.1:8765", token=None)
-    app.agents = {
-        "operator-0": {
-            "agent_id": "operator-0",
-            "agent_type": "operator",
-            "pending_handoff_approval_count": 2,
-            "oldest_pending_handoff_created_at": 10.0,
-        },
-        "caller-1": {"agent_id": "caller-1", "agent_type": "caller"},
-    }
-    app.unseen_latest_agent_ids = {"caller-1"}
-    opened: list[str] = []
+async def test_tui_f8_walks_mixed_alerts_by_timestamp_and_exact_item():
+    app = AgentPBXTUI(server="http://127.0.0.1:8765")
+    operator_id = "operator-0"
+    approval_rows = [
+        {
+            "handoff_id": handoff_id,
+            "logical_operator_agent_id": operator_id,
+            "created_at": created_at,
+            "status": "proposed",
+        }
+        for handoff_id, created_at in (("latest", 50), ("oldest", 10))
+    ]
 
-    async def fake_open(operator_agent_id: str) -> None:
-        opened.append(operator_agent_id)
+    async def handoffs(agent_id, **kwargs):
+        assert agent_id == operator_id
+        return approval_rows
 
-    app.open_operator_handoff_approval_center = fake_open  # type: ignore[method-assign]
+    async def completions(agent_id, **kwargs):
+        assert agent_id == operator_id and kwargs["unacknowledged_only"]
+        return [{"completion_delivery_id": "receipt-1", "created_at": 30}]
 
-    await app.action_focus_next_alert()
+    async def controlled_runs(agent_id):
+        assert agent_id == operator_id
+        return [{"request_id": "run-1", "created_at": 20}]
 
-    assert opened == ["operator-0"]
-    assert app.unseen_latest_agent_ids == {"caller-1"}
+    async def actions():
+        return [{"handoff_id": "action-1", "target_operator_agent_id": operator_id, "updated_at": 40}]
 
+    focused = []
 
-@pytest.mark.asyncio
-async def test_tui_f8_routes_ready_action_after_approval_before_report() -> None:
-    app = AgentPBXTUI(server="http://127.0.0.1:8765", token=None)
-    app.agents = {
-        "operator-0": {
-            "agent_id": "operator-0",
-            "agent_type": "operator",
-            "pending_handoff_approval_count": 0,
-            "ready_handoff_action_count": 1,
-            "oldest_ready_handoff_action_at": 10.0,
-        },
-        "caller-1": {"agent_id": "caller-1", "agent_type": "caller"},
-    }
-    app.unseen_latest_agent_ids = {"caller-1"}
-    opened: list[str] = []
+    async def open_report(agent_id):
+        focused.append(agent_id)
+        app.unseen_latest_agent_ids.remove(agent_id)
+        return True
 
-    async def fake_open(operator_agent_id: str) -> None:
-        opened.append(operator_agent_id)
+    app.fetch_operator_handoffs = handoffs
+    app.fetch_operator_completion_deliveries = completions
+    app.fetch_workerbee_controlled_runs = controlled_runs
+    app.fetch_operator_handoff_actions = actions
+    app.open_agent_latest = open_report
+    async with app.run_test(size=(120, 40)) as pilot:
+        app.agents = {
+            operator_id: {
+                "agent_id": operator_id,
+                "agent_type": "operator",
+                "project": "fixture",
+                "status": "waiting",
+                "last_seen_at": 1,
+                "pending_handoff_approval_count": 2,
+                "oldest_pending_handoff_created_at": 10,
+                "pending_workerbee_controlled_run_count": 1,
+                "oldest_workerbee_controlled_run_created_at": 20,
+                "pending_completion_delivery_count": 1,
+                "oldest_completion_delivery_at": 30,
+                "ready_handoff_action_count": 1,
+                "oldest_ready_handoff_action_at": 40,
+            },
+            **{
+                caller: {
+                    "agent_id": caller, "project": "fixture", "status": "done",
+                    "last_seen_at": stamp, "latest_report_created_at": stamp,
+                }
+                for caller, stamp in (("a-newer", 45), ("z-older", 35))
+            },
+        }
+        app.unseen_latest_agent_ids = {"a-newer", "z-older"}
 
-    app.open_operator_ready_action = fake_open  # type: ignore[method-assign]
-
-    await app.action_focus_next_alert()
-
-    assert opened == ["operator-0"]
-    assert app.unseen_latest_agent_ids == {"caller-1"}
+        await pilot.press("f8")
+        assert app.screen.current_handoff_id() == "oldest"
+        await pilot.press("f8")
+        assert app.screen.current_request()["request_id"] == "run-1"
+        await pilot.press("f8")
+        assert app.screen.current_delivery()["completion_delivery_id"] == "receipt-1"
+        await pilot.press("f8")
+        assert focused == ["z-older"]
+        await pilot.press("f8")
+        assert app.screen.action["handoff_id"] == "action-1"
+        await pilot.press("f8")
+        assert focused == ["z-older", "a-newer"]
+        await pilot.press("f8")
+        assert app.screen.current_handoff_id() == "latest"
+        await pilot.press("f8")
+        assert app.screen.current_handoff_id() == "oldest"
 
 
 @pytest.mark.asyncio
@@ -31389,39 +31488,6 @@ async def test_tui_ready_action_opens_newest_and_does_not_stack() -> None:
     await app.open_operator_ready_action("operator-8")
 
     assert len(screens) == 1
-
-
-@pytest.mark.asyncio
-async def test_tui_f8_routes_completion_receipt_before_ready_action_and_report() -> None:
-    app = AgentPBXTUI(server="http://127.0.0.1:8765", token=None)
-    app.agents = {
-        "operator-0": {
-            "agent_id": "operator-0",
-            "agent_type": "operator",
-            "pending_completion_delivery_count": 1,
-            "oldest_completion_delivery_at": 10.0,
-        },
-        "operator-7": {
-            "agent_id": "operator-7",
-            "agent_type": "operator",
-            "ready_handoff_action_count": 1,
-            "oldest_ready_handoff_action_at": 20.0,
-        },
-        "caller-1": {"agent_id": "caller-1", "agent_type": "caller"},
-    }
-    app.unseen_latest_agent_ids = {"caller-1"}
-    opened: list[str] = []
-
-    async def fake_open(operator_agent_id: str) -> bool:
-        opened.append(operator_agent_id)
-        return True
-
-    app.open_operator_completion_center = fake_open  # type: ignore[method-assign]
-
-    await app.action_focus_next_alert()
-
-    assert opened == ["operator-0"]
-    assert app.unseen_latest_agent_ids == {"caller-1"}
 
 
 @pytest.mark.asyncio

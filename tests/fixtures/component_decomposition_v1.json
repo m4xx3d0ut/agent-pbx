@@ -84,20 +84,20 @@
       "lines": 1305
     },
     "src/agent_pbx/ui/controllers/operator_handoffs.py": {
-      "ast_nodes": 9512,
-      "bytes": 70604,
+      "ast_nodes": 9431,
+      "bytes": 69900,
       "classes": 1,
       "functions": 50,
-      "imports": 13,
-      "lines": 1766
+      "imports": 12,
+      "lines": 1748
     },
     "src/agent_pbx/ui/controllers/workerbee.py": {
-      "ast_nodes": 4824,
-      "bytes": 37905,
+      "ast_nodes": 4808,
+      "bytes": 37742,
       "classes": 1,
       "functions": 28,
       "imports": 10,
-      "lines": 962
+      "lines": 959
     },
     "src/agent_pbx/workerbee_application.py": {
       "ast_nodes": 1795,
