@@ -8,6 +8,7 @@ from textual.app import SystemCommand
 
 from ..terminal import EMBEDDED_SCROLL_MODE_CHILD, EMBEDDED_SCROLL_MODE_TMUX
 from . import model_commands, preferences
+from .theme_registry import THEME_SPECS, resolve_theme_selector
 
 
 ACCESSIBLE_TUI_THEME = preferences.ACCESSIBLE_TUI_THEME
@@ -236,10 +237,7 @@ REVIEWED_COMMAND_TITLES = (
     '/restart',
     '/show hidden agents',
     '/subagents',
-    '/theme cyberpunk',
-    '/theme cyberpunk-accessible',
-    '/theme minimal',
-    '/theme cosmec-crisp',
+    *(f"/theme {spec.name}" for spec in THEME_SPECS),
     '/thread',
     '/thread export',
     '/tmux',
@@ -707,14 +705,13 @@ def iter_system_commands(
     yield catalog.command("/show hidden agents", "Toggle hidden agents in the Agents view", app.palette_toggle_hidden_agents)
     yield catalog.command("/unhide agent", "Unhide the selected hidden agent", app.palette_unhide_agent)
     yield catalog.command("/purge agent", "Hide selected agent and delete its thread data", app.palette_purge_agent)
-    yield catalog.command("/theme cyberpunk", "Use the Cyberpunk theme", lambda: app.palette_set_theme(DEFAULT_TUI_THEME))
-    yield catalog.command(
-        "/theme cyberpunk-accessible",
-        "Use the deuteranopia-friendly Cyberpunk theme",
-        lambda: app.palette_set_theme(ACCESSIBLE_TUI_THEME),
-    )
-    yield catalog.command("/theme cosmec-crisp", "Use the light Cosmec Crisp theme", lambda: app.palette_set_theme(COSMEC_CRISP_TUI_THEME))
-    yield catalog.command("/theme minimal", "Use the high-compatibility Minimal theme", lambda: app.palette_set_theme(MINIMAL_TUI_THEME))
+    for spec in THEME_SPECS:
+        if resolve_theme_selector(spec.name, custom_name=app.custom_theme_name) == app.custom_theme_name:
+            continue
+        yield catalog.command(
+            f"/theme {spec.name}", f"Use the {spec.label} theme",
+            lambda name=spec.name: app.palette_set_theme(name),
+        )
     yield catalog.command(f"/theme {app.custom_theme_name}", "Use the custom TUI theme", lambda: app.palette_set_theme(app.custom_theme_name))
     yield catalog.command("/layout adaptive", "Use adaptive layout mode", lambda: app.palette_set_layout(ADAPTIVE_TUI_LAYOUT))
     yield catalog.command("/layout split", "Use split layout mode", lambda: app.palette_set_layout(SPLIT_TUI_LAYOUT))
