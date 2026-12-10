@@ -11,6 +11,7 @@ from . import model_commands, preferences
 
 
 ACCESSIBLE_TUI_THEME = preferences.ACCESSIBLE_TUI_THEME
+COSMEC_CRISP_TUI_THEME = preferences.COSMEC_CRISP_TUI_THEME
 ADAPTIVE_TUI_LAYOUT = preferences.ADAPTIVE_TUI_LAYOUT
 COMPACT_TUI_LAYOUT = preferences.COMPACT_TUI_LAYOUT
 DEFAULT_TUI_THEME = preferences.DEFAULT_TUI_THEME
@@ -238,6 +239,7 @@ REVIEWED_COMMAND_TITLES = (
     '/theme cyberpunk',
     '/theme cyberpunk-accessible',
     '/theme minimal',
+    '/theme cosmec-crisp',
     '/thread',
     '/thread export',
     '/tmux',
@@ -722,6 +724,7 @@ def iter_system_commands(
         "Use the deuteranopia-friendly Cyberpunk theme",
         lambda: app.palette_set_theme(ACCESSIBLE_TUI_THEME),
     )
+    yield catalog.command("/theme cosmec-crisp", "Use the light Cosmec Crisp theme", lambda: app.palette_set_theme(COSMEC_CRISP_TUI_THEME))
     yield catalog.command("/theme minimal", "Use the high-compatibility Minimal theme", lambda: app.palette_set_theme(MINIMAL_TUI_THEME))
     yield catalog.command(f"/theme {app.custom_theme_name}", "Use the custom TUI theme", lambda: app.palette_set_theme(app.custom_theme_name))
     yield catalog.command("/layout adaptive", "Use adaptive layout mode", lambda: app.palette_set_layout(ADAPTIVE_TUI_LAYOUT))

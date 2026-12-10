@@ -1700,12 +1700,13 @@ persistence on|off` to control private local persistence.
 
 ### Custom Theme Creation Guide
 
-Agent PBX ships with the original `cyberpunk`, the opt-in deuteranopia-friendly
-`cyberpunk-accessible` with visibly distinct deep-teal surfaces and stronger
-foreground contrast, `minimal`, and the bundled custom `1337` theme. To create
-your own theme, rename the custom theme, select it, then
-override the color slots with environment variables. Keep personal palettes in
-your gitignored `local.env` or shell profile.
+Agent PBX ships with the original `cyberpunk`, the opt-in
+deuteranopia-friendly `cyberpunk-accessible` with visibly distinct deep-teal
+surfaces and stronger foreground contrast, `minimal`, the light Apple-inspired
+`cosmec-crisp`, and the bundled custom `1337` theme. To create your own theme,
+rename the custom theme, select it, then override the color slots with
+environment variables. Keep personal palettes in your gitignored `local.env`
+or shell profile.
 
 ```bash
 AGENT_PBX_TUI_CUSTOM_THEME_NAME=aurora \
@@ -1901,15 +1902,19 @@ TUI checkbox, layout, and theme selections persist between sessions in
 settings file. Explicit environment variables still override saved settings for
 that launch.
 
-The default TUI theme uses a cyberpunk palette with neon cyan, magenta, yellow,
-and green over a dark terminal base. Use the `Theme` selector in `Settings` or
-set `AGENT_PBX_TUI_THEME` to choose another built-in theme. `minimal` uses a
-plain black/white terminal base while preserving semantic highlight colors for
-alerts, status, and activity. `cyberpunk-accessible` uses a deep-teal surface
-stack and high-contrast cool status colors so it remains visibly different
-from the original navy/purple `cyberpunk` theme. `1337` keeps the black and
-bright-green terminal look. See the custom theme guide above for user-defined
-palettes.
+The default TUI theme uses a cyberpunk palette with neon cyan, magenta,
+yellow, and green over a dark terminal base. Use the `Theme` selector in
+`Settings` or set `AGENT_PBX_TUI_THEME` to choose another built-in theme.
+`minimal` uses a plain black/white terminal base while preserving semantic
+highlight colors for alerts, status, and activity. `cyberpunk-accessible` uses
+a deep-teal surface stack and high-contrast cool status colors so it remains
+visibly different from the original navy/purple `cyberpunk` theme.
+`cosmec-crisp` uses soft silver and white surfaces, dark text, blue focus
+accents, and quiet rounded frame borders. Native terminal and code editor
+colors remain independent. Select **Cosmec Crisp** in Settings, run `/theme
+cosmec-crisp`, or launch with `AGENT_PBX_TUI_THEME=cosmec-crisp agent-pbx
+tui`. `1337` keeps the black and bright-green terminal look. See the custom
+theme guide above for user-defined palettes.
 
 ## TUI History Thread
 

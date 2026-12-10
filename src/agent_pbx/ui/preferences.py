@@ -13,6 +13,7 @@ from ..terminal import (
 DEFAULT_TUI_THEME = "cyberpunk"
 ACCESSIBLE_TUI_THEME = "cyberpunk-accessible"
 MINIMAL_TUI_THEME = "minimal"
+COSMEC_CRISP_TUI_THEME = "cosmec-crisp"
 DEFAULT_CUSTOM_THEME_NAME = "1337"
 THEME_1337_NAME = DEFAULT_CUSTOM_THEME_NAME
 
@@ -91,6 +92,7 @@ def normalize_joplin_copy_mode(value: object) -> str:
 __all__ = [
     "ACCESSIBLE_TUI_THEME",
     "ADAPTIVE_TUI_LAYOUT",
+    "COSMEC_CRISP_TUI_THEME",
     "COMPACT_TUI_LAYOUT",
     "DEFAULT_CUSTOM_THEME_NAME",
     "DEFAULT_JOPLIN_COPY_MODE",
