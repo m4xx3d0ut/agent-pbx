@@ -345,28 +345,6 @@ def build_mcp_server(
 
     if messaging is not None:
         @mcp.tool()
-        def pbx_message_send(
-            recipient_id: str, message: str, message_id: str, reply_to: str | None = None
-        ) -> dict[str, Any]:
-            """Send a plain message. Use a stable UUID for retries and reply_to for a response."""
-            actor = messaging_identity.get()
-            if actor is None:
-                raise ValueError("managed Agent credential required")
-            return messaging.send(
-                actor, recipient_id=recipient_id, message=message,
-                message_id=message_id, reply_to=reply_to,
-            )
-
-        @mcp.tool()
-        def pbx_message_status(message_id: str) -> dict[str, Any]:
-            """Read the delivery status of a message involving this exact session."""
-            actor = messaging_identity.get()
-            if actor is None:
-                raise ValueError("managed Agent credential required")
-            return messaging.status(actor, message_id)
-
-    if messaging is not None:
-        @mcp.tool()
         def pbx_operator_ack_assignment_delivery(
             campaign_id: str, assignment_id: str, original_command_id: str,
             operator_fork_id: str, payload_sha256: str,

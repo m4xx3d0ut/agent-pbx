@@ -161,6 +161,13 @@ async def test_scope_request_and_wait_are_only_visible_to_a_managed_agent(servic
         service.require_message_scopes().review(request_id, "once", "owner")
         result = await mcp.call_tool("pbx_message_scope_wait", {"request_id": request_id, "wait_seconds": 1})
         assert "approved" in str(result)
+        await mcp.call_tool("pbx_message_send", {
+            "recipient_id": RECIPIENT.agent_id, "message": "One approved message.",
+            "message_id": request_id, "scope_request_id": request_id,
+        })
+        receipt = service.status(SENDER, request_id)
+        assert receipt["scope_request_id"] == request_id
+        assert receipt["state"] == "pending"
     finally:
         messaging_identity.reset(token)
 
