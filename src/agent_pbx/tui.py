@@ -29,7 +29,6 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.events import Click, DescendantFocus, Key, MouseDown, Resize
-from textual.theme import Theme
 from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import (
@@ -198,6 +197,7 @@ from .ui import (
     references as ui_references,
     runtime as ui_runtime,
     screens as ui_screens,
+    theme_styles as ui_theme_styles,
     widgets as ui_widgets,
 )
 from .ui.async_jobs import AsyncGenerationGate
@@ -346,6 +346,7 @@ markdown_fence_for = ui_references.markdown_fence_for
 pull_request_ref_completion_tokens = ui_references.pull_request_ref_completion_tokens
 
 ACCESSIBLE_TUI_THEME = ui_preferences.ACCESSIBLE_TUI_THEME
+COSMEC_CRISP_TUI_THEME = ui_preferences.COSMEC_CRISP_TUI_THEME
 ADAPTIVE_TUI_LAYOUT = ui_preferences.ADAPTIVE_TUI_LAYOUT
 COMPACT_TUI_LAYOUT = ui_preferences.COMPACT_TUI_LAYOUT
 DEFAULT_CUSTOM_THEME_NAME = ui_preferences.DEFAULT_CUSTOM_THEME_NAME
@@ -1079,34 +1080,10 @@ class LinkedGitBrokerTuiContext:
     plan_public: dict[str, Any]
 
 
-CYBERPUNK_PALETTE = textual_palette()
-CYBERPUNK_ACCESSIBLE_PALETTE = textual_palette(PBX_PALETTE)
-MINIMAL_PALETTE = {
-    "primary": "#ffffff",
-    "secondary": "#c0c0c0",
-    "warning": "#ffff00",
-    "error": "#ff0000",
-    "success": "#00ff00",
-    "accent": "#ffffff",
-    "foreground": "#ffffff",
-    "background": "#000000",
-    "surface": "#000000",
-    "panel": "#000000",
-    "boost": "#ffffff",
-}
-DEFAULT_CUSTOM_PALETTE = {
-    "primary": "#00ff00",
-    "secondary": "#00ff00",
-    "warning": "#00ff00",
-    "error": "#00ff00",
-    "success": "#00ff00",
-    "accent": "#00ff00",
-    "foreground": "#00ff00",
-    "background": "#000000",
-    "surface": "#000000",
-    "panel": "#000000",
-    "boost": "#00ff00",
-}
+CYBERPUNK_PALETTE = ui_theme_styles.CYBERPUNK_PALETTE
+CYBERPUNK_ACCESSIBLE_PALETTE = ui_theme_styles.CYBERPUNK_ACCESSIBLE_PALETTE
+MINIMAL_PALETTE = ui_theme_styles.MINIMAL_PALETTE
+DEFAULT_CUSTOM_PALETTE = ui_theme_styles.DEFAULT_CUSTOM_PALETTE
 
 
 def workflow_projection_event_requires_agent_refresh(event_type: str) -> bool:
@@ -1120,22 +1097,7 @@ def workflow_projection_event_requires_agent_refresh(event_type: str) -> bool:
     )
 
 
-def build_theme(name: str, palette: dict[str, str]) -> Theme:
-    return Theme(
-        name=name,
-        primary=palette["primary"],
-        secondary=palette["secondary"],
-        warning=palette["warning"],
-        error=palette["error"],
-        success=palette["success"],
-        accent=palette["accent"],
-        foreground=palette["foreground"],
-        background=palette["background"],
-        surface=palette["surface"],
-        panel=palette["panel"],
-        boost=palette["boost"],
-        dark=True,
-    )
+build_theme = ui_theme_styles.build_theme
 
 
 THEME_CYBERPUNK = build_theme(DEFAULT_TUI_THEME, CYBERPUNK_PALETTE)
@@ -1144,6 +1106,7 @@ THEME_CYBERPUNK_ACCESSIBLE = build_theme(
     CYBERPUNK_ACCESSIBLE_PALETTE,
 )
 THEME_MINIMAL = build_theme(MINIMAL_TUI_THEME, MINIMAL_PALETTE)
+THEME_COSMEC_CRISP = ui_theme_styles.THEME_COSMEC_CRISP
 
 
 def env_flag(*names: str, default: bool = False) -> bool:
@@ -1212,6 +1175,9 @@ def is_custom_theme_selector(theme: str, custom_name: str) -> bool:
     }
 
 
+is_cosmec_crisp_theme_selector = ui_theme_styles.is_cosmec_crisp_theme_selector
+
+
 def is_minimal_theme_selector(theme: str) -> bool:
     normalized = theme.strip().lower().replace("_", "-")
     return normalized in {
@@ -1264,6 +1230,8 @@ def env_theme_value(custom_name: str | None = None) -> str | None:
     theme = os.getenv("AGENT_PBX_TUI_THEME", "").strip().lower()
     if is_custom_theme_selector(theme, resolved_custom_name):
         return resolved_custom_name
+    if is_cosmec_crisp_theme_selector(theme):
+        return COSMEC_CRISP_TUI_THEME
     if is_minimal_theme_selector(theme):
         return MINIMAL_TUI_THEME
     if is_accessible_theme_selector(theme):
@@ -4116,7 +4084,7 @@ class AgentPBXTUI(App[None]):
         min-height: 4;
         max-height: 5;
     }
-    """
+    """ + ui_theme_styles.COSMEC_CRISP_CSS
 
     BINDINGS = [
         ("r", "refresh", "Refresh"),
@@ -4260,6 +4228,7 @@ class AgentPBXTUI(App[None]):
         self.register_theme(THEME_CYBERPUNK)
         self.register_theme(THEME_CYBERPUNK_ACCESSIBLE)
         self.register_theme(THEME_MINIMAL)
+        self.register_theme(THEME_COSMEC_CRISP)
         self.register_theme(self.custom_theme)
         self.server = server.rstrip("/")
         self.token = token
@@ -10040,7 +10009,8 @@ class AgentPBXTUI(App[None]):
                 tmux_popout_mode=self.tmux_popout_mode,
                 custom_theme_name=self.custom_theme_name,
                 theme_name=self.ui_theme,
-            )
+            ),
+            callback=lambda _: self.render_agents(),
         )
 
     def action_focus_agents(self) -> None:
@@ -11977,10 +11947,10 @@ class AgentPBXTUI(App[None]):
                 if not value:
                     continue
                 style = state_style if name != "New" else "bold yellow"
-                styled[index] = Text(value, style=style)
+                styled[index] = Text(value, style=ui_theme_styles.agent_row_style(self.ui_theme, style))
             if self.is_hidden_agent(agent):
                 return [
-                    Text(str(cell), style="dim yellow")
+                    Text(str(cell), style=ui_theme_styles.agent_row_style(self.ui_theme, "dim yellow"))
                     if not isinstance(cell, Text)
                     else cell
                     for cell in styled
@@ -12012,7 +11982,7 @@ class AgentPBXTUI(App[None]):
                 style = "bold green"
         if style is None:
             return cells
-        return [Text(cell, style=style) for cell in cells]
+        return [Text(cell, style=ui_theme_styles.agent_row_style(self.ui_theme, style)) for cell in cells]
 
     def normalized_latest_report_status(self, agent: dict[str, Any] | None) -> str:
         if agent is None:
@@ -31720,6 +31690,7 @@ class AgentPBXTUI(App[None]):
         self.theme = self.ui_theme
         self.save_settings()
         self.apply_theme_class()
+        self.render_agents()
 
     def set_joplin_copy_mode(self, mode: str) -> None:
         self.joplin_copy_mode = normalize_joplin_copy_mode(mode)
@@ -31746,6 +31717,7 @@ class AgentPBXTUI(App[None]):
             return
         for screen in screens:
             screen.set_class(use_custom_theme, "custom-theme")
+            screen.set_class(self.ui_theme == COSMEC_CRISP_TUI_THEME, "cosmec-crisp-theme")
 
     def is_compact_layout(self) -> bool:
         return self.is_collapsed_layout()
@@ -31998,6 +31970,8 @@ class AgentPBXTUI(App[None]):
             self.apply_layout_class()
 
     def resolve_theme(self, theme_name: str) -> str:
+        if is_cosmec_crisp_theme_selector(theme_name):
+            return COSMEC_CRISP_TUI_THEME
         if is_custom_theme_selector(theme_name, self.custom_theme_name):
             return self.custom_theme_name
         if is_minimal_theme_selector(theme_name):

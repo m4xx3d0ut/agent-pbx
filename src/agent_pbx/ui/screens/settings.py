@@ -9,6 +9,7 @@ from textual.widgets import Button, Checkbox, Select, Static
 
 from ..preferences import (
     ACCESSIBLE_TUI_THEME,
+    COSMEC_CRISP_TUI_THEME,
     DEFAULT_TUI_THEME,
     EMBEDDED_TERMINAL_SCROLL_MODE_CHOICES,
     JOPLIN_COPY_MODE_CHOICES,
@@ -158,6 +159,7 @@ class SettingsScreen(ModalScreen[None]):
                         ("Cyberpunk", DEFAULT_TUI_THEME),
                         ("Cyberpunk Accessible", ACCESSIBLE_TUI_THEME),
                         ("Minimal", MINIMAL_TUI_THEME),
+                        ("Cosmec Crisp", COSMEC_CRISP_TUI_THEME),
                         (self.custom_theme_name, self.custom_theme_name),
                     ],
                     value=self.theme_name,
