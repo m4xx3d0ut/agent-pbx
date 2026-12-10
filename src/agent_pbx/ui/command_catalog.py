@@ -236,6 +236,7 @@ REVIEWED_COMMAND_TITLES = (
     '/purge agent',
     '/refresh',
     '/restart',
+    '/resume without workerbee',
     '/show hidden agents',
     '/subagents',
     *(f"/theme {spec.name}" for spec in THEME_SPECS),

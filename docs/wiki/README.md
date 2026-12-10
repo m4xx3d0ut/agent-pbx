@@ -1,7 +1,7 @@
 # Agent PBX wiki source
 
-> **Applies to:** Agent PBX 2.3.x
-> **Last reviewed:** 2026-10-12
+> **Applies to:** Agent PBX 2.8.x
+> **Last reviewed:** 2026-12-10
 
 This directory is the versioned source for the Agent PBX project wiki. The
 pages are useful directly in the repository and can later be copied to the
@@ -16,14 +16,16 @@ Start with [Home](Home.md). The recommended page order is:
 3. [TUI and Keymap](TUI-and-Keymap.md)
 4. [Agents, Operators, and Runtimes](Agents-Operators-and-Runtimes.md)
 5. [Runtime and tmux Operations](Runtime-and-Tmux-Operations.md)
-6. [Models, Profiles, and Codex](Models-Profiles-and-Codex.md)
-7. [WorkerBee Integration](WorkerBee-Integration.md)
-8. [Joplin Notes](Joplin-Notes.md)
-9. [Interactive Browser Demo](Interactive-Browser-Demo.md)
-10. [Security and Remote Access](Security-and-Remote-Access.md)
-11. [Troubleshooting and Recovery](Troubleshooting-and-Recovery.md)
-12. [Packaging, Releases, and Upgrades](Packaging-Releases-and-Upgrades.md)
-13. [Caller and Operator delivery](Caller-and-Operator-delivery.md)
+6. [Workstation Services and Recovery](Workstation-Boot-and-Recovery.md)
+7. [Caller and Operator delivery](Caller-and-Operator-delivery.md)
+8. [Models, Profiles, and Codex](Models-Profiles-and-Codex.md)
+9. [WorkerBee Integration](WorkerBee-Integration.md)
+10. [WorkerBee Project Routes](WorkerBee-Project-Routes.md)
+11. [Joplin Notes](Joplin-Notes.md)
+12. [Interactive Browser Demo](Interactive-Browser-Demo.md)
+13. [Security and Remote Access](Security-and-Remote-Access.md)
+14. [Troubleshooting and Recovery](Troubleshooting-and-Recovery.md)
+15. [Packaging, Releases, and Upgrades](Packaging-Releases-and-Upgrades.md)
 
 Before publication, run:
 

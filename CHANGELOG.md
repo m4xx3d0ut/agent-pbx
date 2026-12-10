@@ -15,6 +15,12 @@
 - Isolate tmux paste buffers across concurrent deliveries. Keep managed
   agent launch and same-thread recovery tied to current runtime evidence.
 
+- Resume a retained Codex session from a verified missing or foreign pane
+  mapping with WorkerBee disabled for that launch. Verify the provider and
+  rebind when workspace access is needed.
+- Document supervised daemon and tmux startup on Linux and Apple silicon
+  macOS, including managed session recovery after an unplanned interruption.
+
 ### Added
 
 - Add Cosmec Crisp and nine optional theme presets while preserving existing

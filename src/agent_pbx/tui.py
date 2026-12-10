@@ -5942,14 +5942,12 @@ class AgentPBXTUI(App[None]):
                 if str(lease.get("scope") or "") != "one_task":
                     return
                 evidence = snapshot.get("evidence")
-                detail = (
-                    evidence.get("detail")
-                    if isinstance(evidence, Mapping)
-                    and isinstance(evidence.get("detail"), Mapping)
-                    else {}
-                )
+                if not isinstance(evidence, Mapping):
+                    return
+                detail = evidence.get("detail")
                 if (
                     str(evidence.get("source") or "") == "app_server"
+                    and isinstance(detail, Mapping)
                     and str(detail.get("method") or "") == "turn/started"
                 ):
                     try:
@@ -7549,6 +7547,16 @@ class AgentPBXTUI(App[None]):
         self.run_worker(
             self.restart_tmux_codex_session(agent_id),
             name=f"tmux-restart-{slugify(agent_id)}",
+            exclusive=True,
+        )
+
+    def palette_resume_without_workerbee(self) -> None:
+        agent_id = self.palette_agent_id()
+        if agent_id is None:
+            return
+        self.run_worker(
+            self.resume_tmux_codex_in_managed_runtime(agent_id, without_workerbee=True),
+            name=f"tmux-resume-{slugify(agent_id)}",
             exclusive=True,
         )
 
@@ -20234,6 +20242,7 @@ class AgentPBXTUI(App[None]):
         agent_id: str,
         *,
         model_preset: CodexModelPreset | None = None,
+        without_workerbee: bool = False,
     ) -> bool:
         """Resume a preserved identity on the configured managed runtime server.
 
@@ -20258,7 +20267,18 @@ class AgentPBXTUI(App[None]):
                 "Managed cross-server resume requires a ready dedicated runtime server.",
                 severity="warning",
             )
-        source_mapping = await self.fetch_tmux_runtime_mapping(agent_id)
+        if without_workerbee:
+            source_mapping = await self.fetch_tmux_runtime_mapping_for_stop(agent_id)
+        else:
+            source_mapping = await self.fetch_tmux_runtime_mapping(agent_id)
+        if without_workerbee and (
+            source_mapping is None or source_mapping.get("state") not in {"missing", "foreign"}
+        ):
+            return self.record_runtime_migration_failure(
+                agent_id,
+                "Resume without WorkerBee requires a verified missing or foreign runtime mapping.",
+                severity="warning",
+            )
         if isinstance(source_mapping, dict) and str(source_mapping.get("state") or "") == "ready":
             if str(source_mapping.get("server_id") or "") == identity.server_id:
                 return await self.restart_tmux_codex_session(agent_id)
@@ -20293,6 +20313,19 @@ class AgentPBXTUI(App[None]):
                 agent_id,
                 f"{agent_id}'s working directory is unavailable: {cwd!r}",
             )
+        if without_workerbee and self.operator_role(agent) == OPERATOR_ROLE_FORK:
+            try:
+                fork_identity = self.operator_fork_resume_identity(agent_id, cwd=cwd)
+            except ValueError as exc:
+                return self.record_runtime_migration_failure(agent_id, str(exc))
+            if (
+                fork_identity is None
+                or not self.operator_session_can_resume(agent_id, session_id)
+                or Path(fork_identity["work_root"]).resolve() != Path(cwd).resolve()
+            ):
+                return self.record_runtime_migration_failure(
+                    agent_id, "The retained fork thread or work root could not be verified."
+                )
         if not await self.ensure_codex_resume_session_available(
             agent_id,
             session_id,
@@ -20342,19 +20375,21 @@ class AgentPBXTUI(App[None]):
             )
         mcp_url = agent_pbx_mcp_url(self.server)
         workerbee_profile = self.workerbee_profile_for_agent(agent)
-        try:
-            workerbee_gateway_binding = await self.prepare_workerbee_gateway_launch(
-                agent_id=agent_id,
-                project=str(agent.get("project") or Path(cwd).name),
-                codex_session_id=session_id,
-                profile=workerbee_profile,
-                source_root=cwd if local_launcher is not None else None,
-            )
-        except RuntimeError as exc:
-            return self.record_runtime_migration_failure(
-                agent_id,
-                str(exc),
-            )
+        workerbee_gateway_binding = None
+        if not without_workerbee:
+            try:
+                workerbee_gateway_binding = await self.prepare_workerbee_gateway_launch(
+                    agent_id=agent_id,
+                    project=str(agent.get("project") or Path(cwd).name),
+                    codex_session_id=session_id,
+                    profile=workerbee_profile,
+                    source_root=cwd if local_launcher is not None else None,
+                )
+            except RuntimeError as exc:
+                return self.record_runtime_migration_failure(
+                    agent_id,
+                    str(exc),
+                )
         sandbox: str | None = None
         git_admin_plan: LinkedWorktreeGitAdminPlan | None = None
         if self.agent_type(agent) == OPERATOR_AGENT_TYPE:
@@ -20484,6 +20519,9 @@ class AgentPBXTUI(App[None]):
                 ]
             overrides.append(message_override)
         env.update(message_env)
+        if without_workerbee:
+            overrides = [value for value in overrides if not value.startswith("mcp_servers.workerbee=")]
+            overrides.append(codex_config_override("mcp_servers.workerbee.enabled", False))
         env["PATH"] = codex_launch_path
         env["AGENT_PBX_RESUME_CODEX_SESSION_ID"] = session_id
         command = self.operator_resume_command(
@@ -20678,6 +20716,14 @@ class AgentPBXTUI(App[None]):
             "last_tmux_restart_mode": "managed_cross_server_resume",
             **self.workerbee_gateway_metadata(workerbee_gateway_binding),
         }
+        if without_workerbee:
+            updated_metadata.update({
+                WORKERBEE_GATEWAY_LEASE_METADATA_KEY: None,
+                WORKERBEE_WORKSPACE_BINDING_METADATA_KEY: None,
+                "workerbee_bound_backend": None,
+                "workerbee_backend_generation": None,
+                "workerbee_binding_state": None,
+            })
         if git_admin_plan is not None:
             updated_metadata["linked_git_admin"] = git_admin_plan.public_dict()
         else:
@@ -20739,6 +20785,7 @@ class AgentPBXTUI(App[None]):
         self.notify(
             f"Resumed {agent_id} on managed tmux pane {pane_id} using "
             f"{preset.label if preset else 'its persisted model'}."
+            + (" WorkerBee is disabled for this session." if without_workerbee else "")
         )
         return True
 

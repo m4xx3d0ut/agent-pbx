@@ -1,7 +1,7 @@
 # Caller and Operator delivery
 
-> **Applies to:** Agent PBX 2.7.x
-> **Last reviewed:** 2026-12-09
+> **Applies to:** Agent PBX 2.8.x
+> **Last reviewed:** 2026-12-10
 
 ## Keep actionable work tied to its assignment
 
@@ -17,7 +17,7 @@ A controller enables native scoped messaging with `AGENT_PBX_MESSAGING_ENABLED=1
 
 Set `AGENT_PBX_DM_SCOPE_REQUESTS=1` on the messaging daemon and controller TUI to enable review. Set `AGENT_PBX_DM_SCOPE_AGENTS` to a comma-separated, case-sensitive set of permitted agent IDs to restrict eligibility. An empty set makes the active managed roster eligible to request review. Set `AGENT_PBX_DM_SCOPE_ACCENT` to a hex color on the controller TUI to customize its **DM SCOPE** banner.
 
-The named sender uses `pbx_message_scope_request` with the recipient, reason, and a stable request UUID, then `pbx_message_scope_wait` for a bounded in-turn check. An authenticated controller can also start a request from **DM SCOPE** or `/dm scopes`. Review the sender, recipient, retained threads, and optional campaign before deciding. **Once** permits the exact message UUID during the request window. **Until campaign end** additionally requires ongoing campaign membership. **Until revoked** keeps the exact directed pair eligible while both original threads and any selected campaign remain current. Use **Prompt sender** if a controller-started request needs to be delivered as an instruction to the sender.
+The named sender uses `pbx_message_scope_request` with the recipient, reason, and a stable request UUID, then `pbx_message_scope_wait` for a bounded in-turn check. An authenticated controller can also start a request from **DM SCOPE** or `/dm scopes`. Use F8 to focus pending DM scopes in oldest-first order. Review the sender, recipient, retained threads, and optional campaign before deciding. **Once** permits the exact message UUID during the request window. **Until campaign end** additionally requires ongoing campaign membership. **Until revoked** keeps the exact directed pair eligible while both original threads and any selected campaign remain current. Use **Prompt sender** if a controller-started request needs to be delivered as an instruction to the sender.
 
 Pass the approved `scope_request_id` on `pbx_message_send`. A revoked grant blocks dispatch that has yet to pass its final delivery check. The recipient uses `pbx_message_acknowledge` to explicitly acknowledge an already delivered message. Existing paired messages continue to use their configured route.
 
@@ -37,7 +37,7 @@ For F10, verify the canonical Git checkout against the daemon's approved project
 
 For an existing isolated project, record its scope, route revision, backend generation, and idle state. Drain the named owner, then verify its processes, sockets, mounts, and listener are retired. Use its supported project-only wake procedure, verify a fresh scope and authenticated status, and confirm rollback to the pinned artifact with the prior route and data intact. A newly scoped checkout needs initial admission before the existing-project wake flow applies. These checks can use an isolated fixture while the workstation continues serving.
 
-## Hand off a private Horizon session
+## Hand off an authenticated application session
 
 Confirm the full LAN origin with the owner and install the site's CA through the receiving browser or operating system's supported trust setup. Use a private browser profile and verify the connection to that exact origin. For a narrowly scoped test with an owner-provided certificate or verified public-key pin, keep the pin specific to the approved test origin and record its expiry.
 

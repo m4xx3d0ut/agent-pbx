@@ -246,9 +246,8 @@ Agent PBX 2.3.0 keeps four runtime-authority axes independent:
    `trusted-direct-bind`, or `managed-clone` without changing the backend or
    tool authority.
 3. **Access profile** selects `observe-local`, `review-readonly`,
-   `local-deploy`, or `trusted-workbench`. A local installation may label the
-   final profile `Rosie Workbench`; its durable identity remains
-   `trusted-workbench`.
+   `local-deploy`, or `trusted-workbench`. A local display label preserves the durable
+   profile ID `trusted-workbench`.
 4. **Execution lane** selects the ordinary generation-bound gateway or the
    separately authorized immutable controlled-run lane.
 
@@ -337,12 +336,18 @@ then fail with `WORKERBEE_BACKEND_REBIND_REQUIRED`; Agent PBX does not silently
 retarget the session. Restart or resume the affected Agent or Operator through
 the TUI at a safe turn boundary to create a fresh workspace and lease.
 
-For platform-debug, configure the materializer in private host configuration:
+For a stopped session with an unavailable provider, Agent PBX 2.8 adds
+`/resume without workerbee` on the dedicated runtime. Once the approved peer
+is ready, use `/workerbee rebind` at a safe turn boundary and verify the fresh
+scope and generation. See [Workstation Services and Recovery](Workstation-Boot-and-Recovery.md).
+
+For platform-debug, configure the materializer in private host configuration.
+Use paths and an appliance name supplied by your own Debug installation.
 
 ```bash
 export AGENT_PBX_WORKERBEE_WORKSPACE_HELPER_BIN="$(command -v agent-pbx-workerbee-workspace)"
-export AGENT_PBX_WORKERBEE_DEBUG_STAGE_PYTHON="/path/to/k1s-workerbee-private/.venv/bin/python"
-export AGENT_PBX_WORKERBEE_DEBUG_STAGE_SCRIPT="/path/to/k1s-workerbee-private/scripts/dev/stage_platform_debug_workspace.py"
+export AGENT_PBX_WORKERBEE_DEBUG_STAGE_PYTHON="/path/to/debug-stager/.venv/bin/python"
+export AGENT_PBX_WORKERBEE_DEBUG_STAGE_SCRIPT="/path/to/debug-stager/stage_workspace.py"
 export AGENT_PBX_WORKERBEE_DEBUG_CONTAINER="workerbee-mcp-debug"
 export AGENT_PBX_WORKERBEE_DEBUG_IMPORT_ROOT="/workspace/imports"
 ```
@@ -353,7 +358,7 @@ or untracked submodule files require a private, host-owned allowlist bound to
 the Agent ID and exact source checkout:
 
 ```bash
-export AGENT_PBX_WORKERBEE_WORKSPACE_INCLUDES_JSON='{"agent-id":{"source_root":"/absolute/project","include_paths":["business-site/product-pages/agent-pbx"]}}'
+export AGENT_PBX_WORKERBEE_WORKSPACE_INCLUDES_JSON='{"agent-id":{"source_root":"/absolute/project","include_paths":["docs/generated"]}}'
 ```
 
 Keep entries narrow. The controller rejects traversal, `.git`, malformed

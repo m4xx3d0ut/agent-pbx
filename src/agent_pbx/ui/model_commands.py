@@ -52,6 +52,11 @@ def iter_restart_commands(app: Any, catalog: Any) -> Iterator[SystemCommand]:
         app.palette_tmux_restart,
     )
     yield catalog.command("/codex restart", "Restart the selected tmux Codex pane", app.palette_tmux_restart)
+    yield catalog.command(
+        "/resume without workerbee",
+        "Resume the selected stopped Codex session with WorkerBee disabled",
+        app.palette_resume_without_workerbee,
+    )
 
 
 def iter_model_commands(app: Any, catalog: Any) -> Iterator[SystemCommand]:

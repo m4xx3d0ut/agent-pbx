@@ -4996,9 +4996,44 @@ async def test_tui_registers_exact_outer_runtime_mapping_with_provenance(
     assert payload["metadata"]["tmux_bin"] == "/opt/tmux-3.7c"  # type: ignore[index]
 
 
+@pytest.mark.parametrize("state", (None, "ready", "server_lost", "reused", "moved"))
+async def test_tui_resume_without_workerbee_refuses_unverified_retirement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    state: str | None,
+) -> None:
+    app = AgentPBXTUI(server="http://127.0.0.1:8765", token="secret", tmux_direct=True)
+    app.agents["agent-a"] = {"agent_id": "agent-a"}
+    app.tmux_runtime_server = TmuxServerIdentity(
+        RuntimeServerMode.DEDICATED,
+        RuntimeServerMode.DEDICATED,
+        "server-new",
+        str(tmp_path / "runtime.sock"),
+        True,
+        False,
+    )
+
+    async def fetch_authoritative(_agent_id: str) -> dict[str, str] | None:
+        return {"state": state} if state is not None else None
+
+    async def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Unverified retirement must not reach the resume or restart path")
+
+    monkeypatch.setattr(app, "fetch_tmux_runtime_mapping_for_stop", fetch_authoritative)
+    monkeypatch.setattr(app, "ensure_codex_resume_session_available", unexpected)
+    monkeypatch.setattr(app, "restart_tmux_codex_session", unexpected)
+
+    assert await app.resume_tmux_codex_in_managed_runtime(
+        "agent-a", without_workerbee=True
+    ) is False
+    assert "verified missing or foreign" in app.runtime_migration_error_by_agent["agent-a"]
+
+
+@pytest.mark.parametrize("without_workerbee", (False, True))
 async def test_tui_managed_resume_retries_lease_on_exact_dedicated_server(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    without_workerbee: bool,
 ) -> None:
     codex_binary = configure_managed_resume_test_codex(monkeypatch, tmp_path)
     socket_path = tmp_path / "runtime.sock"
@@ -5012,7 +5047,11 @@ async def test_tui_managed_resume_retries_lease_on_exact_dedicated_server(
         False,
         tmux_bin="/opt/tmux-3.7c",
     )
-    app.prepare_workerbee_gateway_launch = prepared_workerbee_gateway_fixture  # type: ignore[method-assign]
+    async def prepare_gateway(**kwargs: object) -> dict[str, object]:
+        assert not without_workerbee
+        return await prepared_workerbee_gateway_fixture(**kwargs)
+
+    app.prepare_workerbee_gateway_launch = prepare_gateway  # type: ignore[method-assign]
     launch_calls: list[dict[str, object]] = []
     respawn_calls: list[dict[str, object]] = []
     remain_on_exit_calls: list[tuple[str, bool]] = []
@@ -5054,7 +5093,12 @@ async def test_tui_managed_resume_retries_lease_on_exact_dedicated_server(
             return None
 
     async def fetch(_agent_id: str) -> dict[str, object]:
+        assert not without_workerbee
         return {"state": "server_lost", "pane_id": "%1"}
+
+    async def fetch_authoritative(_agent_id: str) -> dict[str, object]:
+        assert without_workerbee
+        return {"state": "missing", "pane_id": "%1"}
 
     async def available(*_args: object, **_kwargs: object) -> bool:
         return True
@@ -5095,6 +5139,7 @@ async def test_tui_managed_resume_retries_lease_on_exact_dedicated_server(
         window_id="@9",
     )
     app.fetch_tmux_runtime_mapping = fetch  # type: ignore[method-assign]
+    app.fetch_tmux_runtime_mapping_for_stop = fetch_authoritative  # type: ignore[method-assign]
     app.ensure_codex_resume_session_available = available  # type: ignore[method-assign]
     app.save_settings = lambda: None  # type: ignore[method-assign]
     monkeypatch.setattr("agent_pbx.tui.CODEX_RESTART_LAUNCH_ATTEMPTS", 2)
@@ -5138,6 +5183,7 @@ async def test_tui_managed_resume_retries_lease_on_exact_dedicated_server(
         assert await app.resume_tmux_codex_in_managed_runtime(
             "agent-a",
             model_preset=codex_model_preset_for("terra-max"),
+            without_workerbee=without_workerbee,
         ) is True
 
     assert len(launch_calls) == 2
@@ -5150,14 +5196,20 @@ async def test_tui_managed_resume_retries_lease_on_exact_dedicated_server(
     launch_env = launch_calls[-1]["env"]
     assert isinstance(launch_env, dict)
     assert str(launch_env["PATH"]).split(os.pathsep)[0] == str(tmp_path)
-    assert respawn_calls[-1]["command"][0] == str(codex_binary)
-    assert "session-a" in shlex.join(respawn_calls[-1]["command"])
-    assert 'model="gpt-5.6-terra"' in shlex.join(respawn_calls[-1]["command"])
-    assert 'model_reasoning_effort="max"' in shlex.join(respawn_calls[-1]["command"])
-    assert "mcp_servers.workerbee=" in shlex.join(respawn_calls[-1]["command"])
-    assert "workerbee_v1_manifest_deploy_local" in str(
-        respawn_calls[-1]["command"]
-    )
+    argv = respawn_calls[-1]["command"]
+    assert argv[0] == str(codex_binary)
+    command = shlex.join(argv)
+    assert "session-a" in command
+    assert 'model="gpt-5.6-terra"' in command
+    assert 'model_reasoning_effort="max"' in command
+    if without_workerbee:
+        assert "mcp_servers.workerbee.enabled=false" in command
+        assert "mcp_servers.workerbee=" not in command
+        assert "workerbee_v1_manifest_deploy_local" not in command
+        assert launch_env["AGENT_PBX_WORKERBEE_BACKEND"] == ""
+    else:
+        assert "mcp_servers.workerbee=" in command
+        assert "workerbee_v1_manifest_deploy_local" in command
     assert "workerbee_v1_manifest_deploy_remote_k1s" not in str(
         respawn_calls[-1]["command"]
     )
@@ -16018,6 +16070,9 @@ async def test_tui_reverts_one_task_elevation_only_at_verified_boundary() -> Non
         },
     }
 
+    await app.reconcile_model_elevation("operator-5", {**unverified, "evidence": None})
+    assert revert_requests == []
+    assert transitions == []
     await app.reconcile_model_elevation("operator-5", unverified)
     assert restarts == []
     await app.reconcile_model_elevation("operator-5", verified)

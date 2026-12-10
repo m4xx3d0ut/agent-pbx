@@ -1,7 +1,7 @@
 # Troubleshooting and Recovery
 
-> **Applies to:** Agent PBX 2.3.x and later
-> **Last reviewed:** 2026-11-17
+> **Applies to:** Agent PBX 2.8.x
+> **Last reviewed:** 2026-12-10
 
 Start with read-only posture and preserve runtime evidence:
 
@@ -107,6 +107,15 @@ target exceeds the effective `pinned`, same-repository, allowed-root, or
 administrator ceiling. Do not bypass that decision by sending an appliance
 path: the gateway intentionally maps only verified host Git roots into the
 selected runtime.
+
+## Reboot or power interruption
+
+Verify persistent storage, the daemon version and authentication, and daemon
+adoption of the managed tmux socket. Read the selected agent's current mapping
+before a restart. If its provider is unavailable and the recorded mapping is
+missing or foreign, use `/resume without workerbee` and confirm the retained
+thread. Restore the provider separately before `/workerbee rebind`. See the
+[workstation runbook](Workstation-Boot-and-Recovery.md) for the full sequence.
 
 ## Migration rollback
 

@@ -1,7 +1,7 @@
 # Packaging, Releases, and Upgrades
 
-> **Applies to:** Agent PBX 2.3.x
-> **Last reviewed:** 2026-10-10
+> **Applies to:** Agent PBX 2.8.x
+> **Last reviewed:** 2026-12-10
 
 Agent PBX publishes a Python wheel and source distribution through PyPI Trusted
 Publishing. GitHub Releases carry the checksummed Linux wheelhouse, installer,
@@ -57,6 +57,12 @@ Starred Agents, root Operators, active forks, session mappings, and rollback
 evidence are preserved by the migration contract. Backup retention is a policy,
 not an automatic deletion grant: preview and explicitly confirm pruning after
 the reviewed retention period.
+
+If the daemon and tmux are supervised, keep the selected service manager in
+charge and preserve the managed socket during a daemon-only restart. Windows
+and panes survive only while the tmux server stays running. The public
+[workstation service templates](Workstation-Boot-and-Recovery.md) describe
+ordering and socket setup.
 
 ## Documentation and wiki release
 

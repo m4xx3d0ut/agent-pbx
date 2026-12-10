@@ -246,6 +246,39 @@ def test_tmux_list_and_capture_use_expected_commands(monkeypatch) -> None:
     assert calls[1] == ["tmux", "capture-pane", "-p", "-J", "-S", "-25", "-t", "%1"]
 
 
+@pytest.mark.parametrize(
+    ("sessions_status", "sessions_stdout", "sessions_stderr", "empty"),
+    [
+        (0, "", "", True),
+        (1, "", "no server running on /run/test.sock\n", False),
+        (0, "$0\n", "", False),
+    ],
+)
+def test_tmux_no_current_target_requires_confirmed_empty_server(
+    monkeypatch, sessions_status, sessions_stdout, sessions_stderr, empty
+) -> None:
+    prefix = ["tmux", "-S", "/run/test.sock"]
+    calls = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[3] == "list-panes":
+            raise subprocess.CalledProcessError(1, args, stderr="no current target\n")
+        return subprocess.CompletedProcess(args, sessions_status, sessions_stdout, sessions_stderr)
+
+    monkeypatch.setattr(tmux.subprocess, "run", fake_run)
+
+    if empty:
+        assert tmux.list_panes(socket_path="/run/test.sock") == []
+    else:
+        with pytest.raises(subprocess.CalledProcessError, match="list-panes"):
+            tmux.list_panes(socket_path="/run/test.sock")
+    assert calls == [
+        [*prefix, "list-panes", "-a", "-F", tmux.TMUX_PANE_FORMAT],
+        [*prefix, "list-sessions", "-F", "#{session_id}"],
+    ]
+
+
 def test_tmux_capture_zero_lines_uses_visible_pane(monkeypatch) -> None:
     calls: list[list[str]] = []
 
