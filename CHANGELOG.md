@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## v2.8.0rc1 - 2026-12-10
+
+### Delivery and runtime
+
+- Preserve exact caller and operator delivery attempts across retry,
+  withdrawal, thread removal, and acknowledgment.
+- Keep campaigns visible while delivery is unresolved and expose durable
+  receipts and separately attributed acknowledgments.
+- Add opt-in, owner-reviewed scopes for direct messages across callers and
+  operators, with bounded approval lifetimes and a dedicated review alert.
+- Isolate tmux paste buffers across concurrent deliveries. Keep managed
+  agent launch and same-thread recovery tied to current runtime evidence.
+
 ### Added
 
 - Add Cosmec Crisp and nine optional theme presets while preserving existing
