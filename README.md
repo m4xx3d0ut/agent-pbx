@@ -1724,7 +1724,7 @@ Choose one in `Settings -> Theme`, use `/theme <selector>`, or set
 | Solarized Light | Light | `solarized-light` |
 | Solarized Dark | Dark | `solarized-dark` |
 
-![Nine additional Agent PBX theme presets](docs/assets/theme-pack.png)
+![Nine additional Agent PBX theme presets](https://raw.githubusercontent.com/m4xx3d0ut/agent-pbx/b60b3efeca3aedf28418fe1d249e4a42ceeb5731/docs/assets/theme-pack.png)
 
 ```bash
 AGENT_PBX_TUI_THEME=catppuccin-mocha agent-pbx tui
