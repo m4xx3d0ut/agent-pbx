@@ -133,6 +133,7 @@ REVIEWED_BUTTON_ROUTES = (
     ButtonRouteDescriptor('workerbee-switch-debug', 'workerbee'),
     ButtonRouteDescriptor('workerbee-switch-oss', 'workerbee'),
     ButtonRouteDescriptor('workerbee-switch-rollback', 'workerbee'),
+    ButtonRouteDescriptor('workerbee-rebind', 'workerbee'),
     ButtonRouteDescriptor('workerbee-workspace', 'workerbee'),
 )
 
@@ -297,6 +298,9 @@ async def route_button_pressed(app: Any, button_id: str) -> bool:
         return True
     if button_id == "workerbee-switch-debug":
         await app.preview_workerbee_switch("platform_debug")
+        return True
+    if button_id == "workerbee-rebind":
+        await app.preview_workerbee_rebind()
         return True
     if button_id == "workerbee-switch-rollback":
         await app.preview_workerbee_switch_rollback()

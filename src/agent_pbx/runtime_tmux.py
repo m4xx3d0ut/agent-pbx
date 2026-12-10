@@ -719,11 +719,11 @@ def tmux_client_attach_command(
     # selecting a pane before a session-only attach does not change the
     # session's current window, so the new client can otherwise display an
     # unrelated Agent or Operator.
+    prefix = (runtime_mapping_tmux_binary(mapping), "-S", socket_path, "-u")
+    if read_only:
+        return (*prefix, "attach-session", "-r", "-t", target)
     command = [
-        runtime_mapping_tmux_binary(mapping),
-        "-S",
-        socket_path,
-        "-u",
+        *prefix,
         "set-window-option",
         "-t",
         target,
@@ -732,8 +732,6 @@ def tmux_client_attach_command(
         ";",
         "attach-session",
     ]
-    if read_only:
-        command.append("-r")
     command.extend(("-t", target))
     return tuple(command)
 

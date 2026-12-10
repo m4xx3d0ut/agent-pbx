@@ -186,12 +186,12 @@ class PbxCommandPalette(CommandPalette):
         self._action_cursor_down()
 
     @on(OptionList.OptionSelected)
-    def _select_command(self, event: OptionList.OptionSelected) -> None:
+    def _record_selected_command(self, event: OptionList.OptionSelected) -> None:
         hit = getattr(event.option, "hit", None)
         command = getattr(hit, "text", None)
         if self._pbx_history.record(command) and self._pbx_on_record is not None:
             self._pbx_on_record()
-        super()._select_command(event)
+        # Textual also dispatches the inherited command selection handler.
 
 
 class PaletteHistoryScreen(ModalScreen[None]):

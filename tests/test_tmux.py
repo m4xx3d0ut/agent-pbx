@@ -3,6 +3,7 @@ from __future__ import annotations
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -17,6 +18,73 @@ def isolate_tmux_binary_override(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep host-managed tmux selection out of command-construction tests."""
 
     monkeypatch.delenv("AGENT_PBX_TMUX_BIN", raising=False)
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("%7 123 2 1 1 0", tmux.TmuxPaneFrame(123, 2, 1, ("output", "› "))),
+        ("%8 123 2 1 1 0", None),
+        ("%7 123 2 1 0 0", None),
+        ("%7 123 2 1 1 1", None),
+    ],
+)
+def test_capture_pane_frame_checks_exact_live_cursor(monkeypatch, header, expected):
+    def run(args, **kwargs):
+        assert args[:3] == ["/trusted/tmux", "-S", "/trusted/socket"]
+        assert args[3:7] == ["display-message", "-p", "-t", "%7"]
+        assert args[-6:] == [";", "capture-pane", "-p", "-e", "-t", "%7"]
+        assert kwargs["timeout"] == 2
+        return subprocess.CompletedProcess(args, 0, f"{header}\noutput\n› \n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert tmux.capture_pane_frame(
+        "%7", tmux_bin="/trusted/tmux", socket_path="/trusted/socket"
+    ) == expected
+
+
+@pytest.mark.parametrize("submit_fails", [False, True])
+def test_managed_submit_addresses_the_pane_without_send_keys(monkeypatch, submit_fails):
+    monkeypatch.setattr(tmux, "exit_pane_mode", lambda *_args, **_kw: False)
+    calls, stages, buffers = [], [], {}
+
+    def run(args, **kwargs):
+        assert args[:3] == ["/trusted/tmux", "-S", "/trusted/socket"]
+        verb = args[3]
+        calls.append((verb, args[4:]))
+        if verb == "load-buffer":
+            buffers[args[5]] = kwargs["input"]
+        if verb == "paste-buffer" and "-p" not in args and submit_fails:
+            raise subprocess.CalledProcessError(1, args, stderr="can't find pane: %7")
+        return subprocess.CompletedProcess(args, 0, "%7 0 0 0\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    def send():
+        return tmux.send_text(
+            "%7", "harmless fixture", tmux_bin="/trusted/tmux",
+            socket_path="/trusted/socket", submit_delay_seconds=0,
+            on_delivery_stage=stages.append,
+        )
+
+    if submit_fails:
+        with pytest.raises(tmux.TmuxDeliveryError) as failure:
+            send()
+        assert (failure.value.stage, failure.value.diagnostic, failure.value.exit_code) == (
+            "submit_started", "pane_missing", 1,
+        )
+    else:
+        assert send() is False
+    pastes = [args for verb, args in calls if verb == "paste-buffer"]
+    assert {verb for verb, _ in calls} == {"display-message", "load-buffer", "paste-buffer"} | (
+        {"delete-buffer"} if submit_fails else set()
+    )
+    assert [buffers[args[args.index("-b") + 1]] for args in pastes] == ["harmless fixture", "\n"]
+    assert ["-p" in args for args in pastes] == [True, False]
+    assert all(args[-2:] == ["-t", "%7"] for args in pastes)
+    assert stages == ["paste_started", "paste_accepted", "submit_started"] + (
+        [] if submit_fails else ["submit_sent"]
+    )
 
 
 def test_tmux_parse_pane_line() -> None:
@@ -479,6 +547,45 @@ def test_tmux_respawn_pane_rejects_invalid_environment_key(monkeypatch) -> None:
         raise AssertionError("invalid tmux environment key was accepted")
 
 
+def test_tmux_respawn_passes_literal_codex_arguments(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        tmux.subprocess, "run",
+        lambda argv, **kwargs: calls.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""),
+    )
+    argv = ["/opt/Agent Tools/codex", "resume", "-c", 'mcp_servers.agent-pbx={enabled_tools=["pbx_scope_read"]}', "thread-1"]
+    tmux.respawn_pane("%42", command=argv, tmux_bin="/opt/tmux", socket_path="/run/user/1000/managed")
+    assert calls == [[
+        "/opt/tmux", "-S", "/run/user/1000/managed",
+        "respawn-pane", "-k", "-t", "%42", "--", *argv,
+    ]]
+
+
+@pytest.mark.parametrize("arguments", [
+    ["/opt/Agent Tools/codex", "resume", "-c", 'model="example value"', "thread-1"],
+    ["printf '%s\\n' 'retained shell command'; exit 7"],
+])
+def test_tmux_saved_launch_decodes_arguments_and_preserves_shell_command(monkeypatch, arguments):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if "display-message" in argv:
+            output = shlex.join(arguments)
+        else:
+            assert argv == [
+                "tmux", "-S", "/run/user/1000/managed",
+                "show-options", "-A", "-v", "-t", "%42", "default-shell",
+            ]
+            output = "/bin/zsh"
+        return subprocess.CompletedProcess(argv, 0, output + "\n", "")
+
+    monkeypatch.setattr(tmux.subprocess, "run", run)
+    expected = arguments if len(arguments) > 1 else ["/bin/zsh", "-c", arguments[0]]
+    assert tmux.pane_start_argv("%42", socket_path="/run/user/1000/managed") == expected
+    assert len(calls) == (1 if len(arguments) > 1 else 2)
+
+
 def test_tmux_pane_is_live_checks_remain_on_exit_state(monkeypatch) -> None:
     outputs = iter(["0\n", "1\n"])
 
@@ -542,7 +649,7 @@ def test_tmux_retains_failed_respawn_for_same_pane_rollback() -> None:
     wrapper = Path(socket_dir.name) / "tmux-transaction"
     wrapper.write_text(
         "#!/bin/sh\n"
-        f"exec {shlex.quote(tmux_executable)} -S {shlex.quote(str(socket_path))} \"$@\"\n",
+        f"exec {shlex.quote(tmux_executable)} -f /dev/null -S {shlex.quote(str(socket_path))} \"$@\"\n",
         encoding="utf-8",
     )
     wrapper.chmod(0o700)
@@ -570,9 +677,17 @@ def test_tmux_retains_failed_respawn_for_same_pane_rollback() -> None:
 
         assert tmux.pane_remain_on_exit(pane_id, tmux_bin=tmux_bin) is False
         tmux.set_pane_remain_on_exit(pane_id, True, tmux_bin=tmux_bin)
+        rollback = tmux.pane_start_argv(pane_id, tmux_bin=tmux_bin)
+        assert Path(rollback[0]).is_absolute()
+        assert rollback[1:] == ["-c", "sleep 30"]
+        literal_args = ['space and quote "', "--literal"]
+        program = (
+            f"import sys; assert sys.argv[1:] == {literal_args!r}; "
+            'print("resume failed"); raise SystemExit(7)'
+        )
         tmux.respawn_pane(
             pane_id,
-            command="printf 'resume failed\\n'; exit 7",
+            command=[sys.executable, "-c", program, *literal_args],
             tmux_bin=tmux_bin,
         )
         for _ in range(20):
@@ -597,7 +712,7 @@ def test_tmux_retains_failed_respawn_for_same_pane_rollback() -> None:
             tmux_bin=tmux_bin,
         )
 
-        tmux.respawn_pane(pane_id, command="sleep 30", tmux_bin=tmux_bin)
+        tmux.respawn_pane(pane_id, command=rollback, tmux_bin=tmux_bin)
 
         assert tmux.pane_exists(pane_id, tmux_bin=tmux_bin) is True
         assert tmux.pane_is_live(pane_id, tmux_bin=tmux_bin) is True

@@ -18,3 +18,24 @@ passthrough modifier, initially Shift, sends the corresponding unmodified
 function key to the child terminal. Thus F2 opens Events and Shift+F2 sends F2
 to Codex warnings.
 
+For the opt-in local `AGENT_PBX_TUI_VISIBLE_IDLE_TERMINAL` mode, typing or
+pasting in a focused, ready Latest pane takes input automatically. When
+selecting a different agent or operator, PBX releases the writer after it
+verifies an empty composer in the currently bound pane. If the pane may still
+contain a draft, PBX detaches its viewer and retains the writer lease for
+that exact runtime. Select the original Latest pane to continue the draft.
+The live Codex process holds the draft text.
+
+Only the selected Latest terminal receives keyboard input. A parked pane's
+writer lease protects it from ordinary tmux message delivery while the TUI
+is running. If PBX loses that lease or the runtime changes, Latest opens
+read-only and calls out the paused draft. The `/tmux return to view` palette
+action remains available after you confirm that the composer is clear.
+
+Managed PBX delivery sends the submit character to the exact pane under its
+writer lease. This works with a read-only tmux viewer attached. The delivery
+receipt records paste and submit progress and suppresses replay when either
+step may have taken effect. If a matching interrupted delivery may still be
+in the selected composer, Latest shows an amber notice with the
+`/tmux take input` recovery action.
+

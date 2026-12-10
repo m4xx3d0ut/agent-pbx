@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -45,6 +46,9 @@ from .workerbee_gateway import (
     create_workerbee_gateway_app,
 )
 from .workerbee_access import WorkerBeeAccessPolicyService
+from .workerbee_edge_composition import ManagedEdgeAdapter, ManagedEdgeConfig, ManagedEdgeWorkspaceService
+from .workerbee_project_service import WorkerBeeProjectServices, require_configured_project_scopes
+from .workerbee_projection import reconcile_workerbee_gateway_startup
 from .workerbee_runtime import WorkerBeeRuntimeRegistry
 from .workerbee_workspace import WorkerBeeWorkspaceService
 from .workerbee_policy import (
@@ -100,6 +104,17 @@ from .issues import (
 from .mcp_tools import create_mcp_asgi_app
 from .agent_messaging import configured_messaging
 from .api_routes.agent_messaging import register_messaging_issuer
+from .api_routes.scope_permissions import register_scope_permissions
+from .scope_host import configured_host_operations
+from .scope_loopback import configured_loopback_reads
+from .scope_microk8s import read_horizon
+from .scope_permissions import (
+    READS as HORIZON_SCOPE_READS,
+    TARGET as HORIZON_SCOPE_TARGET,
+    ScopePermissions,
+    configured_scope_requesters,
+    configured_scope_review_digest,
+)
 from .managed_runtime import ManagedRuntimeService
 from .agent_adoption import AgentPaneAdoptionService
 from .operator import (
@@ -192,6 +207,20 @@ def create_app(
     workerbee_development_adapter: WorkerBeeDevelopmentAdapter | None = None,
 ) -> FastAPI:
     resolved_config = config or ServerConfig()
+    edge_config = resolved_config.workerbee_managed_edge
+    if resolved_config.workerbee_project_scopes and edge_config is None:
+        raise ValueError("WorkerBee project routes require fixed managed peers")
+    if edge_config is not None:
+        if (
+            type(edge_config) is not ManagedEdgeConfig
+            or workerbee_development_adapter is not None
+        ):
+            raise ValueError("invalid managed WorkerBee edge configuration")
+        edge_config.validated()
+    workerbee_state_root = resolved_config.db_path.parent / "workerbee-runtime"
+    require_configured_project_scopes(
+        workerbee_state_root / "projects", resolved_config.workerbee_project_scopes,
+    )
     store = Store(resolved_config.db_path)
     store.init()
     joplin_config = JoplinConfig(
@@ -243,11 +272,46 @@ def create_app(
         )
     )
     messaging = configured_messaging(
-        store,
-        resolved_config.db_path.parent / "agent-messages.sqlite",
+        store, resolved_config.db_path.parent / "agent-messages.sqlite",
         resolved_config.remote_audience,
         allow_codex_queue=not resolved_config.lan_bound,
     )
+    scope_requesters = configured_scope_requesters()
+    scope_review_digest = configured_scope_review_digest()
+    scope_permissions = None
+    if (
+        scope_requesters and scope_review_digest and messaging is not None
+        and resolved_config.token and resolved_config.dynamic_resources_enabled
+        and not resolved_config.lan_bound
+    ):
+        scope_cluster = os.getenv("AGENT_PBX_MICROK8S_SCOPE_CA_SHA256", "")
+        loopback = configured_loopback_reads()
+        commands = configured_host_operations()
+        if (
+            loopback.keys() & (HORIZON_SCOPE_READS.keys() | commands.keys())
+            or commands.keys() & HORIZON_SCOPE_READS.keys()
+        ):
+            raise ValueError("Host scope providers must have distinct operation names")
+        operations = {name: read.scope() for name, read in loopback.items()}
+        operations.update({name: command.scope() for name, command in commands.items()})
+        if re.fullmatch(r"[0-9a-f]{64}", scope_cluster):
+            operations.update({
+                name: {"target": HORIZON_SCOPE_TARGET, "cluster_identity": scope_cluster}
+                for name in HORIZON_SCOPE_READS
+            })
+
+        def read_scoped_operation(operation):
+            if operation in loopback:
+                return loopback[operation].read()
+            return read_horizon(operation, cluster_identity=scope_cluster)
+
+        scope_permissions = ScopePermissions(
+            store, resolved_config.db_path.parent / "scope-permissions.sqlite",
+            scope_requesters, read_scoped_operation,
+            cluster_identity=scope_cluster,
+            operations=operations,
+            host_commands=commands,
+        )
     mcp_asgi_app, mcp_server = create_mcp_asgi_app(
         store,
         resolved_config,
@@ -255,30 +319,39 @@ def create_app(
         pull_requests=pull_requests,
         issues=issues,
         messaging=messaging,
+        scope_permissions=scope_permissions,
     )
-    workerbee_state_root = resolved_config.db_path.parent / "workerbee-runtime"
     workerbee = WorkerBeeStatusService(
         workerbee_bin=resolved_config.workerbee_bin,
         timeout_seconds=resolved_config.workerbee_timeout_seconds,
         cache_seconds=resolved_config.workerbee_cache_seconds,
     )
     workerbee_runtime = WorkerBeeRuntimeRegistry.for_daemon(workerbee_state_root)
-    workerbee_workspaces = WorkerBeeWorkspaceService(
-        workerbee_state_root / "workspaces",
-        helper_bin=resolved_config.workerbee_trusted_direct_helper_bin,
-        trusted_direct_receipt_root=(
-            resolved_config.workerbee_trusted_direct_receipt_root
-        ),
-        trusted_direct_runtime_prefix=(
-            resolved_config.workerbee_trusted_direct_runtime_prefix
-        ),
-        trusted_direct_approved_roots=(
-            resolved_config.workerbee_trusted_direct_approved_roots
-        ),
-        trusted_direct_administrator_ceiling=(
-            resolved_config.workerbee_trusted_direct_administrator_ceiling
-        ),
+    workerbee_edge = (
+        ManagedEdgeAdapter(edge_config, workerbee_runtime.selected)
+        if edge_config is not None and edge_config.manage_default else None
     )
+    if workerbee_edge is not None:
+        workerbee_workspaces = ManagedEdgeWorkspaceService(
+            workerbee_state_root / "workspaces", edge=workerbee_edge,
+        )
+    else:
+        workerbee_workspaces = WorkerBeeWorkspaceService(
+            workerbee_state_root / "workspaces",
+            helper_bin=resolved_config.workerbee_trusted_direct_helper_bin,
+            trusted_direct_receipt_root=(
+                resolved_config.workerbee_trusted_direct_receipt_root
+            ),
+            trusted_direct_runtime_prefix=(
+                resolved_config.workerbee_trusted_direct_runtime_prefix
+            ),
+            trusted_direct_approved_roots=(
+                resolved_config.workerbee_trusted_direct_approved_roots
+            ),
+            trusted_direct_administrator_ceiling=(
+                resolved_config.workerbee_trusted_direct_administrator_ceiling
+            ),
+        )
     workerbee_workspace_policy = WorkerBeeWorkspacePolicyService(store)
     workerbee_snapshot_policy = WorkerBeeSnapshotPolicyService(store)
     workerbee_access_environ = dict(os.environ)
@@ -292,6 +365,7 @@ def create_app(
     workerbee_access_policy = WorkerBeeAccessPolicyService(
         store,
         environ=workerbee_access_environ,
+        allow_caller_admissions=not resolved_config.lan_bound and bool(resolved_config.token),
     )
     workerbee_controlled_runs = WorkerBeeControlledRunService(
         store,
@@ -301,6 +375,7 @@ def create_app(
         store,
         workerbee_controlled_runs,
         workerbee_runtime,
+        **({"tool_caller": workerbee_edge.unsupported_tool} if workerbee_edge else {}),
     )
     operator_authority = OperatorAuthorityService(
         store,
@@ -310,14 +385,27 @@ def create_app(
 
     workerbee_binding_projection = WorkerBeeBindingProjectionService(store)
 
-    workerbee_gateway = WorkerBeeGatewayService(
-        workerbee_state_root / "gateway",
-        workerbee_runtime,
-        workerbee_workspaces,
+    gateway_defaults = dict(
         binding_refreshed=workerbee_binding_projection.record_workspace_refresh,
         binding_validated=workerbee_binding_projection.record_binding_validation,
         workspace_policy=workerbee_workspace_policy,
         snapshot_policy=workerbee_snapshot_policy,
+    )
+    workerbee_projects = (
+        WorkerBeeProjectServices(
+            workerbee_state_root / "projects", resolved_config.workerbee_project_scopes, edge_config,
+            store=store, default_workspaces=workerbee_workspaces, gateway_defaults=gateway_defaults,
+        )
+        if resolved_config.workerbee_project_scopes else None
+    )
+    workerbee_gateway = WorkerBeeGatewayService(
+        workerbee_state_root / "gateway",
+        workerbee_runtime,
+        workerbee_workspaces,
+        binding_scope=workerbee_projects.require_default_binding if workerbee_projects else None,
+        target_scope=workerbee_projects.require_default_source if workerbee_projects else None,
+        argument_scope=workerbee_projects.require_default_arguments if workerbee_projects else None,
+        **gateway_defaults,
     )
     workerbee_gateway_app = create_workerbee_gateway_app(workerbee_gateway)
 
@@ -326,6 +414,7 @@ def create_app(
         cache_invalidator=workerbee.clear_cache,
         impact_provider=lambda: workerbee_gateway.switch_impact(workerbee_controlled_runs.impact()),
         cutover=workerbee_runtime.cutover,
+        adapter=workerbee_edge,
     )
 
     @asynccontextmanager
@@ -336,12 +425,15 @@ def create_app(
             await stack.enter_async_context(workerbee_gateway_app.session_manager.run())
             if workerbee_switcher.admission_open:
                 await asyncio.to_thread(app.state.workerbee_application.reconcile_gateway_startup)
+            if workerbee_projects is not None:
+                for scoped in workerbee_projects.by_id.values():
+                    await asyncio.to_thread(scoped.switch.start, scoped.scope.initial_backend)
+                    stack.callback(scoped.cutover.stop)
+                    await stack.enter_async_context(scoped.transport.session_manager.run())
+                    if scoped.cutover.posture()["admission"] == "open":
+                        await asyncio.to_thread(reconcile_workerbee_gateway_startup, store, scoped.gateway)
             smoke_task: asyncio.Task[None] | None = None
             joplin_sync_task: asyncio.Task[None] | None = None
-            messaging_task = (
-                asyncio.create_task(messaging.run(), name="agent-pbx-messaging")
-                if messaging is not None else None
-            )
             if resolved_config.debug_smoke:
                 smoke_config = DebugSmokeConfig(
                     duration_seconds=resolved_config.debug_smoke_duration_seconds,
@@ -365,13 +457,14 @@ def create_app(
             await app.state.codex_event_bridge.start()
             if workerbee_switcher.admission_open:
                 await app.state.workerbee_controlled_run_executor.start()
+            message_task = asyncio.create_task(messaging.run()) if messaging is not None else None
             try:
                 yield
             finally:
-                if messaging_task is not None:
-                    messaging_task.cancel()
+                if message_task is not None:
+                    message_task.cancel()
                     with suppress(asyncio.CancelledError):
-                        await messaging_task
+                        await message_task
                 await app.state.workerbee_controlled_run_executor.stop()
                 await app.state.codex_event_bridge.stop()
                 with suppress(Exception):
@@ -398,8 +491,11 @@ def create_app(
     )
     app.state.config = resolved_config
     app.state.store = store
+
     if messaging is not None:
         register_messaging_issuer(app, messaging)
+    if scope_permissions is not None:
+        register_scope_permissions(app, scope_permissions, scope_review_digest)
     app.state.evidence_exports = EvidenceExportService(
         store,
         root=(
@@ -437,6 +533,7 @@ def create_app(
     app.state.joplin = joplin
     app.state.workerbee = workerbee
     app.state.workerbee_runtime = workerbee_runtime
+    app.state.workerbee_projects = workerbee_projects
     app.state.workerbee_workspaces = workerbee_workspaces
     app.state.workerbee_workspace_policy = workerbee_workspace_policy
     app.state.workerbee_snapshot_policy = workerbee_snapshot_policy
@@ -456,10 +553,8 @@ def create_app(
         access_policy=lambda: app.state.workerbee_access_policy,
         gateway=lambda: app.state.workerbee_gateway,
         switcher=lambda: app.state.workerbee_switcher,
-        call_mcp_tool=lambda endpoint, tool, arguments: call_workerbee_mcp_tool(
-            endpoint,
-            tool,
-            arguments,
+        call_mcp_tool=workerbee_edge.unsupported_tool if workerbee_edge else (
+            lambda endpoint, tool, arguments: call_workerbee_mcp_tool(endpoint, tool, arguments)
         ),
     )
     app.state.pull_requests = pull_requests
@@ -494,6 +589,8 @@ def create_app(
         dynamic_resources=app.state.dynamic_resources,
         codex_runtime=app.state.codex_runtime,
     )
+    if messaging is not None:
+        messaging.delivery = app.state.operator_service.idle_target_delivery
     app.state.operator_broker_service = OperatorBrokerService(store)
     app.state.protected_provider_diagnostics = ProtectedProviderDiagnosticService(
         store
@@ -516,6 +613,9 @@ def create_app(
         app.add_middleware(DebugRequestLogMiddleware)
     app.mount("/mcp", mcp_asgi_app)
     app.mount("/workerbee-mcp", workerbee_gateway_app.app)
+    if workerbee_projects is not None:
+        for scoped in workerbee_projects.by_id.values():
+            app.mount(scoped.gateway_prefix, scoped.transport.app)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, object]:
@@ -556,8 +656,8 @@ def create_app(
     register_workerbee_routes(
         app,
         workerbee_application=app.state.workerbee_application,
-        call_workerbee_mcp_tool=lambda *args, **kwargs: call_workerbee_mcp_tool(
-            *args, **kwargs
+        call_workerbee_mcp_tool=workerbee_edge.unsupported_tool if workerbee_edge else (
+            lambda *args, **kwargs: call_workerbee_mcp_tool(*args, **kwargs)
         ),
     )
 

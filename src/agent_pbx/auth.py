@@ -7,6 +7,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .security import constant_time_equal
+from .agent_messaging import TOKEN_KIND as MESSAGING_TOKEN_KIND
 from .store import Store, TokenRecord
 
 
@@ -145,10 +146,10 @@ def authenticate_request(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="invalid bearer token",
         )
-    if record.kind == "managed-agent-messaging":
+    if record.kind == MESSAGING_TOKEN_KIND:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="managed Agent credentials are limited to the MCP messaging surface",
+            detail="managed Agent credential is scoped to the Agent PBX MCP",
         )
     if record.audience and record.audience != config.remote_audience:
         raise HTTPException(

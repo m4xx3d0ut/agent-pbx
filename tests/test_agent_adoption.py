@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 
 import pytest
 
@@ -19,7 +20,7 @@ from agent_pbx.store import Store
 
 def tmux(socket_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["tmux", "-S", str(socket_path), *args],
+        ["tmux", "-f", "/dev/null", "-S", str(socket_path), *args],
         capture_output=True,
         text=True,
     )
@@ -32,6 +33,7 @@ def test_agent_pane_adoption_moves_and_restores_live_pane(
 ) -> None:
     socket_dir = tempfile.TemporaryDirectory(prefix="apbx-adopt-", dir="/tmp")
     socket_path = Path(socket_dir.name) / "tmux.sock"
+    sleep = shutil.which("sleep") or "sleep"
     source = tmux(
         socket_path,
         "new-session",
@@ -40,10 +42,14 @@ def test_agent_pane_adoption_moves_and_restores_live_pane(
         "workspace",
         "-n",
         "mixed",
-        "sleep 300",
+        "-c", str(tmp_path),
+        sleep, "300",
     )
     assert source.returncode == 0, source.stderr
-    assert tmux(socket_path, "split-window", "-d", "-t", "workspace:mixed", "sleep 300").returncode == 0
+    assert tmux(
+        socket_path, "split-window", "-d", "-t", "workspace:mixed",
+        "-c", str(tmp_path), sleep, "300",
+    ).returncode == 0
     panes = tmux(
         socket_path,
         "list-panes",
@@ -54,6 +60,16 @@ def test_agent_pane_adoption_moves_and_restores_live_pane(
     ).stdout.splitlines()
     anchor_id = panes[0].split("\t")[0]
     pane_id, pane_pid, source_layout = panes[1].split("\t")
+    # tmux can report the pane before its child has entered the launch cwd.
+    deadline = time.monotonic() + 5
+    while True:
+        current_path = tmux(
+            socket_path, "display-message", "-p", "-t", pane_id, "#{pane_current_path}",
+        ).stdout.strip()
+        if current_path and Path(current_path).resolve() == tmp_path.resolve():
+            break
+        assert time.monotonic() < deadline, current_path
+        time.sleep(0.02)
     monkeypatch.setenv("TMUX", f"{socket_path},123,0")
 
     store = Store(tmp_path / "pbx.sqlite")

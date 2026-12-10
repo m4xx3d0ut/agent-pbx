@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +26,29 @@ from agent_pbx.terminal_delivery import (
     IdleTargetDeliveryResult,
     IdleTargetDeliveryService,
     classify_codex_terminal_capture,
+    codex_composer_is_empty,
 )
-from agent_pbx.tmux import TmuxPane
+from agent_pbx.tmux import TmuxPane, TmuxPaneFrame
+
+
+@pytest.mark.parametrize(
+    ("lines", "cursor_x", "cursor_y", "empty"),
+    [
+        (("previous output", "› ", "", "GPT-5.4 · cwd · scope"), 2, 1, True),
+        (("› \x1b[90mAsk Codex to do anything\x1b[0m",), 2, 0, True),
+        (("› Ask Codex to do anything",), 2, 0, False),
+        (("› ", "continuation still present", "", "GPT-5.4 · cwd · scope"), 2, 0, False),
+        (("› ", "", "unrecognized current footer"), 2, 0, False),
+        (("› ", "", "gpt-5.4 · draft", "", "gpt-5.4 · status"), 2, 0, False),
+        (("› ", "Working 12s"), 2, 1, False),
+        (("› unsubmitted",), 2, 0, False),
+        (("› ",), 0, 0, False),
+    ],
+)
+def test_custody_empty_composer_requires_a_live_cursor_and_clean_input(
+    lines, cursor_x, cursor_y, empty
+):
+    assert codex_composer_is_empty(TmuxPaneFrame(123, cursor_x, cursor_y, lines)) is empty
 
 
 def _register_target(
@@ -986,6 +1008,42 @@ def test_runtime_thinking_rejects_bottom_placeholder(
     )
     assert result.outcome == IdleTargetDeliveryOutcome.TARGET_NOT_READY
     assert result.reason_code == "runtime_state_not_ready"
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_message_paste_progress_survives_failure_and_cannot_replay(tmp_path, monkeypatch, crash):
+    store = Store(tmp_path / "pbx.sqlite")
+    store.init()
+    _register_target(store)
+    _register_mapping(store)
+    _patch_ready_terminal(monkeypatch)
+    service = _service(store)
+    request = replace(_request(), source="agent_message")
+    attempts = []
+
+    def interrupted(*args, on_delivery_stage, **kwargs):
+        attempts.append(args[0])
+        on_delivery_stage("paste_started")
+        on_delivery_stage("paste_accepted")
+        on_delivery_stage("submit_started")
+        if crash:
+            raise SystemExit(1)
+        raise terminal_delivery.tmux_support.TmuxDeliveryError("submit_started", "pane_missing", 1)
+
+    monkeypatch.setattr(terminal_delivery.tmux_support, "send_text", interrupted)
+    if crash:
+        with pytest.raises(SystemExit):
+            service.deliver(request)
+    else:
+        first = service.deliver(request)
+        assert first.tmux_progress["diagnostic"] == "pane_missing"
+
+    result = _service(store).deliver(request)
+    assert result.outcome == IdleTargetDeliveryOutcome.AMBIGUOUS
+    assert result.replayed
+    assert result.tmux_progress["stage"] == "submit_started"
+    assert service.latest_message_interruption(request.entity_id) == result.command_id
+    assert attempts == ["%1"]
 
 
 def test_crash_left_preparing_replays_ambiguous_without_reinjection(

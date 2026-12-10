@@ -9,13 +9,89 @@
 
 ### Changed
 
-- Use F8 to review pending DM scopes first and then visit ordinary alerts
-  from oldest to newest. DM approval still requires an explicit decision.
+- Use F8 to review pending DM scopes, then host scope permissions, then
+  ordinary alerts. Each group is oldest first and decisions use the review
+  screen controls.
 - Show the newest Events first, preserve the view when reviewing older Events,
   and show PBX reporting mode in lifecycle inspection.
 - Use Tab or Shift-Tab to reach clipped Agents and Operators actions. Show a
   compact shortcut guide in narrow terminals.
 - Update the pinned GitHub Actions used for Python setup and PyPI publishing.
+
+## v2.7.0 - 2026-12-03
+
+- Add durable, independently scoped WorkerBee OSS and Platform Debug project
+  routing. Review and drain a route switch, then refresh its session binding
+  against the selected peer.
+- Add opt-in trusted OSS caller admission and local owner-reviewed permission
+  requests. Expose pending requests through the TUI and record approvals,
+  denials, use, and revocation.
+- Retain native drafts across navigation. Fence early typing during tmux
+  attachment, forward supported editor keys, and preserve writer custody,
+  exact message submission, and same-pane restart evidence.
+- Validate managed Codex profiles against current catalog and provider
+  evidence, including first lookup and retained elevation aliases.
+- Preserve the Agent PBX daemon default for unconfigured projects and the
+  disabled default for local host capabilities.
+
+## v2.7.0rc6 - 2026-12-03
+
+- Keep the current Latest attachment when a queued tab-exit task starts after
+  the operator has already returned.
+- Let a passive native viewer attach during a delayed layout and resize when
+  the rectangle is ready. Require measured geometry for a writable terminal.
+- Wait for the isolated tmux pane to reach its launch directory before testing
+  adoption, keeping identity and placement checks intact.
+
+## v2.7.0rc5 - 2026-12-03
+
+- Accept a refreshed observation of the same exact native tmux mapping
+  when switching back to Latest. Reject a changed pane or runtime generation.
+- Retry native layout refresh on timeout and retain an existing nonzero
+  rectangle when painting is delayed.
+
+## v2.7.0rc4 - 2026-12-03
+
+- Add owner-reviewed, opt-in host and loopback operations for admitted managed
+  callers, Operators, and edit forks. Keep requests visible until reviewed and
+  allow access to be approved once, denied, or explicitly retained and revoked.
+- Extend protected WorkerBee project routing with per-project peers, reviewed
+  OSS caller admission, and exact operation recovery. Reject stale workspace
+  bindings before native effects.
+- Preserve native drafts across navigation, fence input during attachment,
+  forward modified editor keys, and keep managed message paste and submit
+  bound to the same pane. Preserve exact restart argv and recovery evidence.
+- Identify the operator broker stage on error and back off transient list
+  failures independently of agent message delivery.
+
+## v2.7.0rc3 - 2026-11-26
+
+### Added
+
+- Add opt-in project routes for WorkerBee OSS and Platform Debug, with pinned
+  mTLS peers, durable route revisions, and project-scoped leases. Owners can
+  enroll projects while preserving the existing daemon default.
+- Add project-scoped Switch and Rebind controls to the TUI. A reviewed switch
+  changes one project and requires a fresh workspace binding and lease. Other
+  projects keep their existing routes and leases.
+- Add managed legacy Debug adoption, profile-filtered native project tools,
+  and owner-configured OSS Session Start and Exec. Trusted Workbench can opt
+  in to the verified OSS catalog for an approved native-direct checkout.
+- Expose capabilities and independently measured project status through the
+  managed gateway.
+
+### Fixed
+
+- Preserve a reviewed TUI preview across routine refreshes. Require a fresh
+  preview after the focused project or route revision changes.
+- Settle confirmed managed OSS exits and reconcile positive peer receipts after
+  a client connection closes. Uncertain effects hold that project for recovery.
+
+### Qualification
+
+- Cover independent OSS and Debug routes, stale lease rejection, rebind,
+  restart recovery, and scoped effects with isolated peers. Deployment requires
+  separately qualified owner connectors and peer configurations.
 
 ## v2.7.0rc2 - 2026-11-19
 

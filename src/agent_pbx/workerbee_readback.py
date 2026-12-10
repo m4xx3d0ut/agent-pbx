@@ -222,7 +222,9 @@ def run_readback(record: Mapping[str, Any], selected: Mapping[str, Any] | None) 
     }
 
 
-def agent_binding_readback(app_state, agent: Mapping[str, Any], selected) -> dict[str, Any]:
+def agent_binding_readback(
+    app_state, agent: Mapping[str, Any], selected, *, gateway=None, project_route=None,
+) -> dict[str, Any]:
     metadata = agent.get("metadata") or {}
     lease_id = metadata.get("workerbee_gateway_lease_id")
     bound = {
@@ -234,12 +236,17 @@ def agent_binding_readback(app_state, agent: Mapping[str, Any], selected) -> dic
     projection_stale = False
     if lease_id:
         try:
-            lease = app_state.workerbee_gateway.load(lease_id)
+            lease = (gateway or app_state.workerbee_gateway).load(lease_id)
         except (OSError, RuntimeError, ValueError):
             state = "lease_missing"
         else:
             if lease.agent_id != agent["agent_id"]:
                 state = "binding_mismatch"
+            elif project_route is not None and (
+                lease.project_id != str(project_route.project_id)
+                or lease.route_revision != project_route.revision
+            ):
+                state = "rebind_required"
             else:
                 bound = {
                     "backend": lease.backend, "generation": lease.backend_generation,

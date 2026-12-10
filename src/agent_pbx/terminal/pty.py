@@ -84,6 +84,13 @@ class PtyProcess:
                 continue
             view = view[written:]
 
+    def write_once(self, data: bytes) -> int:
+        """Offer a bounded input batch once on the nonblocking PTY."""
+
+        if self.master_fd is None:
+            raise RuntimeError("PTY is not started")
+        return os.write(self.master_fd, data)
+
     def read_available(self, *, timeout: float = 0.0, limit: int = 1_048_576) -> bytes:
         if self.master_fd is None:
             return b""

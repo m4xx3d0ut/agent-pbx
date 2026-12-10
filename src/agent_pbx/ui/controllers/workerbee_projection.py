@@ -90,6 +90,10 @@ class WorkerBeeProjectionController(TUIController[Any]):
             else None
         )
         if selected_runtime:
+            if selected_runtime.get("project_id"):
+                lines.append(
+                    f"Project: {selected_runtime['project_id']} · route revision {selected_runtime.get('route_revision', '-')}"
+                )
             observed = selected_runtime.get("observed") or {}
             gate = selected_runtime.get("admission") or {}
             lease = selected_runtime.get("gateway") or {}
@@ -175,6 +179,15 @@ class WorkerBeeProjectionController(TUIController[Any]):
 
         if not status.get("available"):
             lines.extend(["", "Status: unavailable"])
+            return "\n".join(lines)
+
+        if status.get("status_source") == "project_route":
+            lines.extend([
+                "",
+                f"Runtime project: {status.get('project') or '-'}",
+                "Status: bound to the selected backend",
+                "Workload details are available on demand through this project's gateway.",
+            ])
             return "\n".join(lines)
 
         project = str(status.get("project") or "-")

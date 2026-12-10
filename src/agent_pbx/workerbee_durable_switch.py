@@ -11,6 +11,9 @@ from typing import Any
 
 from .workerbee_backend_adapter import WorkerBeeBackendAdapter
 from .workerbee_cutover import WorkerBeeCutover, WorkerBeeCutoverError
+from .workerbee_edge_composition import EDGE_CONFIG_PREFIX, ManagedEdgeAdapter
+from .workerbee_managed_adoption import ADOPTION_KIND, WorkerBeeManagedAdoption
+from .workerbee_managed_edge import RestoreReview
 from .workerbee_runtime_identity import (
     WORKERBEE_BACKENDS,
     WorkerBeeRuntimeSelection,
@@ -61,13 +64,20 @@ class WorkerBeeDurableSwitch:
     ) -> None:
         self.cutover = cutover
         self.adapter = adapter
+        self.edge = adapter if isinstance(adapter, ManagedEdgeAdapter) else None
         self.impact = impact
         self.invalidate = invalidate
         self.clock = clock
         self.preview_ttl = preview_ttl
         self.drain_timeout = drain_timeout
+        self.adoption = WorkerBeeManagedAdoption(
+            cutover, adapter, impact=impact, invalidate=invalidate, clock=clock,
+            approval_ttl=preview_ttl, drain_timeout=drain_timeout,
+        )
 
     def _qualify(self, backend: str) -> dict[str, str]:
+        if self.edge is not None:
+            return asdict(WorkerBeeCutoverQualification(SCHEMA, **self.edge.qualification(backend)))
         descriptors = [item for item in self.adapter.descriptors() if item.backend == backend]
         qualify = getattr(self.adapter, "cutover_qualification", None)
         if len(descriptors) != 1 or descriptors[0].qualification != "verified" or not callable(qualify):
@@ -80,8 +90,17 @@ class WorkerBeeDurableSwitch:
             raise ValueError("Backend qualification does not match the requested backend")
         return asdict(result)
 
-    def _verify(self, expected: dict[str, str], result=None) -> dict[str, Any]:
+    def _verify(
+        self, expected: dict[str, str], result=None, *, generation: int | None = None,
+    ) -> dict[str, Any]:
         backend = expected["backend"]
+        if self.edge is not None:
+            if generation is None:
+                raise ValueError("Managed WorkerBee verification requires an exact generation")
+            after, evidence, _ = self.edge.verify_selection(backend, generation)
+            if asdict(WorkerBeeCutoverQualification(SCHEMA, **evidence)) != expected:
+                raise WorkerBeeCutoverError("WORKERBEE_EDGE_DRIFT", "Managed WorkerBee qualification changed.")
+            return make_runtime_selection(after, reason="verified", clock=self.clock).public_dict()
         if result is None:
             result = self.adapter.verify(
                 backend, expected_platform_debug_posture=(
@@ -124,7 +143,9 @@ class WorkerBeeDurableSwitch:
             assert current is not None
             source = self._qualify(current.backend)
             destination = self._qualify(target)
-            self._verify(source)
+            self._verify(source, generation=current.generation)
+            if self.edge is not None:
+                self._verify(destination, generation=current.generation + int(source != destination))
             if source["runtime_fingerprint"] != current.fingerprint or (
                 ticket.transport_identity
                 and source["transport_identity_sha256"] != ticket.transport_identity
@@ -147,6 +168,7 @@ class WorkerBeeDurableSwitch:
                 "requires_privileged_confirmation": target in {"platform_debug", "user_appliance"},
                 "existing_sessions_pinned": False, "future_sessions_only": True,
                 "generation_guard_required": True, "impact": impact,
+                **({"managed_edge": True} if self.edge is not None else {}),
             }
             self.cutover.preview(transaction_id, controller, record)
         return {**record, "phase": "previewed", "preview_token": token}
@@ -156,6 +178,10 @@ class WorkerBeeDurableSwitch:
         confirm_target: str, confirm_privileged: bool,
     ) -> dict[str, Any]:
         record = self.cutover.journal(transaction_id, controller=controller)
+        if record.get("api_version") == ADOPTION_KIND:
+            raise WorkerBeeCutoverError(
+                "WORKERBEE_SWITCH_NOT_ACTIONABLE", "Maintenance adoption is outside ordinary switch actions",
+            )
         if (
             not secrets.compare_digest(_digest(preview_token), record["preview_token_sha256"])
             or canonical_workerbee_backend(confirm_target) != record["target"]
@@ -173,9 +199,22 @@ class WorkerBeeDurableSwitch:
         if confirm is not True:
             raise ValueError("Rollback requires explicit confirmation")
         record = self.cutover.journal(transaction_id, controller=controller)
+        if record.get("api_version") == ADOPTION_KIND:
+            raise WorkerBeeCutoverError(
+                "WORKERBEE_SWITCH_NOT_ACTIONABLE", "Maintenance adoption is outside ordinary switch actions",
+            )
         if record["phase"] != "verified":
             return self._terminal(record, {"rolled_back", "verified_noop"})
         current = decode_runtime_selection(record["after"])
+        if self.edge is not None:
+            # The edge independently compares the confirmed review against its
+            # owner-held approval and newly observed inventory at dispatch.
+            if record.get("managed_edge") is not True:
+                raise ValueError("Managed WorkerBee restore requires a managed switch receipt")
+            former = decode_runtime_selection(record["source"])
+            review = self.edge.restore_review(current, former)
+            record["managed_restore_review"] = review.model_dump()
+            record["rollback_inventory_sha256"] = self._inventory(self.impact())
         return self._execute(record, current=current, controller=controller, rollback=True)
 
     @staticmethod
@@ -191,6 +230,8 @@ class WorkerBeeDurableSwitch:
         controller: str, rollback: bool,
     ) -> dict[str, Any]:
         transaction_id = record["transaction_id"]
+        if (record.get("managed_edge") is True) != (self.edge is not None):
+            raise ValueError("WorkerBee selection mode differs from the reviewed receipt")
         with self.cutover.controller():
             self.cutover.claim(transaction_id, controller, phase=record["phase"], selection=current)
             phase = "rollback_draining" if rollback else "draining"
@@ -204,6 +245,8 @@ class WorkerBeeDurableSwitch:
                         transaction_id, live["phase"], live["phase"], live,
                         hold="switch_verification_or_recovery_required",
                     )
+                if self.edge is not None and isinstance(exc, WorkerBeeCutoverError):
+                    raise exc from None
                 raise WorkerBeeCutoverError(
                     "WORKERBEE_SWITCH_RECOVERY_REQUIRED", "Switch requires exact readback before reopening",
                 ) from exc
@@ -216,7 +259,7 @@ class WorkerBeeDurableSwitch:
         source = record["target_qualification" if rollback else "source_qualification"]
         destination = record["source_qualification" if rollback else "target_qualification"]
         drained = self.cutover.drain(transaction_id, timeout=self.drain_timeout)
-        source_readback = self._verify(source)
+        source_readback = self._verify(source, generation=current.generation)
         if source_readback["fingerprint"] != current.fingerprint:
             raise ValueError("Source moved before cutover")
         if not drained:
@@ -225,7 +268,9 @@ class WorkerBeeDurableSwitch:
         impact = self.impact()
         if (
             impact.get("active_controlled_runs") or impact.get("mutation_count")
-            or self._inventory(impact) != record["inventory_sha256"]
+            or self._inventory(impact) != record[
+                "rollback_inventory_sha256" if rollback and self.edge is not None else "inventory_sha256"
+            ]
             or (not rollback and (
                 self.clock() >= record["expires_at"]
                 or _digest(self.adapter.preflight(record["target"])) != record["plan_digest"]
@@ -241,13 +286,19 @@ class WorkerBeeDurableSwitch:
         record["effect_generation"] = current.generation
         self.cutover.advance(transaction_id, phase, intent, record)
         if rollback:
-            proved = self._restore(destination)
-        else:
+            if self.edge is not None:
+                proved = self.edge.restore_exact(RestoreReview.model_validate(record["managed_restore_review"]))
+            else:
+                proved = self._restore(destination)
+        elif self.edge is None:
             self.adapter.activate(destination["backend"])
         verifying = "verify_restore" if rollback else "verify_target"
         self.cutover.advance(transaction_id, intent, verifying, record)
-        if not rollback:
-            proved = self._verify(destination)
+        if not rollback or self.edge is not None:
+            verified = self._verify(destination, generation=current.generation + 1)
+            if rollback and verified["fingerprint"] != runtime_fingerprint(proved):
+                raise WorkerBeeCutoverError("WORKERBEE_EDGE_DRIFT", "Former WorkerBee peer readback changed.")
+            proved = verified
         return self._publish(record, verifying, proved, destination, rollback=rollback)
 
     def _restore(self, destination: dict[str, str]) -> dict[str, Any]:
@@ -281,7 +332,7 @@ class WorkerBeeDurableSwitch:
         expected = record["source_qualification" if restored else "target_qualification"]
         published_selection = record["rollback_after" if restored else "after"]
         selected = self.cutover.selected()
-        observed = self._verify(expected)
+        observed = self._verify(expected, generation=published_selection["generation"])
         if (
             selected is None or selected.public_dict() != published_selection
             or selected.fingerprint != observed["fingerprint"]
@@ -295,13 +346,29 @@ class WorkerBeeDurableSwitch:
     def recover_startup(self) -> None:
         posture = self.cutover.posture()
         transaction_id = posture.get("transaction_id")
+        record = self.cutover.journal(transaction_id) if transaction_id is not None else None
+        if record is not None and record.get("api_version") == ADOPTION_KIND:
+            self.adoption.recover_startup(record, posture)
+            return
+        selected = self.cutover.selected()
+        if selected is not None:
+            if selected.config_path.startswith(EDGE_CONFIG_PREFIX) != (self.edge is not None):
+                self.cutover.hold("managed_edge_configuration_mismatch")
+                return
+            if self.edge is not None and self.cutover.publication() is None:
+                try:
+                    observed = self.edge.verify_selection(selected.backend, selected.generation)[0]
+                    if runtime_fingerprint(observed) != selected.fingerprint:
+                        raise ValueError
+                except (ValueError, WorkerBeeCutoverError):
+                    self.cutover.hold("managed_edge_committed_readback_failed")
+                    return
         if posture["admitted"]:
             return
-        if transaction_id is None:
+        if record is None:
             if posture["admission"] == "open":
                 self._verify_last_publication()
             return
-        record = self.cutover.journal(transaction_id)
         phase = record["phase"]
         if posture["admission"] == "recovery_required" and not (
             phase in {"published", "restore_published", "verify_target", "verify_restore"}
@@ -311,8 +378,11 @@ class WorkerBeeDurableSwitch:
         try:
             if phase in {"draining", "rollback_draining"}:
                 rollback = phase == "rollback_draining"
-                verify = self._verify(record["target_qualification" if rollback else "source_qualification"])
                 expected = record["after" if rollback else "source"]
+                verify = self._verify(
+                    record["target_qualification" if rollback else "source_qualification"],
+                    generation=expected["generation"],
+                )
                 if self.cutover.selected() != decode_runtime_selection(expected) or (
                     verify["fingerprint"] != expected["fingerprint"]
                 ):
@@ -326,7 +396,10 @@ class WorkerBeeDurableSwitch:
                 current = decode_runtime_selection(record["after" if rollback else "source"])
                 if self.cutover.selected() != current:
                     raise ValueError("Pre-publication selection changed")
-                self._publish(record, phase, self._verify(expected), expected, rollback=rollback)
+                self._publish(
+                    record, phase, self._verify(expected, generation=current.generation + 1),
+                    expected, rollback=rollback,
+                )
             else:
                 # A crash can occur immediately before or after the adapter call.
                 # Never replay an effect from an intent without an exact outcome.
@@ -344,6 +417,11 @@ class WorkerBeeDurableSwitch:
         try:
             selected = self.cutover.selected()
             record = self.cutover.journal(marker["transaction_id"])
+            if record.get("api_version") == ADOPTION_KIND:
+                if record["phase"] != "adoption_verified":
+                    raise ValueError("Committed maintenance adoption did not finalize")
+                self.adoption.verify_published(record)
+                return
             restored = record["phase"] == "rolled_back"
             expected = record["rollback_after" if restored else "after"]
             qualification = record["source_qualification" if restored else "target_qualification"]
@@ -351,7 +429,7 @@ class WorkerBeeDurableSwitch:
                 selected is None or selected.public_dict() != expected
                 or marker["generation"] != selected.generation
                 or marker["transport_identity_sha256"] != qualification["transport_identity_sha256"]
-                or self._verify(qualification)["fingerprint"] != selected.fingerprint
+                or self._verify(qualification, generation=selected.generation)["fingerprint"] != selected.fingerprint
             ):
                 raise ValueError("Committed WorkerBee generation no longer matches active transport")
         except Exception:

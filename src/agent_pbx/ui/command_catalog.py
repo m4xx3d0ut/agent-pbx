@@ -213,6 +213,7 @@ REVIEWED_COMMAND_TITLES = (
     '/operator purge',
     '/operator ready actions',
     '/operator resources',
+    '/scope permissions',
     '/operator restart',
     '/operator resume',
     '/operator start',
@@ -264,6 +265,7 @@ REVIEWED_COMMAND_TITLES = (
     '/workerbee switch debug',
     '/workerbee switch oss',
     '/workerbee switch rollback',
+    '/workerbee rebind',
     '/workerbee workspace',
     '/working',
     '/workspace launch',
@@ -380,6 +382,15 @@ def iter_system_commands(
         "Toggle the embedded native tmux terminal",
         app.palette_toggle_embedded_terminal,
     )
+    if app.visible_idle_terminal:
+        yield catalog.command(
+            "/tmux take input", "Acquire the exact writer for the visible pane",
+            lambda: app.palette_set_tmux_writer(True),
+        )
+        yield catalog.command(
+            "/tmux return to view", "Release the writer after confirming the native draft is clear",
+            lambda: app.palette_set_tmux_writer(False),
+        )
     yield catalog.command(
         "/tmux scrollback",
         "Enter copy mode for the focused embedded tmux pane",
@@ -488,6 +499,7 @@ def iter_system_commands(
     yield catalog.command("/workerbee switch oss", "Preview switching future sessions to OSS WorkerBee", app.palette_workerbee_switch_oss)
     yield catalog.command("/workerbee switch debug", "Preview switching future sessions to platform-debug WorkerBee", app.palette_workerbee_switch_debug)
     yield catalog.command("/workerbee switch rollback", "Preview rollback of the last verified WorkerBee switch", app.palette_workerbee_switch_rollback)
+    yield catalog.command("/workerbee rebind", "Review rebind and restart for the selected Agent", app.palette_workerbee_rebind)
     yield catalog.command("/campaigns", "Open and refresh operator campaigns", app.palette_campaigns)
     yield catalog.command("/campaign monitor", "Ask the root operator to monitor selected campaign", app.palette_campaign_monitor)
     yield catalog.command("/campaign report", "View the selected campaign report", app.palette_campaign_report)
@@ -626,6 +638,12 @@ def iter_system_commands(
         "Review pending typed dynamic-resource approvals",
         app.palette_operator_resources,
     )
+    if app.scope_permissions_available():
+        yield catalog.command(
+            "/scope permissions",
+            "Review, revise, or revoke scoped host access",
+            app.palette_scope_permissions,
+        )
     yield catalog.command("/operator project spawn", "Launch the oldest pending review project spawn", app.palette_operator_project_spawn)
     yield catalog.command("/operator project spawn inspect", "Inspect the oldest pending review project spawn", app.palette_operator_project_spawn_inspect)
     yield catalog.command("/operator project spawn cancel", "Cancel the oldest pending review project spawn", app.palette_operator_project_spawn_cancel)

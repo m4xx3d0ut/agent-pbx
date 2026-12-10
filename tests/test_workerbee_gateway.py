@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,6 +22,8 @@ from agent_pbx.config import ServerConfig
 from agent_pbx import workerbee_direct_bind as direct_bind
 from agent_pbx.schemas import AgentRegisterRequest
 from agent_pbx.workerbee_application import WorkerBeeBindingProjectionService
+from agent_pbx.workerbee_access import WorkerBeeAccessPolicyService, WORKERBEE_CALLER_ADMISSIONS_ENV
+from agent_pbx.workerbee_edge_composition import ManagedEdgeWorkspaceService
 from agent_pbx.workerbee_gateway import (
     WORKERBEE_GATEWAY_V2_API_VERSION,
     WORKERBEE_MUTATING_TOOLS,
@@ -295,6 +298,155 @@ def test_gateway_lease_is_private_and_scoped_to_binding(tmp_path: Path) -> None:
     with pytest.raises(WorkerBeeGatewayError) as wrong_token:
         gateway.validate(lease.lease_id, "wrong")
     assert wrong_token.value.code == "WORKERBEE_GATEWAY_AUTH_FAILED"
+
+
+def test_exact_caller_admission_enables_native_oss_and_revokes_on_removal(tmp_path: Path) -> None:
+    registry, _, binding, gateway = services(tmp_path)
+    runtime = registry.selected()
+    project_id = uuid4()
+    binding = replace(binding, project="pbx-" + project_id.hex)
+    source = binding.source_root
+    policy_digest = binding.path_domain.workspace_policy_digest
+    root = binding.path_domain.allowed_host_root
+    store = Store(tmp_path / "caller.sqlite")
+    store.init()
+    store.register_agent(AgentRegisterRequest(
+        agent_id="caller", project="fixture", agent_type="caller",
+        metadata={"cwd": source, "workerbee_source_mode": "native-direct"},
+    ))
+    manifest = tmp_path / "caller-admissions.json"
+    manifest.write_text(json.dumps({"version": 1, "callers": {
+        "caller": {"project_id": str(project_id), "project": "fixture", "work_root": source,
+                   "workspace_policy_digest": policy_digest},
+    }}))
+    manifest.chmod(0o600)
+    environ = {
+        WORKERBEE_CALLER_ADMISSIONS_ENV: str(manifest),
+        "AGENT_PBX_WORKERBEE_ACCESS_PROFILE_CEILING": "trusted-workbench",
+    }
+    project = SimpleNamespace(project_id=project_id, revision=1, runtime=runtime,
+                              runtime_project=binding.project)
+    edge = SimpleNamespace(
+        peers={"oss": SimpleNamespace(native_project_tools="full")},
+        config=SimpleNamespace(oss=SimpleNamespace(scoped_oss_effects=False)),
+        project_tools=lambda *_args, **_kwargs: SimpleNamespace(catalog=[
+            SimpleNamespace(name="workerbee_v1_capabilities"),
+            SimpleNamespace(name="workerbee_v1_exec"),
+            SimpleNamespace(name="workerbee_v1_secret_write"),
+        ]),
+    )
+    edge.config.oss.oss_admin_tools = ()
+    workspace = ManagedEdgeWorkspaceService.__new__(ManagedEdgeWorkspaceService)
+    workspace.load = lambda _binding_id: binding
+    workspace.verify_runtime = lambda *_: None
+    workspace.edge = edge
+    gateway.workspace_service = workspace
+    gateway.project_id = project_id
+    gateway.project_route = lambda: project
+    gateway.workspace_policy = SimpleNamespace(
+        get_policy=lambda _agent: {
+            "effective": {"policy": "scoped-workbench", "allowed_roots": [root]},
+            "effective_digest": policy_digest, "constrained": False,
+        },
+        resolve_path_domain=lambda **_kwargs: SimpleNamespace(policy_digest=policy_digest, allowed_host_root=root),
+    )
+    gateway.effect_access = WorkerBeeAccessPolicyService(store, environ=environ)
+    options = dict(agent_id="caller", codex_session_id="thread-1",
+                   profile="local-deploy", workspace_binding_id=binding.binding_id)
+    baseline, _ = gateway.issue(**options)
+    assert "workerbee_v1_exec" not in baseline.allowed_tools
+    gateway.effect_access = WorkerBeeAccessPolicyService(
+        store, environ=environ, allow_caller_admissions=True,
+    )
+    lease, token = gateway.issue(**options)
+    assert lease.caller_admission_sha256
+    assert "workerbee_v1_exec" in gateway.native_allowed_tools(lease, runtime)
+    assert "workerbee_v1_secret_write" not in lease.allowed_tools
+    assert gateway.validate(lease.lease_id, token) == lease
+    manifest.unlink()
+    with pytest.raises(WorkerBeeGatewayError, match="owner-approved OSS admission"):
+        gateway.validate(lease.lease_id, token)
+    assert gateway.load(lease.lease_id).status == "revoked"
+
+
+@pytest.mark.parametrize(
+    ("tag", "accepted"),
+    [
+        ("localhost/workerbee-pbx-scope/build:pilot", False),
+        ("localhost/workerbee-pbx-foreign:pilot", False),
+        (42, False),
+        ("localhost/workerbee-pbx-scope:pilot", True),
+        ("localhost/workerbee-pbx-scope-build:pilot", True),
+        (None, True),
+    ],
+)
+def test_native_oss_build_checks_tag_before_dispatch(tmp_path, monkeypatch, tag, accepted):
+    _, _, binding, gateway = services(tmp_path)
+    profile = WORKERBEE_PROFILE_LOCAL_DEPLOY
+    tool = "workerbee_v1_image_build"
+    lease = SimpleNamespace(
+        lease_id="fixture", agent_id="agent-1", profile=profile, working_subpath=".",
+    )
+    runtime = SimpleNamespace(backend="oss")
+    monkeypatch.setattr(gateway, "current_binding", lambda *_args, **_kwargs: (lease, binding))
+    monkeypatch.setattr(gateway, "native_allowed_tools", lambda *_args: {tool})
+    monkeypatch.setattr(gateway, "_native_scope", lambda *_args, **_kwargs: SimpleNamespace(project="pbx-scope"))
+    checked = []
+    dispatched = []
+    monkeypatch.setattr(gateway, "require_current_workspace", checked.append)
+    gateway.workspace_service = SimpleNamespace(edge=SimpleNamespace(
+        project_tools=lambda *_args, **kwargs: dispatched.append(kwargs["arguments"]),
+    ))
+
+    if not accepted:
+        with pytest.raises(WorkerBeeGatewayError) as error:
+            gateway.native_project_tools(lease, runtime, tool=tool, arguments={"tag": tag})
+        assert error.value.code == "WORKERBEE_EDGE_ARGUMENT_INVALID"
+        assert checked == dispatched == []
+        return
+
+    gateway.native_project_tools(lease, runtime, tool=tool, arguments={"tag": tag})
+    assert checked == [lease]
+    assert dispatched == [{"tag": tag}]
+
+
+def test_native_oss_build_checks_checkout_before_authorizing_dispatch(tmp_path, monkeypatch):
+    registry, workspace, binding, gateway = services(tmp_path)
+    runtime = registry.selected()
+    lease = SimpleNamespace(
+        lease_id="fixture", agent_id="agent-1", profile=WORKERBEE_PROFILE_LOCAL_DEPLOY,
+        working_subpath=".", workspace_binding_id=binding.binding_id, expires_at=None,
+    )
+    tool = "workerbee_v1_image_build"
+    scope = SimpleNamespace(project=binding.project)
+    monkeypatch.setattr(gateway, "current_binding", lambda *_args, **_kwargs: (lease, binding))
+    monkeypatch.setattr(gateway, "native_mode", lambda *_args: "full")
+    monkeypatch.setattr(gateway, "native_allowed_tools", lambda *_args: {tool})
+    monkeypatch.setattr(gateway, "_native_scope", lambda *_args, **_kwargs: scope)
+    monkeypatch.setattr(gateway, "require_current_workspace", lambda *_args: None)
+    monkeypatch.setattr(gateway, "require_scope", lambda *_args: None)
+    monkeypatch.setattr(gateway, "load", lambda *_args: lease)
+    monkeypatch.setattr(gateway, "_validate_current_path_policy", lambda *_args: None)
+    authorized = []
+    dispatched = []
+
+    def forward(_runtime, *, before_dispatch, **kwargs):
+        before_dispatch()
+        dispatched.append(kwargs["arguments"])
+
+    monkeypatch.setattr(workspace, "edge", SimpleNamespace(project_tools=forward), raising=False)
+    monkeypatch.setattr(registry, "cutover", SimpleNamespace(
+        authorize_project_effect=lambda *args, **kwargs: authorized.append((args, kwargs)),
+    ))
+    args = {"tag": "localhost/workerbee-demo:pilot"}
+    gateway.native_project_tools(lease, runtime, tool=tool, arguments=args)
+    assert len(authorized) == 1 and dispatched == [args]
+
+    (Path(binding.source_root) / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    with pytest.raises(WorkerBeeCutoverError) as error:
+        gateway.native_project_tools(lease, runtime, tool=tool, arguments=args)
+    assert error.value.code == "WORKERBEE_WORKSPACE_REFRESH_REQUIRED"
+    assert len(authorized) == 1 and dispatched == [args]
 
 
 def test_gateway_successor_and_startup_reconciliation_keep_one_current_lease(

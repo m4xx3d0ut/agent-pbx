@@ -234,10 +234,12 @@ class AppServerWebSocketClient:
         *,
         request_timeout: float = 5.0,
         output_limit: int = 16 * 1024 * 1024,
+        client_title: str = "Agent PBX passive runtime bridge",
     ) -> None:
         self.socket_path = socket_path
         self.request_timeout = max(0.1, request_timeout)
         self.output_limit = max(64 * 1024, output_limit)
+        self.client_title = client_title
         self.websocket: Any = None
         self._reader_task: asyncio.Task[None] | None = None
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -264,7 +266,7 @@ class AppServerWebSocketClient:
             {
                 "clientInfo": {
                     "name": "agent-pbx",
-                    "title": "Agent PBX passive runtime bridge",
+                    "title": self.client_title,
                     "version": "2",
                 },
                 "capabilities": {

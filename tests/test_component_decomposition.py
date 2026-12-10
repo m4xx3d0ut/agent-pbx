@@ -202,7 +202,7 @@ def test_api_route_method_and_operation_id_inventory_is_versioned() -> None:
     expected = json.loads(API_ROUTE_INVENTORY.read_text(encoding="utf-8"))
 
     assert expected == _checker().collect_api_route_inventory()
-    assert len(expected) == 287
+    assert len(expected) == 288
     assert len(
         {
             (item["method"], item["path"], item["operation_id"])
@@ -218,7 +218,7 @@ def test_tui_widget_action_tab_and_keymap_ownership_is_versioned() -> None:
     assert expected == actual
     assert expected["schema"] == "agent-pbx.tui-compatibility-contract/v1"
     assert expected["widget_owner"] == "AgentPBXTUI.compose"
-    assert len(expected["widgets"]) == 245
+    assert len(expected["widgets"]) == 248
     assert {
         "dm-scope-banner:Button",
         "agent-actions:HorizontalScroll",
@@ -235,7 +235,7 @@ def test_tui_widget_action_tab_and_keymap_ownership_is_versioned() -> None:
         "policy_owner": "AgentPBXTUI.pbx_owns_key_under_terminal_focus",
         "policy_sha256": "c97587d8268fe77a42ccf09d37881002df868451b766576ca49717654a1609fe",
         "priority_gate_owner": "AgentPBXTUI._check_bindings",
-        "priority_gate_sha256": "0a5c63c989c44e150a67405cbb663a82afb6862ef17f6c5e729a674a366ff17e",
+        "priority_gate_sha256": "fe2abe03b49763f41add3f6c4096debf8a3dcef0279a1bbca8be78e125cc55cb",
     }
 
 
@@ -384,6 +384,7 @@ def test_typed_service_container_preserves_legacy_state_and_route_owner(
     }
     assert workerbee_cutover_routes == {
         ("GET", "/v1/agents/{agent_id}/workerbee"),
+        ("GET", "/v2/agents/{agent_id}/workerbee/route"),
         ("GET", "/v2/workerbee/runtime"),
         ("GET", "/v1/workerbee/switch"),
         ("POST", "/v1/workerbee/switch/preview"),

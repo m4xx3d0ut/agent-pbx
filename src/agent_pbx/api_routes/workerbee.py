@@ -55,6 +55,10 @@ def register_workerbee_routes(
     call_workerbee_mcp_tool: Any,
 ) -> None:
     register_workerbee_switch_routes(app, workerbee_application)
+    projects = getattr(app.state, "workerbee_projects", None)
+    if projects is not None:
+        for scoped in projects.by_id.values():
+            scoped.gateway.effect_access = app.state.workerbee_access_policy
     admitted = workerbee_admission(workerbee_application)
 
     async def workerbee_controlled_run_preflight(
@@ -173,17 +177,20 @@ def register_workerbee_routes(
                 status_code=403, detail="controller is not scoped to this Agent"
             )
         try:
-            result = await wait_workerbee_thread(workerbee_application.access_readback, agent_id)
+            projects = getattr(request.app.state, "workerbee_projects", None)
+            scoped = await wait_workerbee_thread(projects.for_agent, agent_id) if projects else None
+            options = {"registry": scoped.registry} if scoped else {}
+            result = await wait_workerbee_thread(workerbee_application.access_readback, agent_id, **options)
             result["runtime_binding"] = await wait_workerbee_thread(workerbee_agent_readback, request, agent)
             return result
-        except WorkerBeeAccessPolicyError as exc:
+        except (WorkerBeeAccessPolicyError, WorkerBeeGatewayError) as exc:
             raise HTTPException(status_code=409, detail=exc.public_dict()) from exc
 
     @app.put(
         "/v2/agents/{agent_id}/workerbee/access-profile",
         response_model=dict[str, Any],
     )
-    @admitted("put_agent_workerbee_access_profile")
+    @admitted("put_agent_workerbee_access_profile", project_binding=True)
     async def put_agent_workerbee_access_profile(
         agent_id: str,
         payload: WorkerBeeAccessProfileRequest,
@@ -214,13 +221,12 @@ def register_workerbee_routes(
                 execution_lane=payload.execution_lane,
                 updated_by=controller.token_id or controller.client_id or "local",
             )
-            readback = await wait_workerbee_thread(
-                workerbee_application.access_readback,
-                agent_id,
-            )
+            scoped = getattr(request.state, "workerbee_project", None)
+            options = {"registry": scoped.registry} if scoped else {}
+            readback = await wait_workerbee_thread(workerbee_application.access_readback, agent_id, **options)
             readback["changed"] = bool(result.get("changed"))
             return readback
-        except WorkerBeeAccessPolicyError as exc:
+        except (WorkerBeeAccessPolicyError, WorkerBeeGatewayError) as exc:
             raise HTTPException(status_code=409, detail=exc.public_dict()) from exc
 
     @app.get(
@@ -946,30 +952,47 @@ def register_workerbee_routes(
         response_model=dict[str, Any],
         dependencies=[Depends(require_controller)],
     )
-    @admitted("prepare_workerbee_workspace", discover=True)
+    @admitted("prepare_workerbee_workspace", discover=True, project_binding=True)
     async def prepare_workerbee_workspace(
         agent_id: str,
         payload: WorkerBeeWorkspacePrepareRequest,
         request: Request,
         store: Any = Depends(get_store),
+        controller_scope: ClientPrincipal = Depends(require_controller),
     ) -> dict[str, Any]:
+        scoped = getattr(request.state, "workerbee_project", None)
+        state = request.app.state
         agent = store.get_agent(agent_id)
-        cwd = agent_cwd(agent) if agent is not None else payload.source_root
+        default_source = getattr(request.state, "workerbee_default_source", None)
+        if scoped is None and getattr(state, "workerbee_projects", None) is not None and default_source is None:
+            raise HTTPException(status_code=409, detail="default workspace checkout was not admitted")
+        if scoped is not None:
+            project, cwd = scoped.namespace, str(scoped.scope.source_root)
+        elif default_source is not None:
+            project, cwd = default_source
+        else:
+            cwd = agent_cwd(agent) if agent is not None else payload.source_root
+            project = str(payload.project or (agent or {}).get("project") or "").strip()
+        if scoped is not None and (
+            (payload.project is not None and payload.project != scoped.namespace)
+            or (payload.source_root is not None and payload.source_root != cwd)
+        ):
+            raise HTTPException(status_code=409, detail="project workspace differs from the owner-approved scope")
         if not cwd:
             raise HTTPException(
                 status_code=409,
                 detail="agent has no scoped cwd and no launch source root was supplied",
             )
-        await wait_workerbee_thread(workerbee_application.refresh_runtime_selection)
-        runtime = request.app.state.workerbee_runtime.selected()
+        if scoped is None:
+            await wait_workerbee_thread(workerbee_application.refresh_runtime_selection)
+        registry = scoped.registry if scoped else state.workerbee_runtime
+        workspaces = scoped.workspaces if scoped else state.workerbee_workspaces
+        runtime = registry.selected()
         if runtime is None:
             raise HTTPException(
                 status_code=409,
                 detail="no verified WorkerBee backend is selected",
             )
-        project = str(
-            payload.project or (agent.get("project") if agent is not None else "") or ""
-        ).strip()
         try:
             if agent is None:
                 if payload.source_mode is None:
@@ -1065,7 +1088,7 @@ def register_workerbee_routes(
                         "preparing a workspace.",
                     )
             binding = await wait_workerbee_thread(
-                request.app.state.workerbee_workspaces.prepare,
+                workspaces.prepare,
                 runtime=runtime,
                 project=project,
                 source_root=cwd,
@@ -1092,17 +1115,24 @@ def register_workerbee_routes(
         response_model=dict[str, Any],
         dependencies=[Depends(require_controller)],
     )
-    @admitted("issue_workerbee_gateway_lease", discover=True)
+    @admitted("issue_workerbee_gateway_lease", discover=True, project_binding=True)
     async def issue_workerbee_gateway_lease(
         agent_id: str,
         payload: WorkerBeeGatewayLeaseRequest,
         request: Request,
         store: Any = Depends(get_store),
+        controller_scope: ClientPrincipal = Depends(require_controller),
     ) -> dict[str, Any]:
+        scoped = getattr(request.state, "workerbee_project", None)
+        state = request.app.state
         agent = store.get_agent(agent_id)
-        await wait_workerbee_thread(workerbee_application.refresh_runtime_selection)
+        registry = scoped.registry if scoped else state.workerbee_runtime
+        workspaces = scoped.workspaces if scoped else state.workerbee_workspaces
+        gateway = scoped.gateway if scoped else state.workerbee_gateway
+        if scoped is None:
+            await wait_workerbee_thread(workerbee_application.refresh_runtime_selection)
         try:
-            runtime = request.app.state.workerbee_runtime.selected()
+            runtime = registry.selected()
             if runtime is None:
                 raise WorkerBeeAccessPolicyError(
                     "WORKERBEE_BACKEND_UNSELECTED",
@@ -1131,7 +1161,7 @@ def register_workerbee_routes(
                         f"Request {effective_profile!r} or update the policy within its administrator ceiling.",
                     )
                 requested_binding = await wait_workerbee_thread(
-                    request.app.state.workerbee_workspaces.load,
+                    workspaces.load,
                     payload.workspace_binding_id,
                 )
                 path_policy = await wait_workerbee_thread(
@@ -1170,7 +1200,7 @@ def register_workerbee_routes(
                         "Review and persist the current WorkerBee policy before issuing a lease.",
                     )
             lease, token = await wait_workerbee_thread(
-                request.app.state.workerbee_gateway.issue,
+                gateway.issue,
                 agent_id=agent_id,
                 codex_session_id=payload.codex_session_id,
                 profile=payload.profile,
@@ -1187,22 +1217,21 @@ def register_workerbee_routes(
         binding = None
         if agent is not None:
             binding = await wait_workerbee_thread(
-                request.app.state.workerbee_workspaces.load,
+                workspaces.load,
                 lease.workspace_binding_id,
             )
         try:
             await wait_workerbee_thread(
                 finalize_issued_workerbee_lease,
                 store,
-                request.app.state.workerbee_gateway,
+                gateway,
                 lease,
                 binding,
             )
         except WorkerBeeGatewayError as exc:
             raise HTTPException(status_code=409, detail=exc.public_dict()) from exc
-        gateway_url = (
-            str(request.base_url).rstrip("/") + f"/workerbee-mcp/{lease.lease_id}"
-        )
+        gateway_prefix = scoped.gateway_prefix if scoped else "/workerbee-mcp"
+        gateway_url = str(request.base_url).rstrip("/") + f"{gateway_prefix}/{lease.lease_id}"
         return {
             "lease": lease.public_dict(),
             "token": token,
@@ -1215,22 +1244,25 @@ def register_workerbee_routes(
         response_model=dict[str, Any],
         dependencies=[Depends(require_controller)],
     )
-    @admitted("revoke_workerbee_gateway_lease")
+    @admitted("revoke_workerbee_gateway_lease", project_binding=True)
     async def revoke_workerbee_gateway_lease(
         agent_id: str,
         lease_id: str,
         request: Request,
         store: Any = Depends(get_store),
+        controller_scope: ClientPrincipal = Depends(require_controller),
     ) -> dict[str, Any]:
         require_agent(store, agent_id)
+        scoped = getattr(request.state, "workerbee_project", None)
+        gateway = scoped.gateway if scoped else request.app.state.workerbee_gateway
         try:
             lease = await wait_workerbee_thread(
-                request.app.state.workerbee_gateway.load, lease_id
+                gateway.load, lease_id
             )
             if lease.agent_id != agent_id:
                 raise HTTPException(status_code=404, detail="WorkerBee lease not found")
             revoked = await wait_workerbee_thread(
-                request.app.state.workerbee_gateway.revoke, lease_id
+                gateway.revoke, lease_id
             )
         except WorkerBeeGatewayError as exc:
             raise HTTPException(status_code=404, detail=exc.public_dict()) from exc

@@ -19,6 +19,7 @@ from agent_pbx.store import Store
 from agent_pbx.terminal_delivery import IdleTargetDeliveryOutcome
 from agent_pbx.tui import AgentPBXTUI
 from agent_pbx.ui.screens.message_scope import MessageScopeScreen
+from agent_pbx.ui.screens.scope_permissions import ScopePermissionsScreen
 
 
 SENDER = MessagingIdentity("source", "source-thread", "caller")
@@ -210,7 +211,7 @@ async def test_banner_uses_a_distinct_configurable_accent_and_pending_count(monk
     assert not banner.display
 
 
-async def test_f8_cycles_exact_dm_requests_then_advances_to_an_ordinary_alert(monkeypatch):
+async def test_f8_cycles_dm_then_owner_permissions_then_ordinary_alerts(monkeypatch):
     monkeypatch.setenv("AGENT_PBX_DM_SCOPE_REQUESTS", "1")
     app = AgentPBXTUI(server="http://127.0.0.1:8765")
     oldest, newest = [
@@ -240,7 +241,25 @@ async def test_f8_cycles_exact_dm_requests_then_advances_to_an_ordinary_alert(mo
 
     app.message_scope_payload = api
     app.open_agent_latest = AsyncMock(return_value=True)
+    owner_requests = [
+        {
+            "id": request_id,
+            "state": "pending",
+            "created": created,
+            "scope": {"agent": SENDER.agent_id, "operation": "read-status", "provider": "loopback"},
+        }
+        for request_id, created in (("scope-new", 9), ("scope-old", 8))
+    ]
+    owner_review = AsyncMock(
+        return_value={"requests": owner_requests, "rules": [], "events": [], "operations": []}
+    )
+    monkeypatch.setattr("agent_pbx.ui.controllers.alerts.request_scope_review", owner_review)
+    monkeypatch.setattr("agent_pbx.ui.screens.scope_permissions.request_scope_review", owner_review)
     async with app.run_test(size=(120, 40)) as pilot:
+        app.scope_permissions_available = lambda: True
+        app.scope_review_session.mode = "session"
+        app.scope_review_session.key = "fixture-owner-review"
+        app.pending_scope_permission_count = 2
         app.agents = {"caller": {"agent_id": "caller", "project": "fixture", "status": "done", "last_seen_at": 1}}
         app.unseen_latest_agent_ids = {"caller"}
         await app.refresh_message_scope_banner()
@@ -254,5 +273,12 @@ async def test_f8_cycles_exact_dm_requests_then_advances_to_an_ordinary_alert(mo
         assert app.screen.selected_id == "newest"
         assert app.screen.query_one("#once", Button).disabled is False
         await pilot.press("f8")
-        assert not isinstance(app.screen, MessageScopeScreen)
+        await pilot.pause()
+        assert isinstance(app.screen, ScopePermissionsScreen)
+        assert app.screen._selected()[1]["id"] == "scope-old"
+        await pilot.press("f8")
+        assert app.screen._selected()[1]["id"] == "scope-new"
+        await pilot.press("f8")
+        assert not isinstance(app.screen, (MessageScopeScreen, ScopePermissionsScreen))
         app.open_agent_latest.assert_awaited_once_with("caller")
+        assert all(call.args[3:] == ("", None) for call in owner_review.await_args_list)

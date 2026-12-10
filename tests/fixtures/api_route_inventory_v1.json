@@ -1055,6 +1055,11 @@
     "path": "/v2/agents/{agent_id}/workerbee/leases/{lease_id}"
   },
   {
+    "method": "GET",
+    "operation_id": "read_agent_project_route_v2_agents__agent_id__workerbee_route_get",
+    "path": "/v2/agents/{agent_id}/workerbee/route"
+  },
+  {
     "method": "DELETE",
     "operation_id": "delete_agent_workerbee_snapshot_policy_v2_agents__agent_id__workerbee_snapshot_policy_delete",
     "path": "/v2/agents/{agent_id}/workerbee/snapshot-policy"

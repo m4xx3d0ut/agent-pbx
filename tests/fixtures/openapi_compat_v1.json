@@ -14402,6 +14402,31 @@
             "title": "Codex Session Id",
             "type": "string"
           },
+          "expected_project_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Project Id"
+          },
+          "expected_route_revision": {
+            "anyOf": [
+              {
+                "exclusiveMaximum": 9.223372036854776e+18,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Route Revision"
+          },
           "profile": {
             "enum": [
               "observe-local",
@@ -14923,6 +14948,31 @@
       },
       "WorkerBeeWorkspacePrepareRequest": {
         "properties": {
+          "expected_project_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Project Id"
+          },
+          "expected_route_revision": {
+            "anyOf": [
+              {
+                "exclusiveMaximum": 9.223372036854776e+18,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Route Revision"
+          },
           "include_paths": {
             "items": {
               "type": "string"
@@ -15051,7 +15101,7 @@
   },
   "info": {
     "title": "Agent PBX",
-    "version": "2.7.0rc3"
+    "version": "2.7.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -26454,6 +26504,52 @@
           }
         ],
         "summary": "Revoke Workerbee Gateway Lease"
+      }
+    },
+    "/v2/agents/{agent_id}/workerbee/route": {
+      "get": {
+        "operationId": "read_agent_project_route_v2_agents__agent_id__workerbee_route_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Read Agent Project Route V2 Agents  Agent Id  Workerbee Route Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Read Agent Project Route"
       }
     },
     "/v2/agents/{agent_id}/workerbee/snapshot-policy": {

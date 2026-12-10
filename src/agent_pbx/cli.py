@@ -57,7 +57,9 @@ from .joplin import (
 )
 from .pull_requests import env_pull_request_config
 from .issues import env_issue_config
+from .workerbee_edge_config import EDGE_CONFIG_ERROR
 from .mcp_daemon import (
+    load_daemon_managed_edge,
     MCPDaemonConfig,
     config_from_args,
     lan_auth_guard,
@@ -180,6 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
         command: argparse.ArgumentParser,
         *,
         preserve_restart_defaults: bool = False,
+        managed_edge: bool = True,
     ) -> None:
         host_default = (
             env_text_value("AGENT_PBX_HOST")
@@ -256,6 +259,12 @@ def build_parser() -> argparse.ArgumentParser:
             choices=["critical", "error", "warning", "info", "debug", "trace"],
             help="Override Uvicorn log level. Defaults to debug when --debug is set.",
         )
+        if managed_edge:
+            command.add_argument(
+                "--workerbee-managed-edge-config",
+                type=Path,
+                help="Absolute path to a private WorkerBee managed-edge manifest.",
+            )
         command.add_argument(
             "--workerbee-timeout",
             type=float,
@@ -333,7 +342,7 @@ def build_parser() -> argparse.ArgumentParser:
         "doctor",
         help="Inspect platform, package, runtime, integration, and security readiness.",
     )
-    add_server_flags(doctor)
+    add_server_flags(doctor, managed_edge=False)
     doctor.add_argument("--codex-bin", default=os.getenv("AGENT_PBX_TUI_CODEX_BIN", "codex"))
     doctor.add_argument("--no-service-probes", action="store_true")
     doctor.add_argument("--strict", action="store_true", help="Treat warnings as failures.")
@@ -1273,6 +1282,7 @@ def _daemon_config(args: argparse.Namespace) -> MCPDaemonConfig:
         workerbee_development_resources_enabled=env_flag(
             "AGENT_PBX_WORKERBEE_DEVELOPMENT_RESOURCES_ENABLED"
         ),
+        workerbee_managed_edge_config=getattr(args, "workerbee_managed_edge_config", None),
         workerbee_bin=env_workerbee_bin(),
         workerbee_timeout_seconds=getattr(
             args,
@@ -1365,6 +1375,11 @@ def _daemon_metadata_defaults(args: argparse.Namespace) -> dict[str, object]:
 
 def _serve_foreground(args: argparse.Namespace) -> int:
     daemon_config = _daemon_config(args)
+    try:
+        workerbee = load_daemon_managed_edge(daemon_config)
+    except ValueError:
+        print(f"error: {EDGE_CONFIG_ERROR}", file=sys.stderr)
+        return 1
     auth_guard = lan_auth_guard(daemon_config)
     if auth_guard is not None:
         _print_mcp_status(
@@ -1425,6 +1440,8 @@ def _serve_foreground(args: argparse.Namespace) -> int:
         workerbee_development_resources_enabled=(
             daemon_config.workerbee_development_resources_enabled
         ),
+        workerbee_managed_edge=workerbee.edge,
+        workerbee_project_scopes=workerbee.project_scopes,
         workerbee_bin=daemon_config.workerbee_bin,
         workerbee_timeout_seconds=daemon_config.workerbee_timeout_seconds,
         workerbee_cache_seconds=daemon_config.workerbee_cache_seconds,

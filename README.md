@@ -76,6 +76,9 @@ See [the architecture overview](https://github.com/m4xx3d0ut/agent-pbx/blob/dev/
 [the accepted architecture decisions](https://github.com/m4xx3d0ut/agent-pbx/blob/dev/docs/adr/README.md) for the complete
 control-plane and compatibility boundaries.
 
+Owner-configured approvals for managed host operations are covered in the
+[opt-in host scope permissions guide](docs/host-scope-permissions.md).
+
 ### Why PBX?
 
 The name borrows from telephony. A PBX, traditionally a private branch exchange,
@@ -1496,8 +1499,9 @@ acknowledgements. The Agents table also highlights unseen latest reports with
 the blinking alert to jump directly to the first unseen agent's `Latest` tab.
 Disable that with `AGENT_PBX_TUI_AGENT_BLINK=0` or the `Unseen blink` setting.
 
-Press `F8` to review pending DM scopes, then cycle ordinary alerts from oldest
-to newest. Approve or deny a scope using the review screen. Events show the
+Press `F8` to review pending DM scopes, then host scope permissions, then
+ordinary alerts. F8 visits the oldest pending item first within each group.
+Approve or deny a scope using its review screen. Events show the
 latest entries first. In the Agents and Operators action rows, `Tab` and
 `Shift+Tab` scroll clipped buttons into view. Inspect the selected agent to
 see its PBX reporting mode.

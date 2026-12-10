@@ -16,7 +16,7 @@ import shlex
 import shutil
 import subprocess
 import time
-from typing import Any, TypeVar
+from typing import Any, Sequence, TypeVar
 from urllib.parse import quote, urlparse
 import uuid
 
@@ -28,7 +28,7 @@ from textual.app import App, ComposeResult, ScreenStackError, SystemCommand
 from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.css.query import NoMatches
-from textual.events import Click, DescendantFocus, Key, MouseDown, Resize
+from textual.events import Click, DescendantFocus, Event, Key, MouseDown, Paste, Resize
 from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import (
@@ -47,7 +47,10 @@ from textual.widgets import (
     TextArea,
 )
 
+from .agent_messaging import MESSAGE_TOOLS, TOKEN_ENV as MESSAGING_TOKEN_ENV
 from .client import auth_headers
+from .scope_permissions import SCOPE_TOOLS, configured_scope_requesters
+from .ui.screens.scope_permissions import ScopePermissionsScreen, ScopeReviewSession
 from .compat import THREAD_ENV, TERMINAL_CAPTURE_ENV
 from .codex_cli import (
     CODEX_MODEL_ENV,
@@ -166,7 +169,13 @@ from .terminal import (
     TerminalScrollRequested,
     normalize_embedded_scroll_mode,
 )
-from .terminal_delivery import codex_composer_is_empty
+from .agent_messaging import session_id as messaging_session_id
+from .terminal_delivery import (
+    ANSI_CSI_RE,
+    CODEX_INPUT_PLACEHOLDERS,
+    classify_codex_terminal_capture,
+    codex_composer_is_empty,
+)
 from .ui.screens.message_scope import MessageScopeScreen
 from .runtime_tmux import (
     RuntimePopPlan,
@@ -597,6 +606,9 @@ DEFAULT_TMUX_REFRESH_SECONDS = 1.5
 DEFAULT_TMUX_RUNTIME_SERVER_MODE = RuntimeServerMode.DEDICATED.value
 DEFAULT_TMUX_POPOUT_MODE = "auto"
 TMUX_WRITER_LEASE_SECONDS = 30.0
+VISIBLE_IDLE_INPUT_LIMIT = 4096
+VISIBLE_IDLE_INPUT_MAX_AGE_SECONDS = 2.0
+VISIBLE_IDLE_DRAFT_WRITER_WARNING = "Draft input is blocked. Use /tmux take input to recheck this pane."
 TMUX_WRITER_RENEW_SECONDS = 12.0
 OPERATOR_BROKER_REFRESH_SECONDS = 2.0
 TMUX_RUNTIME_MAPPING_CACHE_SECONDS = 3.0
@@ -1063,6 +1075,27 @@ class FileCompletionState:
 
 
 
+
+
+@dataclass(repr=False)
+class VisibleIdleInput:
+    agent_id: str
+    generation: int
+    identity: tuple[object, ...]
+    surface: PbxTerminalSurface
+    read_only_client: object
+    data: bytearray
+    deadline: float
+    expiry_timer: asyncio.TimerHandle | None = None
+    refused: bool = False
+    expired: bool = False
+
+
+@dataclass(frozen=True)
+class ParkedVisibleIdleDraft:
+    identity: tuple[object, ...]
+    expires_at: float
+    monotonic_deadline: float
 
 
 @dataclass(frozen=True)
@@ -1548,6 +1581,22 @@ def workerbee_gateway_launch_tools(
     raw_allowed = lease.get("allowed_tools")
     if not isinstance(raw_allowed, (list, tuple)):
         return reviewed
+    admission_digest = lease.get("caller_admission_sha256")
+    admitted_caller = (
+        profile == WORKERBEE_PROFILE_LOCAL_DEPLOY
+        and lease.get("source_mode") == "native-direct"
+        and isinstance(admission_digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", admission_digest) is not None
+    )
+    if (
+        lease.get("native_catalog_mode") == "full"
+        and (profile == WORKERBEE_PROFILE_TRUSTED_WORKBENCH or admitted_caller)
+        and backend == "oss"
+        and lease.get("project_id") and lease.get("route_revision")
+    ):
+        return tuple(dict.fromkeys(
+            tool for tool in raw_allowed if isinstance(tool, str) and re.fullmatch(r"workerbee_v1_[a-z0-9_]{1,100}", tool)
+        ))
     reviewed_set = set(reviewed)
     allowed = tuple(
         dict.fromkeys(
@@ -1723,6 +1772,7 @@ def operator_agent_config_overrides(
     workerbee_gateway_binding: Mapping[str, object] | None = None,
     authority_metadata: Mapping[str, object] | None = None,
     linked_git_admin_plan: LinkedWorktreeGitAdminPlan | None = None,
+    reviewed_workspace_set_digest: str | None = None,
 ) -> list[str]:
     """Build a least-privilege operator MCP allowlist for a launch.
 
@@ -1761,6 +1811,7 @@ def operator_agent_config_overrides(
             for key, value in operator_authority_launch_overrides(
                 authority_metadata or {},
                 linked_git_admin_plan=linked_git_admin_plan,
+                reviewed_workspace_set_digest=reviewed_workspace_set_digest,
             )
         ),
     ).overrides()
@@ -2738,6 +2789,12 @@ class AgentPBXTUI(App[None]):
         text-style: bold;
     }
 
+    #attention.scope-approval-active {
+        background: #543992;
+        color: white;
+        text-style: bold;
+    }
+
     #operator-handoff-approval-panel,
     #operator-handoff-confirm-panel,
     #workerbee-run-approval-panel,
@@ -3549,6 +3606,12 @@ class AgentPBXTUI(App[None]):
         color: $secondary;
     }
 
+    #tmux-interrupted-delivery, #tmux-writer-warning {
+        height: auto;
+        color: $warning;
+        display: none;
+    }
+
     #tui-runtime-health {
         height: 1;
         content-align: left middle;
@@ -4233,6 +4296,7 @@ class AgentPBXTUI(App[None]):
         self.register_theme(self.custom_theme)
         self.server = server.rstrip("/")
         self.token = token
+        self.scope_review_session = ScopeReviewSession.configured()
         self.settings_file = (
             Path(settings_file).expanduser()
             if settings_file is not None
@@ -4341,6 +4405,10 @@ class AgentPBXTUI(App[None]):
         ).value
         self.tmux_runtime_server = resolve_runtime_tmux_server(
             self.tmux_runtime_server_mode
+        )
+        self.visible_idle_terminal = (
+            self.tmux_local_direct_context
+            and env_flag("AGENT_PBX_TUI_VISIBLE_IDLE_TERMINAL")
         )
         self.embedded_terminal_v2_enabled = embedded_terminal_requested
         if not self.tmux_local_direct_context:
@@ -4462,6 +4530,7 @@ class AgentPBXTUI(App[None]):
         self.marked_thread_item_ids: set[str] = set()
         self.active_agent_tab = "latest-tab"
         self.unseen_latest_agent_ids: set[str] = set()
+        self.pending_scope_permission_count = 0
         self.pending_handoff_approval_operator_ids: set[str] = set()
         self.workerbee_run_opening_operator_id: str | None = None
         self.handoff_approval_opening_operator_id: str | None = None
@@ -4546,6 +4615,7 @@ class AgentPBXTUI(App[None]):
         )
         self.remote_client_role = "local"
         self.remote_client_state_ready = False
+        self.remote_client_can_load_agent_details = False
         self.pending_remote_view_state: dict[str, Any] = {}
         self.function_key_passthrough = FunctionKeyPassthroughMap(
             modifier=str_setting(
@@ -4696,6 +4766,8 @@ class AgentPBXTUI(App[None]):
             )
             self.operator_broker_policy_error = exc.message
         self.operator_broker_worker_active = False
+        self.operator_broker_poll_delay = 0.0
+        self.operator_broker_retry_at = 0.0
         self.operator_broker_request_id: str | None = None
         self.tmux_stop_in_progress_agent_ids: set[str] = set()
         self.embedded_terminal_agent_id: str | None = None
@@ -4703,7 +4775,24 @@ class AgentPBXTUI(App[None]):
         self.parked_tmux_writers: dict[str, dict[str, Any]] = {}
         self.tmux_view_only_agents: set[str] = set()
         self.dm_scope_review_enabled = env_flag("AGENT_PBX_DM_SCOPE_REQUESTS")
+        self.embedded_terminal_mapping_identity: tuple[object, ...] | None = None
+        self.embedded_terminal_selection_generation: int | None = None
+        self.embedded_terminal_writer_held = False
+        self.embedded_terminal_writer_expires_at = 0.0
+        self.embedded_terminal_writer_monotonic_deadline = 0.0
+        self.embedded_terminal_transition_lock = asyncio.Lock()
+        self.visible_idle_input: VisibleIdleInput | None = None
+        self.visible_idle_draft_possible = False
+        self.visible_idle_input_revision = 0
+        self.visible_idle_write_pty_bytes: int | None = None
+        self.visible_idle_writer_unverified = False
+        self.visible_idle_input_notice = ""
+        self.parked_visible_idle_drafts: dict[str, ParkedVisibleIdleDraft] = {}
+        self.tmux_interruption_selection: tuple[str, int] | None = None
+        self.tmux_interruption_command: str | None = None
+        self.tmux_interruption_cleared: dict[str, str] = {}
         self.embedded_terminal_transition_agent_id: str | None = None
+        self.latest_native_input_request: tuple[str, int] | None = None
         self.embedded_terminal_scroll_pending = 0
         self.embedded_terminal_scroll_worker_active = False
         self.embedded_terminal_scroll_generation = 0
@@ -4773,12 +4862,45 @@ class AgentPBXTUI(App[None]):
             normalized
         )
 
+    async def on_event(self, event: Event) -> None:
+        if isinstance(event, Key) and event.key == "f4" and not event.is_forwarded:
+            # Arm before Textual dispatches the priority action or hands focus
+            # through a widget during native attachment.
+            self.reserve_latest_native_input(self.selected_agent_id or self.agent_id_at_cursor())
+        requested = self.latest_native_input_request
+        if requested is not None and isinstance(event, (Key, Paste, MouseDown)) and not event.is_forwarded:
+            if isinstance(event, MouseDown) or (
+                isinstance(event, Key)
+                and event.key != "f4"
+                and (self.pbx_owns_key_under_terminal_focus(event.key)
+                     or event.key in {"tab", "shift+tab"})
+            ):
+                self.latest_native_input_request = None
+            elif not isinstance(event, Key) or event.key != "f4":
+                terminal = self.embedded_terminal_surface(
+                    require_focus=True, allow_read_only=True,
+                )
+                if (
+                    terminal is None or terminal.transitioning
+                    or not self.agent_selection_is_current(*requested)
+                    or self.embedded_terminal_selection_generation != requested[1]
+                ):
+                    notice = "Input unsent. Wait for the native terminal, then type or paste again."
+                    if self.visible_idle_input_notice != notice:
+                        self.report_visible_idle_input(notice)
+                    event.stop()
+                    event.prevent_default()
+                    return
+                self.latest_native_input_request = None
+        await super().on_event(event)
+
     def embedded_terminal_surface(
         self,
         *,
         require_focus: bool = False,
+        allow_read_only: bool = False,
     ) -> PbxTerminalSurface | None:
-        """Return the live writable terminal only while it owns Latest input."""
+        """Return the attached Latest surface for the current managed selection."""
 
         agent_id = self.embedded_terminal_agent_id
         if (
@@ -4795,7 +4917,7 @@ class AgentPBXTUI(App[None]):
         if (
             surface is None
             or not surface.attached
-            or surface.read_only_client
+            or (surface.read_only_client and not allow_read_only)
         ):
             return None
         if require_focus:
@@ -4858,9 +4980,18 @@ class AgentPBXTUI(App[None]):
             ):
                 return False
             if (
-                self.writable_terminal_surface(require_focus=True) is not None
+                isinstance(focused, PbxTerminalSurface) and focused.transitioning
                 and not self.pbx_owns_key_under_terminal_focus(key)
             ):
+                return False
+            terminal = self.writable_terminal_surface(require_focus=True)
+            if terminal is None and self.visible_idle_terminal:
+                # The visible reader must receive the first printable key to
+                # request its writer. The byte write still requires that lease.
+                terminal = self.embedded_terminal_surface(
+                    require_focus=True, allow_read_only=True
+                )
+            if terminal is not None and not self.pbx_owns_key_under_terminal_focus(key):
                 return False
         return await super()._check_bindings(key, priority)
 
@@ -6717,11 +6848,27 @@ class AgentPBXTUI(App[None]):
                             )
                         with Vertical(id="tmux-panel"):
                             yield Static("Tmux: -", id="tmux-status")
+                            yield Static(
+                                "PBX may have left an unsent message. Use Ctrl+P → "
+                                "/tmux take input to review, submit, or clear it.",
+                                id="tmux-interrupted-delivery",
+                            )
+                            yield Static("", id="tmux-writer-warning")
                             yield Static("UI: sampling...", id="tui-runtime-health")
-                            yield PbxTerminalSurface(
+                            latest_terminal = PbxTerminalSurface(
                                 id="pbx-terminal-surface",
                                 scroll_mode=self.embedded_terminal_scroll_mode,
                             )
+                            if self.visible_idle_terminal:
+                                latest_terminal.on_intentional_input = (
+                                    lambda text, paste: self.buffer_visible_idle_input(
+                                        latest_terminal, text, paste,
+                                    )
+                                )
+                                latest_terminal.on_unbuffered_input = (
+                                    lambda: self.refuse_pending_terminal_control(latest_terminal)
+                                )
+                            yield latest_terminal
                             yield TmuxStreamTextArea(id="tmux-stream", read_only=True)
                             with Horizontal(id="tmux-actions"):
                                 yield Button("Auto", id="tmux-auto")
@@ -6935,6 +7082,7 @@ class AgentPBXTUI(App[None]):
                             yield Button("Switch OSS", id="workerbee-switch-oss")
                             yield Button("Switch Debug", id="workerbee-switch-debug")
                             yield Button("Rollback", id="workerbee-switch-rollback")
+                            yield Button("Rebind", id="workerbee-rebind", disabled=True)
                     with TabPane("PRs", id="pull-requests-tab"):
                         yield Static("Pull Requests: checking...", id="pull-request-status")
                         yield DataTable(
@@ -7119,6 +7267,9 @@ class AgentPBXTUI(App[None]):
         await self.refresh_agents()
         await self.refresh_events()
         self.apply_pending_remote_view_state()
+        if self.scope_permissions_available() and self.remote_client_role != "observer":
+            self.set_interval(5, self.schedule_scope_attention_refresh)
+            self.schedule_scope_attention_refresh()
         if is_local_server_url(self.server):
             self.run_worker(
                 self.refresh_codex_posture(),
@@ -7174,6 +7325,9 @@ class AgentPBXTUI(App[None]):
         if self.remote_client_state_ready:
             await self.persist_remote_view_state(force=True)
         await self.detach_embedded_tmux_terminal(release_lease=True)
+        for agent_id in tuple(self.parked_visible_idle_drafts):
+            await self.release_tmux_writer_lease(agent_id)
+        self.parked_visible_idle_drafts.clear()
         if self.http_client is not None:
             await self.http_client.aclose()
             self.http_client = None
@@ -7428,6 +7582,13 @@ class AgentPBXTUI(App[None]):
         agent_id = self.selected_agent_id
         if not agent_id:
             return
+        if self.visible_idle_terminal:
+            identity = self.embedded_terminal_mapping_identity
+            if identity is not None:
+                await self.apply_palette_tmux_writer(
+                    agent_id, self.agent_selection_generation, identity, False
+                )
+            return
         if self.embedded_terminal_agent_id == agent_id:
             if not self.park_embedded_tmux_writer():
                 self.notify("Refresh the pane before returning its writer to View.", severity="warning")
@@ -7447,10 +7608,43 @@ class AgentPBXTUI(App[None]):
             await self.load_tmux_capture(agent_id)
 
     def palette_tmux_take_control(self) -> None:
+        if self.visible_idle_terminal:
+            self.palette_set_tmux_writer(True)
+            return
         agent_id = self.selected_agent_id
         if agent_id:
             self.tmux_view_only_agents.discard(agent_id)
             self.run_async_worker(lambda: self.load_tmux_capture(agent_id), name="tmux-take-control", exclusive=True)
+    def palette_set_tmux_writer(self, request_write: bool) -> None:
+        agent_id = self.selected_agent_id
+        generation = self.agent_selection_generation
+        identity = self.embedded_terminal_mapping_identity
+        if not agent_id or identity is None:
+            if request_write and agent_id:
+                self.set_tmux_writer_warning("Input is unavailable. Reopen Latest to verify the pane.")
+            return
+        self.run_async_worker(
+            lambda: self.apply_palette_tmux_writer(agent_id, generation, identity, request_write),
+            name="visible-idle-writer",
+            group="visible-idle-writer",
+            exclusive=False,
+        )
+
+    def set_tmux_writer_warning(self, notice: str) -> None:
+        banner = self.query_one_or_none("#tmux-writer-warning", Static)
+        if banner is not None:
+            banner.update(notice)
+            banner.display = bool(notice)
+
+    async def apply_palette_tmux_writer(
+        self, agent_id: str, generation: int, identity: tuple[object, ...], request_write: bool,
+    ) -> None:
+        changed = await self.set_visible_idle_writer(agent_id, generation, identity, request_write)
+        if request_write and self.agent_selection_is_current(agent_id, generation):
+            self.set_tmux_writer_warning(
+                "" if changed else
+                "Input is blocked. Check the pane in Latest and retry /tmux take input."
+            )
 
     def palette_tmux_scrollback(self) -> None:
         self.run_async_worker(
@@ -8535,6 +8729,7 @@ class AgentPBXTUI(App[None]):
         self.run_worker(
             self.preview_workerbee_switch("oss"),
             name="workerbee-switch-oss-preview",
+            group="workerbee-selector-preview",
             exclusive=True,
         )
 
@@ -8543,6 +8738,18 @@ class AgentPBXTUI(App[None]):
         self.run_worker(
             self.preview_workerbee_switch("platform_debug"),
             name="workerbee-switch-debug-preview",
+            group="workerbee-selector-preview",
+            exclusive=True,
+        )
+
+    def palette_workerbee_rebind(self) -> None:
+        if self.palette_agent_id() is None:
+            return
+        self.activate_agent_tab("workerbee-tab")
+        self.run_worker(
+            self.preview_workerbee_rebind(),
+            name="workerbee-rebind-preview",
+            group="workerbee-selector-preview",
             exclusive=True,
         )
 
@@ -8551,6 +8758,7 @@ class AgentPBXTUI(App[None]):
         self.run_worker(
             self.preview_workerbee_switch_rollback(),
             name="workerbee-switch-rollback-preview",
+            group="workerbee-selector-preview",
             exclusive=True,
         )
 
@@ -9070,6 +9278,60 @@ class AgentPBXTUI(App[None]):
             exit_on_error=False,
         )
 
+    def palette_scope_permissions(self) -> None:
+        if self.scope_permissions_available() and not isinstance(
+            self.screen, ScopePermissionsScreen
+        ):
+            self.push_screen(
+                ScopePermissionsScreen(self.scope_review_session),
+                callback=self.scope_review_closed,
+            )
+
+    def scope_review_closed(self, _result: None) -> None:
+        self.call_after_refresh(self.render_unseen_attention)
+        self.schedule_scope_attention_refresh()
+
+    def scope_permissions_available(self) -> bool:
+        return bool(self.token and is_local_server_url(self.server) and configured_scope_requesters())
+
+    def schedule_scope_attention_refresh(self) -> None:
+        if self.scope_permissions_available() and self.remote_client_role != "observer":
+            self.run_worker(
+                self.refresh_scope_attention(),
+                name="scope-attention",
+                group="scope-attention",
+                exclusive=True,
+                exit_on_error=False,
+            )
+
+    async def refresh_scope_attention(self) -> None:
+        headers = auth_headers(self.token)
+        try:
+            response = await self.api_client().get(
+                "/v1/scope-permissions/attention", headers=headers
+            )
+            if response.status_code == 404:
+                key = self.scope_review_session.initial_key()
+                count = 0
+                if key:
+                    review = await self.api_client().get(
+                        "/v1/scope-permissions",
+                        headers={**headers, "X-Agent-PBX-Scope-Review": key},
+                    )
+                    if review.status_code not in {401, 403, 404}:
+                        review.raise_for_status()
+                        count = len(review.json()["requests"])
+            elif response.status_code in {401, 403}:
+                count = 0
+            else:
+                response.raise_for_status()
+                count = response.json()["pending"]
+        except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
+            return
+        if type(count) is int and count >= 0 and count != self.pending_scope_permission_count:
+            self.pending_scope_permission_count = count
+            self.render_unseen_attention()
+
     def palette_operator_project_spawn(self) -> None:
         self.run_worker(
             self.launch_pending_project_spawn_request(),
@@ -9139,20 +9401,20 @@ class AgentPBXTUI(App[None]):
         agent_id = self.palette_joplin_agent_id()
         if agent_id is None:
             return
-        self.run_worker(
-            self.joplin_action_for_agent(agent_id, "copy"),
+        self.run_async_worker(
+            lambda: self.joplin_action_for_agent(agent_id, "copy"),
             name="palette-joplin-copy",
-            exclusive=True,
+            group="joplin-copy",
         )
 
     def palette_joplin_copy_force(self) -> None:
         agent_id = self.palette_joplin_agent_id()
         if agent_id is None:
             return
-        self.run_worker(
-            self.joplin_action_for_agent(agent_id, "copy-force"),
+        self.run_async_worker(
+            lambda: self.joplin_action_for_agent(agent_id, "copy-force"),
             name="palette-joplin-copy-force",
-            exclusive=True,
+            group="joplin-copy",
         )
 
     def palette_joplin_copy_report(self) -> None:
@@ -10058,10 +10320,43 @@ class AgentPBXTUI(App[None]):
             return
         tabs.focus()
 
+    def reserve_latest_native_input(self, agent_id: str | None) -> bool:
+        self.latest_native_input_request = None
+        if (not agent_id or not self.visible_idle_terminal
+                or not self.embedded_terminal_v2_enabled
+                or not self.is_tmux_direct_enabled(agent_id)):
+            return False
+        self.latest_native_input_request = (agent_id, self.agent_selection_generation)
+        return True
+
     async def action_focus_latest_input(self) -> None:
+        requested = self.selected_agent_id or self.agent_id_at_cursor()
+        guarded_native = self.reserve_latest_native_input(requested)
         if not await self.ensure_agent_pane_visible():
+            self.latest_native_input_request = None
             return
+        if guarded_native and requested != self.selected_agent_id:
+            self.report_visible_idle_input("Input unsent. The selected agent changed during F4.")
+            return
+        was_latest = self.active_agent_tab == "latest-tab"
         self.activate_latest_tab()
+        if guarded_native and requested:
+            generation = self.agent_selection_generation
+            self.latest_native_input_request = (requested, generation)
+            terminal = self.embedded_terminal_surface(allow_read_only=True)
+            if terminal is None:
+                terminal = self.query_one_or_none("#pbx-terminal-surface", PbxTerminalSurface)
+                if self.embedded_terminal_transition_agent_id != requested:
+                    self.begin_embedded_terminal_transition(requested)
+                    if was_latest:
+                        self.run_async_worker(
+                            lambda: self.load_tmux_capture(requested, selection_generation=generation),
+                            name="tmux-capture",
+                            exclusive=True,
+                        )
+            if terminal is not None:
+                terminal.focus()
+            return
         if self.is_tmux_direct_enabled():
             terminal = self.query_one_or_none(
                 "#pbx-terminal-surface", PbxTerminalSurface
@@ -10435,6 +10730,9 @@ class AgentPBXTUI(App[None]):
         self.toggle_selected_agent_star()
 
     async def action_toggle_tmux_direct(self) -> None:
+        if self.visible_idle_draft_possible:
+            self.notify("Return to View after clearing or submitting the native draft.", severity="warning")
+            return
         if self.active_agent_tab != "latest-tab":
             return
         if not self.selected_agent_id:
@@ -12051,6 +12349,7 @@ class AgentPBXTUI(App[None]):
         self.render_codex_runtime_surface()
         has_attention_target = bool(
             self.unseen_latest_agent_ids
+            or self.pending_scope_permission_count
             or self.tmux_plan_selector_agent_ids
             or self.pending_handoff_approval_operator_ids
             or self.pending_workerbee_controlled_run_operators()
@@ -12070,6 +12369,15 @@ class AgentPBXTUI(App[None]):
         if attention is None:
             return
         if attention.has_class("attention-active"):
+            return
+        attention.set_class(bool(self.pending_scope_permission_count), "scope-approval-active")
+        if self.pending_scope_permission_count:
+            self.attention_agent_id = None
+            attention.update(
+                f"SCOPE REVIEW · {self.pending_scope_permission_count} pending · F8 review"
+            )
+            attention.add_class("unseen-active")
+            self.set_attention_flash_class(False)
             return
         blink_active = self.agent_blink_enabled and self.attention_blink_phase
         if self.tmux_plan_selector_agent_ids:
@@ -12599,7 +12907,9 @@ class AgentPBXTUI(App[None]):
             and terminal.write(translated.sequence)
         ):
             return True
-        if focused_id == "pbx-editor-terminal":
+        if focused_id == "pbx-editor-terminal" or self.visible_idle_input_target(
+            self.selected_agent_id,
+        ):
             return True
         self.run_worker(
             self.send_key_to_tmux(
@@ -12720,10 +13030,11 @@ class AgentPBXTUI(App[None]):
             self.notify("Select an agent first.", severity="warning")
             return True
         action_name, label = action
-        self.run_worker(
-            self.joplin_action_for_agent(agent_id, action_name),
+        self.run_async_worker(
+            lambda: self.joplin_action_for_agent(agent_id, action_name),
             name=f"joplin-shortcut-{slugify(action_name)}",
-            exclusive=True,
+            group="joplin-copy" if action_name == "copy" else "default",
+            exclusive=action_name != "copy",
         )
         self.notify(f"Joplin {label} requested for {agent_id}.")
         return True
@@ -12788,6 +13099,10 @@ class AgentPBXTUI(App[None]):
             return None
         for candidate in self.widget_ancestry(widget):
             candidate_id = getattr(candidate, "id", None)
+            if isinstance(candidate, PbxTerminalSurface) and (
+                candidate.attached or candidate.transitioning
+            ):
+                return candidate
             if isinstance(
                 candidate,
                 (Button, Checkbox, DataTable, Input, RichLog, Select, TextArea),
@@ -13590,6 +13905,8 @@ class AgentPBXTUI(App[None]):
                 exclusive=True,
             )
         self.active_agent_tab = activated_tab
+        if activated_tab != "latest-tab":
+            self.latest_native_input_request = None
         if agent_id:
             self.active_agent_tab_by_agent[agent_id] = self.active_agent_tab
             if tab_changed:
@@ -13616,9 +13933,10 @@ class AgentPBXTUI(App[None]):
                     name="tmux-capture",
                     exclusive=True,
                 )
-        elif self.embedded_terminal_agent_id:
+        elif self.embedded_terminal_agent_id and not self.visible_idle_draft_possible:
+            selection_generation = self.agent_selection_generation
             self.run_async_worker(
-                lambda: self.detach_embedded_tmux_terminal(release_lease=True),
+                lambda: self.detach_terminal_after_latest_exit(selection_generation),
                 name="embedded-terminal-tab-detach",
                 exclusive=True,
             )
@@ -13754,24 +14072,32 @@ class AgentPBXTUI(App[None]):
         if tab_id != self.active_agent_tab:
             self.agent_selection_generation += 1
         self.active_agent_tab = tab_id
+        if tab_id != "latest-tab":
+            self.latest_native_input_request = None
         if self.selected_agent_id:
             self.active_agent_tab_by_agent[self.selected_agent_id] = tab_id
             self.record_navigation_destination()
         return tab_id
 
     async def select_agent(self, agent_id: str) -> None:
+        if self.visible_idle_draft_possible and agent_id != self.embedded_terminal_agent_id:
+            if not await self.park_visible_idle_draft_for_navigation(agent_id):
+                return
         previous_agent_id = self.selected_agent_id
         selection_changed = agent_id != previous_agent_id
         if selection_changed:
             self.agent_selection_generation += 1
+            banner = self.query_one_or_none("#tmux-interrupted-delivery", Static)
+            if banner is not None:
+                banner.display = False
         selection_generation = self.agent_selection_generation
         if agent_id != previous_agent_id:
             self.record_navigation_destination()
-        smooth_terminal_handoff = self.should_smooth_terminal_handoff(
-            previous_agent_id,
-            agent_id,
+        smooth_terminal_handoff = (
+            self.embedded_terminal_transition_agent_id == agent_id
+            or self.should_smooth_terminal_handoff(previous_agent_id, agent_id)
         )
-        if smooth_terminal_handoff:
+        if smooth_terminal_handoff and self.embedded_terminal_transition_agent_id != agent_id:
             self.begin_embedded_terminal_transition(agent_id)
         if agent_id != previous_agent_id:
             parked = self.park_embedded_tmux_writer()
@@ -14207,7 +14533,7 @@ class AgentPBXTUI(App[None]):
             or self.tmux_refreshing
         ):
             return
-        surface = self.embedded_terminal_surface()
+        surface = self.embedded_terminal_surface(allow_read_only=self.visible_idle_terminal)
         if (
             surface is not None
             and self.embedded_terminal_agent_id == self.selected_agent_id
@@ -14217,12 +14543,82 @@ class AgentPBXTUI(App[None]):
             # the mapping, so polling the API/capture path every 1.5 seconds
             # only creates redundant sockets and render work.
             surface.sync_geometry()
+            if self.visible_idle_terminal:
+                await self.refresh_tmux_interruption(self.selected_agent_id)
             return
         self.tmux_refreshing = True
         try:
             await self.load_tmux_capture(self.selected_agent_id)
         finally:
             self.tmux_refreshing = False
+
+    async def refresh_tmux_interruption(self, agent_id: str, *, lookup: bool = False) -> None:
+        banner = self.query_one_or_none("#tmux-interrupted-delivery", Static)
+        if (
+            banner is None
+            or not self.visible_idle_terminal
+            or self.active_agent_tab != "latest-tab"
+            or self.selected_agent_id != agent_id
+            or self.embedded_terminal_agent_id != agent_id
+        ):
+            return
+        selection = (agent_id, self.agent_selection_generation)
+        identity = self.embedded_terminal_mapping_identity
+        if lookup or self.tmux_interruption_selection != selection:
+            try:
+                response = await self.api_client().get(
+                    f"/v2/agents/{quote(agent_id, safe='')}/messaging-interruption",
+                    headers=auth_headers(self.token),
+                )
+                command = None
+                if response.status_code != 404:
+                    response.raise_for_status()
+                    command = response.json().get("command_id")
+            except (httpx.HTTPError, ValueError, AttributeError):
+                return
+            if (
+                not self.agent_selection_is_current(*selection)
+                or self.embedded_terminal_mapping_identity != identity
+            ):
+                return
+            self.tmux_interruption_selection = selection
+            self.tmux_interruption_command = command
+        command = self.tmux_interruption_command
+        if not command or self.tmux_interruption_cleared.get(agent_id) == command:
+            banner.display = False
+            return
+        mapping = self.tmux_runtime_mapping_by_agent.get(agent_id, {})
+        if identity is None or self.visible_terminal_identity(agent_id, mapping) != identity:
+            banner.display = False
+            return
+        try:
+            frame = await asyncio.to_thread(
+                tmux_support.capture_pane_frame,
+                mapping["pane_id"],
+                tmux_bin=runtime_mapping_tmux_binary(mapping),
+                socket_path=mapping["socket_path"],
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return
+        if (
+            not self.agent_selection_is_current(*selection)
+            or self.embedded_terminal_mapping_identity != identity
+            or command != self.tmux_interruption_command
+        ):
+            return
+        if frame is None or frame.pane_pid != mapping["pane_pid"]:
+            banner.display = False
+            return
+        if codex_composer_is_empty(frame):
+            self.tmux_interruption_cleared[agent_id] = command
+            banner.display = False
+        else:
+            row = ANSI_CSI_RE.sub("", frame.lines[frame.cursor_y]).lstrip()
+            body = row[2:].strip()
+            banner.display = (
+                row.startswith("› ") and bool(body)
+                and body.casefold() not in CODEX_INPUT_PLACEHOLDERS
+            )
 
     async def load_tmux_capture(
         self,
@@ -14238,28 +14634,36 @@ class AgentPBXTUI(App[None]):
             await self.load_managed_tmux_view(agent_id, status, stream)
             return
         if self.embedded_terminal_v2_enabled:
+            if self.visible_idle_terminal and selection_generation is None:
+                selection_generation = self.agent_selection_generation
             mapping = await self.fetch_tmux_runtime_mapping(agent_id)
-            if (
-                selection_generation is not None
-                and not self.agent_selection_is_current(
-                    agent_id,
-                    selection_generation,
-                )
+            if selection_generation is not None and not self.agent_selection_is_current(
+                agent_id, selection_generation,
             ):
                 return
             if mapping is not None and await self.attach_embedded_tmux_terminal(
-                agent_id,
-                mapping,
-                selection_generation=selection_generation,
+                agent_id, mapping, selection_generation=selection_generation,
+            ):
+                if self.visible_idle_terminal:
+                    await self.refresh_tmux_interruption(agent_id)
+                return
+            if selection_generation is not None and not self.agent_selection_is_current(
+                agent_id, selection_generation,
             ):
                 return
-            if (
-                selection_generation is not None
-                and not self.agent_selection_is_current(
-                    agent_id,
-                    selection_generation,
-                )
-            ):
+            if self.visible_idle_terminal:
+                async with self.embedded_terminal_transition_lock:
+                    if not self.agent_selection_is_current(agent_id, selection_generation):
+                        return
+                    current = self.tmux_runtime_mapping_by_agent.get(agent_id)
+                    if current is not None and current is not mapping:
+                        return
+                    if self.embedded_terminal_agent_id == agent_id and not self.visible_idle_draft_possible:
+                        await self._detach_embedded_tmux_terminal(release_lease=True)
+                    self.end_embedded_terminal_transition(agent_id)
+                    self.tmux_visible_capture_key = None
+                    status.update("Tmux: exact managed terminal unavailable")
+                    stream.text = "Latest needs a current managed runtime for read-only attach."
                 return
         if not self.legacy_terminal_capture_enabled:
             self.end_embedded_terminal_transition(agent_id)
@@ -14911,18 +15315,582 @@ class AgentPBXTUI(App[None]):
         # the new class-driven layout runs. Accepting that stale rectangle
         # starts the nested client at the old split width and leaves Codex
         # overlays clipped even though the surrounding PBX pane is wider.
+        screen = surface.screen
         for _ in range(max(1, attempts)):
             ready = asyncio.Event()
-            self.screen.refresh(layout=True)
-            if not surface.call_after_refresh(ready.set):
+            screen.refresh(layout=True)
+            if not screen.call_after_refresh(ready.set):
                 return False
             try:
                 await asyncio.wait_for(ready.wait(), timeout=0.5)
-            except TimeoutError:
+            except asyncio.TimeoutError:
                 continue
             if surface.size.width > 0 and surface.size.height > 0:
                 return True
+        # Rendering can be delayed while the live widget already has valid
+        # geometry. A later resize still resizes the PTY.
         return surface.size.width > 0 and surface.size.height > 0
+
+    @staticmethod
+    def visible_terminal_identity(
+        agent_id: str, mapping: Mapping[str, Any],
+    ) -> tuple[object, ...] | None:
+        if mapping.get("entity_id") != agent_id or mapping.get("state") != "ready":
+            return None
+        fields = (
+            "server_mode", "server_id", "socket_path", "session_name", "window_id",
+            "pane_id", "codex_session_id", "cwd",
+        )
+        address = tuple(mapping.get(key) for key in fields)
+        if not all(isinstance(value, str) and value.strip() for value in address):
+            return None
+        pid = mapping.get("pane_pid")
+        ticks = mapping.get("process_start_ticks")
+        if type(pid) is not int or pid <= 0 or type(ticks) is not int or ticks <= 0:
+            return None
+        metadata = mapping.get("metadata")
+        if not isinstance(metadata, dict):
+            return None
+        generation = metadata.get("runtime_generation", metadata.get("generation"))
+        if "runtime_generation" in metadata or "generation" in metadata:
+            if type(generation) not in (int, str) or not str(generation).strip():
+                return None
+        else:
+            generation = mapping.get("created_at")
+            if type(generation) not in (int, float) or not math.isfinite(generation) or generation <= 0:
+                return None
+        return (agent_id, *address, pid, ticks, generation)
+
+    def retained_visible_idle_writer_is_current(self, agent_id: str) -> bool:
+        mapping = self.tmux_runtime_mapping_by_agent.get(agent_id, {})
+        identity = self.visible_terminal_identity(agent_id, mapping)
+        return bool(
+            not self.host_liveness_lost
+            and not self.shutting_down
+            and self.embedded_terminal_agent_id == agent_id
+            and self.embedded_terminal_writer_held
+            and agent_id not in self.tmux_stop_in_progress_agent_ids
+            and identity is not None
+            and identity == self.embedded_terminal_mapping_identity
+            and mapping.get("writer_client_id") == self.tmux_terminal_client_id
+            and mapping.get("writer_lease_active") is True
+            and time.time() < self.embedded_terminal_writer_expires_at
+            and time.monotonic() < self.embedded_terminal_writer_monotonic_deadline
+        )
+
+    def visible_terminal_writer_is_current(self, agent_id: str) -> bool:
+        return (
+            self.retained_visible_idle_writer_is_current(agent_id)
+            and not self.visible_idle_writer_unverified
+            and self.embedded_terminal_selection_generation == self.agent_selection_generation
+            and self.embedded_terminal_surface() is not None
+        )
+
+    def parked_visible_idle_writer_is_current(
+        self, agent_id: str, draft: ParkedVisibleIdleDraft, mapping: Mapping[str, Any] | None,
+    ) -> bool:
+        return bool(
+            mapping is not None
+            and not self.shutting_down
+            and not self.host_liveness_lost
+            and agent_id not in self.tmux_stop_in_progress_agent_ids
+            and self.visible_terminal_identity(agent_id, mapping) == draft.identity
+            and mapping.get("writer_client_id") == self.tmux_terminal_client_id
+            and mapping.get("writer_lease_active") is True
+            and time.time() < draft.expires_at
+            and time.monotonic() < draft.monotonic_deadline
+        )
+
+    def verified_visible_idle_writer_lease(
+        self, agent_id: str, identity: tuple[object, ...] | None, mapping: Mapping[str, Any],
+    ) -> ParkedVisibleIdleDraft | None:
+        expiry = mapping.get("writer_lease_expires_at")
+        if (
+            identity is None
+            or self.visible_terminal_identity(agent_id, mapping) != identity
+            or self.visible_terminal_identity(
+                agent_id, self.tmux_runtime_mapping_by_agent.get(agent_id, {})
+            ) != identity
+            or mapping.get("writer_client_id") != self.tmux_terminal_client_id
+            or mapping.get("writer_lease_active") is not True
+            or type(expiry) not in (int, float)
+            or not math.isfinite(expiry)
+        ):
+            return None
+        remaining = expiry - time.time()
+        if remaining <= 0:
+            return None
+        return ParkedVisibleIdleDraft(
+            identity, expiry, time.monotonic() + min(remaining, TMUX_WRITER_LEASE_SECONDS),
+        )
+
+    def accept_visible_terminal_writer(
+        self, agent_id: str, identity: tuple[object, ...] | None, mapping: Mapping[str, Any],
+    ) -> bool:
+        lease = self.verified_visible_idle_writer_lease(agent_id, identity, mapping)
+        if lease is None:
+            return False
+        self.embedded_terminal_writer_expires_at = lease.expires_at
+        self.embedded_terminal_writer_monotonic_deadline = lease.monotonic_deadline
+        return True
+
+    async def set_visible_idle_writer(
+        self, agent_id: str, generation: int, identity: tuple[object, ...], request_write: bool,
+        *,
+        takeover: VisibleIdleInput | None = None,
+    ) -> bool:
+        async with self.embedded_terminal_transition_lock:
+            surface = self.query_one_or_none("#pbx-terminal-surface", PbxTerminalSurface)
+            explicit_draft_return = not request_write and self.visible_idle_draft_possible
+            manual_writer = (
+                request_write and takeover is None and surface is not None
+                and surface.attached and not surface.read_only_client and not surface.transitioning
+                and surface.target == self.embedded_terminal_target
+                and self.embedded_terminal_writer_held
+            )
+            if (
+                not self.visible_idle_terminal
+                or not self.agent_selection_is_current(agent_id, generation)
+                or self.embedded_terminal_agent_id != agent_id
+                or self.embedded_terminal_mapping_identity != identity
+                or (
+                    self.embedded_terminal_selection_generation != generation
+                    and not (explicit_draft_return or manual_writer)
+                )
+                or self.active_agent_tab != "latest-tab"
+                or surface is None
+                or (not surface.attached and not explicit_draft_return)
+            ):
+                return False
+            if takeover is None and self.visible_idle_input is not None:
+                return False
+            if takeover is not None and (
+                not self.visible_idle_input_is_current(takeover)
+                or surface.process is not takeover.read_only_client
+                or not surface.read_only_client
+            ):
+                return False
+            if request_write != surface.read_only_client:
+                if not request_write:
+                    return True
+                if self.visible_terminal_writer_is_current(agent_id):
+                    surface.focus()
+                    return True
+                if not manual_writer:
+                    return False
+                self.visible_idle_writer_unverified = True
+            process = surface.process
+            mapping = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+            if not self.agent_selection_is_current(agent_id, generation):
+                return False
+            if takeover is not None and not self.visible_idle_input_is_current(takeover):
+                return False
+            if mapping is None or self.visible_terminal_identity(agent_id, mapping) != identity:
+                if manual_writer:
+                    return False
+                await self._detach_embedded_tmux_terminal(release_lease=True)
+                self.notify(
+                    "The managed terminal changed. Reopen Latest before taking input.",
+                    severity="warning",
+                )
+                return False
+            if not request_write:
+                return await self._attach_embedded_tmux_terminal(
+                    agent_id, mapping, selection_generation=generation, read_only=True,
+                )
+            leased = await self.acquire_visible_terminal_writer(agent_id)
+            if leased is None or self.visible_terminal_identity(agent_id, leased) != identity:
+                if leased is not None:
+                    await self.release_tmux_writer_lease(agent_id)
+                self.notify(
+                    "The exact terminal writer is unavailable. Still read-only.",
+                    severity="warning",
+                )
+                return False
+            if takeover is not None and not self.visible_idle_input_is_current(takeover):
+                await self.release_tmux_writer_lease(agent_id)
+                return False
+            if manual_writer:
+                if (
+                    not self.agent_selection_is_current(agent_id, generation)
+                    or self.active_agent_tab != "latest-tab"
+                    or surface.process is not process or not surface.attached
+                    or not self.accept_visible_terminal_writer(agent_id, identity, leased)
+                ):
+                    return False
+                self.embedded_terminal_selection_generation = generation
+                self.visible_idle_writer_unverified = False
+                surface.focus()
+                return True
+            attached = await self._attach_embedded_tmux_terminal(
+                agent_id, leased, selection_generation=generation, writer_preacquired=True,
+                focus_on_attach=takeover is None,
+            )
+            if attached:
+                draft = self.parked_visible_idle_drafts.pop(agent_id, None)
+                if draft is not None and draft.identity == identity:
+                    self.visible_idle_draft_possible = True
+                    self.visible_idle_write_pty_bytes = 0
+            return attached
+
+    def schedule_visible_idle_input_expiry(self, batch: VisibleIdleInput) -> None:
+        if self.visible_idle_input is batch and not self.expire_visible_idle_input(batch):
+            batch.expiry_timer = asyncio.get_running_loop().call_at(
+                batch.deadline, self.schedule_visible_idle_input_expiry, batch,
+            )
+
+    def expire_visible_idle_input(self, batch: VisibleIdleInput) -> bool:
+        if self.visible_idle_input is batch and asyncio.get_running_loop().time() >= batch.deadline:
+            if not batch.expired:
+                batch.expired = True
+                batch.data.clear()
+                self.report_visible_idle_input("Input unsent. Writer takeover expired. Retype or paste again.")
+            # Keep the batch registered until the worker settles its lease.
+            return True
+        return False
+
+    def visible_idle_input_is_current(self, batch: VisibleIdleInput) -> bool:
+        return (
+            self.visible_idle_input is batch
+            and not self.expire_visible_idle_input(batch)
+            and not batch.refused
+            and self.agent_selection_is_current(batch.agent_id, batch.generation)
+            and self.active_agent_tab == "latest-tab"
+            and self.focused is batch.surface
+        )
+
+    def report_visible_idle_input(self, notice: str) -> None:
+        self.visible_idle_input_notice = notice
+        self.notify(notice, severity="warning")
+
+    def refuse_pending_terminal_control(self, surface: PbxTerminalSurface) -> bool:
+        batch = self.visible_idle_input
+        if batch is None or batch.surface is not surface:
+            return False
+        if self.expire_visible_idle_input(batch):
+            return True
+        self.report_visible_idle_input(
+            "Control key was not sent during writer takeover. Press it again once input is active."
+        )
+        return True
+
+    def buffer_visible_idle_input(
+        self, surface: PbxTerminalSurface, value: str, paste: bool,
+    ) -> bool:
+        if not self.visible_idle_terminal or not self.embedded_terminal_v2_enabled:
+            return False
+        batch = self.visible_idle_input
+        if batch is None:
+            if not surface.read_only_client or not surface.attached:
+                return False
+            agent_id = self.embedded_terminal_agent_id
+            identity = self.embedded_terminal_mapping_identity
+            generation = self.agent_selection_generation
+            if (
+                agent_id is None
+                or identity is None
+                or self.embedded_terminal_selection_generation != generation
+                or not self.agent_selection_is_current(agent_id, generation)
+                or self.active_agent_tab != "latest-tab"
+                or self.focused is not surface
+                or surface.process is None
+            ):
+                self.report_visible_idle_input("Input unsent. Focus the exact visible managed terminal.")
+                return True
+            if agent_id in self.parked_visible_idle_drafts:
+                self.report_visible_idle_input(
+                    "Input unsent. Check the paused draft and its writer in Latest."
+                )
+                return True
+            loop = asyncio.get_running_loop()
+            batch = VisibleIdleInput(
+                agent_id, generation, identity, surface, surface.process, bytearray(),
+                deadline=loop.time() + VISIBLE_IDLE_INPUT_MAX_AGE_SECONDS,
+            )
+            self.visible_idle_input = batch
+            self.visible_idle_input_notice = ""
+            self.schedule_visible_idle_input_expiry(batch)
+            self.run_async_worker(
+                lambda: self.deliver_visible_idle_input(batch),
+                name="visible-idle-first-input",
+                group="visible-idle-first-input",
+                exclusive=False,
+            )
+        if not self.visible_idle_input_is_current(batch):
+            batch.refused = True
+            batch.data.clear()
+            return True
+        # A paste cannot close its own bracket or insert a terminal control
+        # sequence through a read-only to writer transition.
+        if len(value) > VISIBLE_IDLE_INPUT_LIMIT or not all(
+            char.isprintable() or (paste and char in "\t\r\n") for char in value
+        ):
+            batch.refused = True
+            batch.data.clear()
+            return True
+        data = value.encode("utf-8")
+        if paste:
+            data = b"\x1b[200~" + data + b"\x1b[201~"
+        if len(batch.data) + len(data) > VISIBLE_IDLE_INPUT_LIMIT:
+            batch.refused = True
+            batch.data.clear()
+            return True
+        batch.data.extend(data)
+        return True
+
+    async def read_visible_idle_runtime_observation(
+        self, agent_id: str, session_id: str,
+    ) -> tuple[object, ...] | None:
+        snapshot = await self.fetch_codex_runtime_snapshot(agent_id, cache=False)
+        if (
+            snapshot.get("api_version") != "agent-pbx.codex-runtime/v2"
+            or "evidence" not in snapshot
+            or snapshot.get("agent_id") != agent_id
+            or snapshot.get("session_id") != session_id
+        ):
+            return None
+        evidence = snapshot.get("evidence")
+        projection = isinstance(evidence, dict) and evidence.get("source") == "pbx_report"
+        if not projection and snapshot.get("state") not in {"ready", "complete"}:
+            # Absence is never enough by itself. A fresh exact composer
+            # capture is still required when the daemon has no observation.
+            if snapshot.get("state") != "unknown" or evidence is not None:
+                return None
+        return (snapshot.get("state"), snapshot.get("updated_at"), evidence)
+
+    async def visible_idle_runtime_is_input_ready(
+        self, agent_id: str, mapping: Mapping[str, Any],
+    ) -> bool:
+        capture = await asyncio.wait_for(
+            asyncio.to_thread(
+                tmux_support.capture_pane, mapping["pane_id"],
+                lines=0, tmux_bin=runtime_mapping_tmux_binary(mapping),
+                socket_path=mapping["socket_path"],
+            ),
+            timeout=2.0,
+        )
+        if not classify_codex_terminal_capture(capture).ready:
+            return False
+        # The runtime projection prefers the mapping's session ID. Check
+        # the same independently registered thread used for inbound messages.
+        response = await self.api_client().get(
+            "/v1/agents", headers=auth_headers(self.token),
+        )
+        response.raise_for_status()
+        agents = response.json()
+        if not isinstance(agents, list):
+            return False
+        matching = [
+            agent for agent in agents
+            if isinstance(agent, dict) and agent.get("agent_id") == agent_id
+        ]
+        return (
+            len(matching) == 1
+            and messaging_session_id(matching[0]) == mapping.get("codex_session_id")
+        )
+
+    def mark_visible_idle_input_attempted(self) -> None:
+        self.visible_idle_draft_possible = True
+        self.visible_idle_input_revision += 1
+        surface = self.query_one_or_none("#pbx-terminal-surface", PbxTerminalSurface)
+        self.visible_idle_write_pty_bytes = (
+            surface.total_pty_bytes if surface is not None else None
+        )
+
+    async def park_visible_idle_draft_for_navigation(self, destination: str) -> bool:
+        async with self.embedded_terminal_transition_lock:
+            agent_id = self.embedded_terminal_agent_id
+            if (
+                not self.visible_idle_draft_possible
+                or agent_id is None
+                or agent_id == destination
+            ):
+                return True
+            generation = self.agent_selection_generation
+            empty = await self.visible_idle_composer_is_empty(agent_id, generation)
+            if not self.agent_selection_is_current(agent_id, generation):
+                return False
+            identity = self.embedded_terminal_mapping_identity
+            parked = not empty and identity is not None and self.embedded_terminal_writer_held
+            if parked:
+                self.parked_visible_idle_drafts[agent_id] = ParkedVisibleIdleDraft(
+                    identity,
+                    self.embedded_terminal_writer_expires_at,
+                    self.embedded_terminal_writer_monotonic_deadline,
+                )
+            smooth = self.should_smooth_terminal_handoff(agent_id, destination)
+            if smooth:
+                self.begin_embedded_terminal_transition(destination)
+            await self._detach_embedded_tmux_terminal(
+                release_lease=not parked, preserve_transition=smooth,
+            )
+            return self.agent_selection_is_current(agent_id, generation)
+
+    async def visible_idle_composer_is_empty(self, agent_id: str, generation: int) -> bool:
+        surface = self.query_one_or_none("#pbx-terminal-surface", PbxTerminalSurface)
+        baseline = self.visible_idle_write_pty_bytes
+        if (
+            surface is None
+            or not surface.attached
+            or surface.read_only_client
+            or surface.transitioning
+            or surface.target != self.embedded_terminal_target
+            or baseline is None
+            or surface.total_pty_bytes <= baseline
+            or self.visible_idle_input is not None
+            or self.visible_idle_writer_unverified
+            or not self.retained_visible_idle_writer_is_current(agent_id)
+        ):
+            return False
+        client = surface.process
+        identity = self.embedded_terminal_mapping_identity
+        revision = self.visible_idle_input_revision
+        try:
+            mapping = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+            if mapping is None or self.visible_terminal_identity(agent_id, mapping) != identity:
+                return False
+            frame = await asyncio.to_thread(
+                tmux_support.capture_pane_frame,
+                mapping["pane_id"],
+                tmux_bin=runtime_mapping_tmux_binary(mapping),
+                socket_path=mapping["socket_path"],
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return False
+        return (
+            frame is not None
+            and frame.pane_pid == mapping["pane_pid"]
+            and codex_composer_is_empty(frame)
+            and self.agent_selection_is_current(agent_id, generation)
+            and self.visible_idle_input_revision == revision
+            and self.visible_idle_input is None
+            and not self.visible_idle_writer_unverified
+            and surface.process is client
+            and surface.attached
+            and not surface.transitioning
+            and self.retained_visible_idle_writer_is_current(agent_id)
+        )
+
+    async def deliver_visible_idle_input(self, batch: VisibleIdleInput) -> None:
+        agent_id = batch.agent_id
+        notice = "Input unsent. Writer or exact input readiness could not be verified. Retype or paste again."
+        attempted = False
+        promoted = False
+        client = None
+        try:
+            if not batch.data or not self.visible_idle_input_is_current(batch):
+                return
+            prior = self.tmux_runtime_mapping_by_agent.get(agent_id, {})
+            if self.visible_terminal_identity(agent_id, prior) != batch.identity:
+                return
+            session_id = prior["codex_session_id"]
+            observation = await self.read_visible_idle_runtime_observation(agent_id, session_id)
+            if observation is None or not self.visible_idle_input_is_current(batch):
+                return
+            promoted = await self.set_visible_idle_writer(
+                agent_id, batch.generation, batch.identity, True, takeover=batch,
+            )
+            if not promoted:
+                return
+            client = batch.surface.process
+            async with self.embedded_terminal_transition_lock:
+                if not self.visible_idle_input_is_current(batch):
+                    return
+                mapping = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+                if (
+                    mapping is None
+                    or self.visible_terminal_identity(agent_id, mapping) != batch.identity
+                    or not self.visible_idle_input_is_current(batch)
+                    or not self.visible_terminal_writer_is_current(agent_id)
+                    or not await self.visible_idle_runtime_is_input_ready(agent_id, mapping)
+                ):
+                    return
+                if not self.visible_idle_input_is_current(batch):
+                    return
+                fresh = await self.read_visible_idle_runtime_observation(agent_id, session_id)
+                if fresh != observation:
+                    notice = "Input unsent. The runtime observation changed during takeover. Retype or paste again."
+                    return
+                if not self.visible_idle_input_is_current(batch):
+                    return
+                current = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+                if (
+                    current is None
+                    or self.visible_terminal_identity(agent_id, current) != batch.identity
+                    or not self.visible_idle_input_is_current(batch)
+                    or not self.visible_terminal_writer_is_current(agent_id)
+                    or batch.surface.process is not client
+                    or batch.surface.transitioning
+                    or batch.surface.total_pty_bytes <= 0
+                ):
+                    return
+                data = bytes(batch.data)
+                # End the buffer synchronously at the actual write. Widget
+                # input cannot overtake it and these bytes are never replayed.
+                if not self.visible_idle_input_is_current(batch):
+                    return
+                self.visible_idle_input = None
+                attempted = True
+                if batch.surface.write_buffered_input(data) == len(data):
+                    notice = ""
+                else:
+                    notice = "Input may be incomplete. Inspect the terminal before retyping. Nothing will be replayed."
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if attempted:
+                notice = "Input result is uncertain. Inspect the terminal before retyping. Nothing will be replayed."
+        finally:
+            try:
+                self.expire_visible_idle_input(batch)
+                batch.refused = True
+                batch.data.clear()
+                if notice and not batch.expired:
+                    self.report_visible_idle_input(notice)
+                if promoted and not attempted:
+                    await self.return_unused_visible_idle_writer(batch, client)
+            finally:
+                if batch.expiry_timer is not None:
+                    batch.expiry_timer.cancel()
+                if self.visible_idle_input is batch:
+                    self.visible_idle_input = None
+
+    async def return_unused_visible_idle_writer(
+        self, batch: VisibleIdleInput, client: object | None,
+    ) -> None:
+        async with self.embedded_terminal_transition_lock:
+            if (
+                self.embedded_terminal_agent_id != batch.agent_id
+                or self.embedded_terminal_mapping_identity != batch.identity
+                or batch.surface.process is not client
+                or not self.embedded_terminal_writer_held
+                or self.visible_idle_draft_possible
+            ):
+                return
+            mapping = self.tmux_runtime_mapping_by_agent.get(batch.agent_id, {})
+            if (
+                self.embedded_terminal_v2_enabled
+                and self.active_agent_tab == "latest-tab"
+                and self.agent_selection_is_current(batch.agent_id, batch.generation)
+                and self.visible_terminal_identity(batch.agent_id, mapping) == batch.identity
+            ):
+                await self._attach_embedded_tmux_terminal(
+                    batch.agent_id, mapping, selection_generation=batch.generation,
+                    read_only=True, focus_on_attach=False,
+                )
+            else:
+                await self._detach_embedded_tmux_terminal(release_lease=True)
+
+    async def acquire_visible_terminal_writer(self, agent_id: str) -> dict[str, Any] | None:
+        # Settle the in-flight acquire before releasing on cancellation. The
+        # transition lock prevents a later local acquire from racing cleanup.
+        acquire = asyncio.create_task(self.acquire_tmux_writer_lease(agent_id))
+        try:
+            return await asyncio.shield(acquire)
+        except asyncio.CancelledError:
+            await acquire
+            await self.release_tmux_writer_lease(agent_id)
+            raise
 
     async def attach_embedded_tmux_terminal(
         self,
@@ -14931,6 +15899,83 @@ class AgentPBXTUI(App[None]):
         *,
         selection_generation: int | None = None,
     ) -> bool:
+        if not self.visible_idle_terminal:
+            return await self._attach_embedded_tmux_terminal(
+                agent_id, mapping, selection_generation=selection_generation,
+            )
+        generation = (
+            self.agent_selection_generation
+            if selection_generation is None else selection_generation
+        )
+        async with self.embedded_terminal_transition_lock:
+            if not self.agent_selection_is_current(agent_id, generation):
+                return False
+            identity = self.visible_terminal_identity(agent_id, mapping)
+            current = self.tmux_runtime_mapping_by_agent.get(agent_id)
+            if current is not mapping:
+                if (
+                    current is None or identity is None
+                    or self.visible_terminal_identity(agent_id, current) != identity
+                ):
+                    return False
+                mapping = current
+            if identity is None:
+                if self.embedded_terminal_agent_id == agent_id and not self.visible_idle_draft_possible:
+                    await self._detach_embedded_tmux_terminal(release_lease=True)
+                return False
+            if self.visible_idle_draft_possible:
+                surface = self.embedded_terminal_surface()
+                if (
+                    surface is None
+                    or self.visible_idle_writer_unverified
+                    or not self.retained_visible_idle_writer_is_current(agent_id)
+                ):
+                    return False
+                # Same live PTY, writer and exact identity after a local tab change.
+                self.embedded_terminal_selection_generation = generation
+                self.end_embedded_terminal_transition(agent_id)
+                surface.sync_geometry()
+                return True
+            draft = self.parked_visible_idle_drafts.get(agent_id)
+            if draft is not None:
+                current = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+                if (
+                    current is None
+                    or self.visible_terminal_identity(agent_id, current) is None
+                    or not self.agent_selection_is_current(agent_id, generation)
+                ):
+                    return False
+                if self.parked_visible_idle_writer_is_current(agent_id, draft, current):
+                    attached = await self._attach_embedded_tmux_terminal(
+                        agent_id, current, selection_generation=generation,
+                        writer_preacquired=True, resuming_draft=True,
+                    )
+                    if attached:
+                        del self.parked_visible_idle_drafts[agent_id]
+                        self.visible_idle_draft_possible = True
+                        self.visible_idle_write_pty_bytes = 0
+                    return attached
+                return await self._attach_embedded_tmux_terminal(
+                    agent_id, current, selection_generation=generation, read_only=True,
+                )
+            return await self._attach_embedded_tmux_terminal(
+                agent_id, mapping, selection_generation=generation, read_only=True,
+                preserve_writer=True,
+            )
+
+    async def _attach_embedded_tmux_terminal(
+        self,
+        agent_id: str,
+        mapping: dict[str, Any],
+        *,
+        selection_generation: int | None = None,
+        read_only: bool = False,
+        preserve_writer: bool = False,
+        writer_preacquired: bool = False,
+        resuming_draft: bool = False,
+        focus_on_attach: bool = True,
+    ) -> bool:
+        release_failed_writer = not read_only and not resuming_draft
         if (
             not self.embedded_terminal_v2_enabled
             or self.active_agent_tab != "latest-tab"
@@ -14945,17 +15990,34 @@ class AgentPBXTUI(App[None]):
                 )
             )
         ):
+            if writer_preacquired and release_failed_writer:
+                await self.release_tmux_writer_lease(agent_id)
             return False
+        identity = (
+            self.visible_terminal_identity(agent_id, mapping)
+            if self.visible_idle_terminal else None
+        )
         target = f"{mapping.get('server_id')}:{mapping.get('pane_id')}"
         surface = self.query_one_or_none(
             "#pbx-terminal-surface", PbxTerminalSurface
         )
         if surface is None:
+            if writer_preacquired and release_failed_writer:
+                await self.release_tmux_writer_lease(agent_id)
             return False
         if (
             self.embedded_terminal_agent_id == agent_id
             and self.embedded_terminal_target == target
+            and identity == self.embedded_terminal_mapping_identity
+            and (
+                not self.visible_idle_terminal
+                or self.embedded_terminal_selection_generation == selection_generation
+            )
             and surface.attached
+            and (
+                surface.read_only_client == read_only
+                or preserve_writer and self.visible_terminal_writer_is_current(agent_id)
+            )
         ):
             # The renewal timer owns lease refresh. Reacquiring on every pane
             # refresh caused database writes and event-stream churn while the
@@ -14964,15 +16026,31 @@ class AgentPBXTUI(App[None]):
             surface.sync_geometry()
             self.apply_tmux_class()
             return True
-        await self.detach_embedded_tmux_terminal(
-            release_lease=True,
-            preserve_transition=(
-                self.embedded_terminal_transition_agent_id == agent_id
-            ),
+        reuse_reader_layout = (
+            self.visible_idle_terminal and read_only and surface.attached
+            and target == self.embedded_terminal_target
+            and self.embedded_terminal_agent_id == agent_id
+            and identity is not None and identity == self.embedded_terminal_mapping_identity
+            and self.embedded_terminal_selection_generation == selection_generation
+            and self.screen.has_class("embedded-terminal")
+            and surface.size.width > 0 and surface.size.height > 0
         )
-        leased = await self.acquire_tmux_writer_lease(agent_id)
-        if leased is None:
-            return False
+        if reuse_reader_layout:
+            # Keep the same visible rectangle while replacing the consumed
+            # writer PTY. Its read-only successor need not wait for a redraw.
+            self.begin_embedded_terminal_transition(agent_id)
+        await self._detach_embedded_tmux_terminal(
+            release_lease=not writer_preacquired,
+            preserve_transition=self.embedded_terminal_transition_agent_id == agent_id,
+        )
+        if read_only:
+            leased = mapping
+        elif writer_preacquired:
+            leased = mapping
+        else:
+            leased = await self.acquire_tmux_writer_lease(agent_id)
+            if leased is None:
+                return False
         if (
             agent_id != self.selected_agent_id
             or self.active_agent_tab != "latest-tab"
@@ -14985,17 +16063,31 @@ class AgentPBXTUI(App[None]):
                 )
             )
         ):
-            await self.release_tmux_writer_lease(agent_id)
+            if release_failed_writer:
+                await self.release_tmux_writer_lease(agent_id)
             return False
         try:
             self.parked_tmux_writers.pop(agent_id, None)
             self.embedded_terminal_agent_id = agent_id
+            self.embedded_terminal_mapping_identity = identity
+            self.embedded_terminal_selection_generation = selection_generation
+            self.embedded_terminal_writer_held = writer_preacquired
             self.embedded_terminal_target = target
             self.apply_tmux_class()
-            if not await self.wait_for_embedded_terminal_layout(surface):
-                raise RuntimeError(
-                    "embedded terminal did not receive a visible layout rectangle"
-                )
+            if not reuse_reader_layout and not await self.wait_for_embedded_terminal_layout(surface):
+                # A passive tmux client ignores window size. During a tab
+                # handoff it can start before Textual calculates the content
+                # rectangle, then pick up the first real resize. Writable
+                # attachments and the native editor still require a rectangle.
+                tabs = self.query_one_or_none("#agent-tabs", TabbedContent)
+                if not (
+                    self.visible_idle_terminal and read_only
+                    and tabs is not None and tabs.active == "latest-tab"
+                    and tabs.get_pane("latest-tab").display and surface.display
+                ):
+                    raise RuntimeError(
+                        "embedded terminal did not receive a visible layout rectangle"
+                    )
             if (
                 agent_id != self.selected_agent_id
                 or self.active_agent_tab != "latest-tab"
@@ -15008,34 +16100,62 @@ class AgentPBXTUI(App[None]):
                     )
                 )
             ):
-                await self.release_tmux_writer_lease(agent_id)
-                self.embedded_terminal_agent_id = None
-                self.embedded_terminal_target = None
-                self.apply_tmux_class()
+                await self._detach_embedded_tmux_terminal(release_lease=release_failed_writer)
                 return False
-            surface.attach(
-                tmux_client_attach_command(leased),
-                target=target,
-                cwd=str(leased.get("cwd") or Path.home()),
-            )
+            if self.visible_idle_terminal:
+                current = self.tmux_runtime_mapping_by_agent.get(agent_id, {})
+                if (
+                    self.visible_terminal_identity(agent_id, current) != identity
+                    or writer_preacquired
+                    and not self.accept_visible_terminal_writer(agent_id, identity, current)
+                ):
+                    await self._detach_embedded_tmux_terminal(release_lease=release_failed_writer)
+                    return False
+                surface.attach(
+                    tmux_client_attach_command(leased, read_only=read_only),
+                    target=target,
+                    cwd=str(leased.get("cwd") or Path.home()),
+                    read_only=read_only,
+                )
+                if not read_only:
+                    surface.input_guard = lambda: (
+                        self.visible_idle_input is None
+                        and self.visible_terminal_writer_is_current(agent_id)
+                    )
+                    surface.input_attempted = self.mark_visible_idle_input_attempted
+            else:
+                surface.attach(
+                    tmux_client_attach_command(leased),
+                    target=target,
+                    cwd=str(leased.get("cwd") or Path.home()),
+                )
             surface.set_scroll_mode(self.embedded_terminal_scroll_mode)
+        except asyncio.CancelledError:
+            await self._detach_embedded_tmux_terminal(release_lease=release_failed_writer)
+            raise
         except Exception as exc:
-            self.embedded_terminal_agent_id = None
-            self.embedded_terminal_target = None
-            self.apply_tmux_class()
-            await self.release_tmux_writer_lease(agent_id)
+            await self._detach_embedded_tmux_terminal(release_lease=release_failed_writer)
             self.tmux_runtime_mapping_error_by_agent[agent_id] = str(exc)
-            surface.detach()
             return False
         self.embedded_terminal_transition_agent_id = None
         self.apply_tmux_class()
         status = self.query_one_or_none("#tmux-status", Static)
         if status is not None:
-            status.update(
-                f"Tmux: native {leased.get('pane_id')} · F3 Tabs/Tab terminal · "
-                "Ctrl+P palette · PgUp history · Ctrl+J newline"
-            )
-        surface.focus()
+            controls = "F3 Tabs/Tab terminal · Ctrl+P palette · PgUp history · Ctrl+J newline"
+            if read_only:
+                if agent_id in self.parked_visible_idle_drafts:
+                    controls = "Read-only · Paused draft writer unavailable · Check this pane"
+                else:
+                    controls = "Read-only · Type or paste to take input · Ctrl+P for manual control"
+            elif self.visible_idle_terminal:
+                controls = "Writer · Ctrl+P → /tmux return to view"
+            status.update(f"Tmux: native {leased.get('pane_id')} · {controls}")
+        if focus_on_attach:
+            surface.focus()
+        if self.visible_idle_terminal and not read_only:
+            self.set_tmux_writer_warning("")
+        elif self.visible_idle_terminal and agent_id in self.parked_visible_idle_drafts:
+            self.set_tmux_writer_warning(VISIBLE_IDLE_DRAFT_WRITER_WARNING)
         return True
 
     async def detach_embedded_tmux_terminal(
@@ -15044,7 +16164,39 @@ class AgentPBXTUI(App[None]):
         release_lease: bool,
         preserve_transition: bool = False,
     ) -> None:
+        if self.visible_idle_terminal:
+            async with self.embedded_terminal_transition_lock:
+                if self.visible_idle_draft_possible and not (self.shutting_down or self.host_liveness_lost):
+                    self.end_embedded_terminal_transition()
+                    self.notify("Native draft custody retained. Clear or submit before Return to View.", severity="warning")
+                    return
+                await self._detach_embedded_tmux_terminal(
+                    release_lease=release_lease, preserve_transition=preserve_transition,
+                )
+        else:
+            await self._detach_embedded_tmux_terminal(
+                release_lease=release_lease, preserve_transition=preserve_transition,
+            )
+
+    async def detach_terminal_after_latest_exit(self, generation: int) -> None:
+        # A queued tab-exit worker may run after the user returns to Latest
+        # or changes agents. Recheck under the same lock used for attach.
+        async with self.embedded_terminal_transition_lock:
+            if (
+                self.agent_selection_generation == generation
+                and self.active_agent_tab != "latest-tab"
+                and not self.visible_idle_draft_possible
+            ):
+                await self._detach_embedded_tmux_terminal(release_lease=True)
+
+    async def _detach_embedded_tmux_terminal(
+        self,
+        *,
+        release_lease: bool,
+        preserve_transition: bool = False,
+    ) -> None:
         agent_id = self.embedded_terminal_agent_id
+        held_writer = not self.visible_idle_terminal or self.embedded_terminal_writer_held
         self.clear_embedded_terminal_scroll_requests()
         surface = self.query_one_or_none(
             "#pbx-terminal-surface", PbxTerminalSurface
@@ -15055,9 +16207,23 @@ class AgentPBXTUI(App[None]):
             self.embedded_terminal_transition_agent_id = None
         self.embedded_terminal_agent_id = None
         self.embedded_terminal_target = None
+        self.embedded_terminal_mapping_identity = None
+        self.embedded_terminal_selection_generation = None
+        self.embedded_terminal_writer_held = False
+        self.visible_idle_draft_possible = False
+        self.visible_idle_write_pty_bytes = None
+        self.visible_idle_writer_unverified = False
+        self.embedded_terminal_writer_expires_at = 0.0
+        self.embedded_terminal_writer_monotonic_deadline = 0.0
+        self.set_tmux_writer_warning("")
         self.apply_tmux_class()
-        if release_lease and agent_id:
-            await self.release_tmux_writer_lease(agent_id)
+        if release_lease and agent_id and held_writer:
+            released = await self.release_tmux_writer_lease(agent_id)
+            if self.visible_idle_terminal and not released and not self.shutting_down:
+                self.notify(
+                    "Writer release could not be confirmed. Input is disabled while it expires.",
+                    severity="warning",
+                )
 
     def should_smooth_terminal_handoff(
         self,
@@ -15082,6 +16248,8 @@ class AgentPBXTUI(App[None]):
 
     def begin_embedded_terminal_transition(self, agent_id: str) -> None:
         self.embedded_terminal_transition_agent_id = agent_id
+        if self.active_agent_tab == "latest-tab":
+            self.reserve_latest_native_input(agent_id)
         surface = self.query_one_or_none(
             "#pbx-terminal-surface", PbxTerminalSurface
         )
@@ -15195,6 +16363,8 @@ class AgentPBXTUI(App[None]):
             EMBEDDED_TERMINAL_SCROLL_MAX_LINES,
             max(1, abs(ticks)) * EMBEDDED_TERMINAL_SCROLL_LINES_PER_TICK,
         )
+        if not self.visible_terminal_allows_direct_input(agent_id):
+            return False
         try:
             acted = await asyncio.to_thread(
                 tmux_support.scroll_pane_copy_mode,
@@ -15237,6 +16407,8 @@ class AgentPBXTUI(App[None]):
         ):
             self.notify("The embedded tmux target no longer matches its mapping.", severity="warning")
             return False
+        if not self.visible_terminal_allows_direct_input(agent_id):
+            return False
         try:
             await asyncio.to_thread(
                 tmux_support.enter_pane_copy_mode,
@@ -15252,6 +16424,8 @@ class AgentPBXTUI(App[None]):
         return True
 
     def park_embedded_tmux_writer(self) -> bool:
+        if self.visible_idle_terminal:
+            return False
         agent_id = self.embedded_terminal_agent_id
         mapping = self.tmux_runtime_mapping_by_agent.get(agent_id or "")
         if (
@@ -15324,8 +16498,14 @@ class AgentPBXTUI(App[None]):
                 self.parked_tmux_writers[agent_id] = renewed
 
     def schedule_tmux_writer_lease_renewal(self) -> None:
+        agent_id = self.embedded_terminal_agent_id
+        active_writer = (
+            agent_id is not None
+            and agent_id not in self.tmux_stop_in_progress_agent_ids
+            and (not self.visible_idle_terminal or self.embedded_terminal_writer_held)
+        )
         if self.host_liveness_lost or not (
-            self.embedded_terminal_agent_id or self.parked_tmux_writers
+            active_writer or self.parked_visible_idle_drafts or self.parked_tmux_writers
         ):
             return
         self.run_async_worker(
@@ -15336,48 +16516,115 @@ class AgentPBXTUI(App[None]):
         )
 
     async def renew_embedded_tmux_writer_lease_if_active(self) -> None:
+        if self.visible_idle_terminal:
+            async with self.embedded_terminal_transition_lock:
+                if not await self.check_terminal_writer_host_liveness():
+                    return
+                fallback = await self._renew_embedded_tmux_writer_lease_if_active()
+                await self.renew_parked_visible_idle_writers()
+            if fallback is not None and fallback == self.selected_agent_id:
+                await self.load_tmux_capture(fallback)
+        elif await self.check_terminal_writer_host_liveness():
+            await self.renew_parked_tmux_writers()
+            await self._renew_embedded_tmux_writer_lease_if_active()
+
+    async def check_terminal_writer_host_liveness(self) -> bool:
+        if self.shutting_down or self.host_liveness_lost:
+            return False
+        if self.host_terminal_identity is None:
+            return True
+        liveness = await asyncio.to_thread(
+            ui_runtime.assess_tui_host_terminal_identity, self.host_terminal_identity,
+        )
+        if liveness.live:
+            return True
+        self.host_liveness_lost = True
+        if self.tmux_writer_lease_timer is not None:
+            self.tmux_writer_lease_timer.stop()
+            self.tmux_writer_lease_timer = None
+        diagnostic, notice = ui_runtime.orphan_tui_host_diagnostics(liveness.reason_code)
         agent_id = self.embedded_terminal_agent_id
-        if (
-            self.host_liveness_lost
-            or (not agent_id and not self.parked_tmux_writers)
-        ):
-            return
-        if self.host_terminal_identity is not None:
-            liveness = await asyncio.to_thread(
-                ui_runtime.assess_tui_host_terminal_identity,
-                self.host_terminal_identity,
-            )
-            if not liveness.live:
-                self.host_liveness_lost = True
-                if self.tmux_writer_lease_timer is not None:
-                    self.tmux_writer_lease_timer.stop()
-                    self.tmux_writer_lease_timer = None
-                diagnostic, notice = ui_runtime.orphan_tui_host_diagnostics(
-                    liveness.reason_code
-                )
-                if agent_id:
-                    self.tmux_runtime_mapping_error_by_agent[agent_id] = diagnostic
-                await self.detach_embedded_tmux_terminal(release_lease=True)
-                self.notify(notice, severity="error")
-                self.exit()
+        if agent_id is not None:
+            self.tmux_runtime_mapping_error_by_agent[agent_id] = diagnostic
+        await self._detach_embedded_tmux_terminal(release_lease=True)
+        self.notify(notice, severity="error")
+        self.exit()
+        return False
+
+    async def renew_parked_visible_idle_writers(self) -> None:
+        for agent_id, draft in tuple(self.parked_visible_idle_drafts.items()):
+            if self.shutting_down or self.host_liveness_lost:
                 return
-        await self.renew_parked_tmux_writers()
-        if not agent_id or agent_id in self.tmux_stop_in_progress_agent_ids:
-            return
-        if self.embedded_terminal_surface() is None:
-            await self.detach_embedded_tmux_terminal(release_lease=True)
-            return
-        mapping = await self.acquire_tmux_writer_lease(agent_id)
+            if time.monotonic() >= draft.monotonic_deadline:
+                continue
+            mapping = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+            if not self.parked_visible_idle_writer_is_current(agent_id, draft, mapping):
+                continue
+            leased = await self.acquire_visible_terminal_writer(agent_id)
+            if leased is None:
+                continue
+            if self.visible_terminal_identity(agent_id, leased) != draft.identity:
+                if leased.get("writer_client_id") == self.tmux_terminal_client_id:
+                    await self.release_tmux_writer_lease(agent_id)
+                continue
+            renewed = self.verified_visible_idle_writer_lease(agent_id, draft.identity, leased)
+            if renewed is not None:
+                self.parked_visible_idle_drafts[agent_id] = renewed
+
+    async def _renew_embedded_tmux_writer_lease_if_active(self) -> str | None:
+        agent_id = self.embedded_terminal_agent_id
+        if self.host_liveness_lost or not agent_id or agent_id in self.tmux_stop_in_progress_agent_ids:
+            return None
+        if self.visible_idle_terminal and not self.embedded_terminal_writer_held:
+            return None
+        retain_draft = self.visible_idle_terminal and self.visible_idle_draft_possible
+        if self.embedded_terminal_surface() is None and not retain_draft:
+            await self._detach_embedded_tmux_terminal(release_lease=True)
+            return None
+        if self.visible_idle_terminal:
+            observed = None
+            if retain_draft and self.retained_visible_idle_writer_is_current(agent_id):
+                observed = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+                surface = self.query_one_or_none("#pbx-terminal-surface", PbxTerminalSurface)
+                if surface is None or not surface.attached or surface.read_only_client:
+                    observed = None
+            mapping = (
+                await self.acquire_visible_terminal_writer(agent_id)
+                if (not retain_draft or observed is not None)
+                and self.retained_visible_idle_writer_is_current(agent_id) else None
+            )
+            if mapping is not None and not self.accept_visible_terminal_writer(
+                agent_id, self.embedded_terminal_mapping_identity, mapping,
+            ):
+                mapping = None
+        else:
+            mapping = await self.acquire_tmux_writer_lease(agent_id)
+        if mapping is None and retain_draft:
+            if not self.visible_idle_writer_unverified:
+                self.notify(
+                    "Writer custody is unverified. Input is blocked and the existing lease may expire. "
+                    "Inspect the original pane before returning to view.",
+                    severity="warning",
+                )
+            self.visible_idle_writer_unverified = True
+            self.set_tmux_writer_warning(VISIBLE_IDLE_DRAFT_WRITER_WARNING)
+            return None
         if mapping is None:
-            await self.detach_embedded_tmux_terminal(release_lease=True)
+            await self._detach_embedded_tmux_terminal(release_lease=True)
             self.notify(
                 f"Embedded terminal writer lease was lost for {agent_id}; using capture fallback.",
                 severity="warning",
             )
+            if self.visible_idle_terminal:
+                return agent_id
             await self.load_tmux_capture(agent_id)
-            return
-        if self.embedded_terminal_surface() is None:
-            await self.detach_embedded_tmux_terminal(release_lease=True)
+            return None
+        if self.visible_idle_writer_unverified:
+            self.set_tmux_writer_warning("")
+        self.visible_idle_writer_unverified = False
+        if self.embedded_terminal_surface() is None and not retain_draft:
+            await self._detach_embedded_tmux_terminal(release_lease=True)
+        return None
 
     async def resolve_runtime_pop_client(
         self,
@@ -15422,6 +16669,12 @@ class AgentPBXTUI(App[None]):
         agent_id = self.selected_agent_id
         if not agent_id:
             self.notify("Select an Agent or Operator first.", severity="warning")
+            return False
+        if direction == "out" and self.visible_idle_input_target(agent_id):
+            self.notify(
+                "Use Take Input on Latest in visible-idle mode. Pop-out leaves its writer guard.",
+                severity="warning",
+            )
             return False
         mapping = await self.fetch_tmux_runtime_mapping(agent_id)
         if mapping is None:
@@ -16672,6 +17925,9 @@ class AgentPBXTUI(App[None]):
         )
 
     async def send_escape_to_operator_scope(self, agent_id: str) -> bool:
+        if self.visible_idle_input_target(agent_id):
+            # The ordinary single-pane Escape path checks the selected writer.
+            return False
         agent = self.agents.get(agent_id)
         if (
             agent is None
@@ -16730,13 +17986,20 @@ class AgentPBXTUI(App[None]):
         message: str,
         *,
         status: Static | None = None,
+        tmux_bin: str = "tmux",
+        socket_path: str | None = None,
     ) -> bool:
+        runtime_kwargs = (
+            {"tmux_bin": tmux_bin, "socket_path": socket_path}
+            if socket_path is not None or tmux_bin != "tmux"
+            else self.runtime_tmux_command_kwargs_for_pane(pane_id)
+        )
         try:
             await asyncio.to_thread(
                 tmux_support.send_text,
                 pane_id,
                 message,
-                **self.runtime_tmux_command_kwargs_for_pane(pane_id),
+                **runtime_kwargs,
             )
         except Exception as exc:
             if status is not None:
@@ -17151,6 +18414,24 @@ class AgentPBXTUI(App[None]):
         shell_parts = shlex.split(self.operator_codex_command())
         return shlex.join([*shell_parts, *argv[1:]])
 
+    def local_caller_codex_launcher(self, agent_id: str) -> str | None:
+        """Read a caller launcher pinned by the local TUI owner."""
+        configured = os.getenv("AGENT_PBX_TUI_CALLER_CODEX_LAUNCHERS")
+        if not configured:
+            return None
+        try:
+            launchers = json.loads(configured)
+        except ValueError as exc:
+            raise RuntimeError("Invalid local caller Codex launcher configuration") from exc
+        if not isinstance(launchers, dict):
+            raise RuntimeError("Local caller Codex launchers must be a JSON object")
+        if agent_id not in launchers:
+            return None
+        launcher = launchers[agent_id]
+        if not isinstance(launcher, str) or not Path(launcher).is_absolute():
+            raise RuntimeError(f"The local Codex launcher for {agent_id} must be an absolute path")
+        return shlex.quote(launcher)
+
     def resolved_codex_launch_command(self, codex_command: str) -> tuple[str, str]:
         """Return an absolute Codex command and the PATH needed by its launcher.
 
@@ -17405,6 +18686,7 @@ class AgentPBXTUI(App[None]):
         *,
         tmux_bin: str,
         socket_path: str | None,
+        redact: Sequence[str] = (),
     ) -> tuple[str, bool]:
         """Describe a retained process exit and classify Codex lease failures."""
 
@@ -17427,6 +18709,9 @@ class AgentPBXTUI(App[None]):
             capture_error = f"; terminal capture failed: {exc}"
         else:
             capture_error = ""
+        lease_conflict = self.codex_session_lease_conflict_detected(captured)
+        for value in redact:
+            captured = captured.replace(value, "[redacted]")
         status_detail = (
             f" with status {exit_status}" if exit_status is not None else ""
         )
@@ -17436,7 +18721,7 @@ class AgentPBXTUI(App[None]):
             f"{pane_id} exited{status_detail} before Codex resume stabilized"
             f"{output_detail}{capture_error}"
         )
-        return detail, self.codex_session_lease_conflict_detected(captured)
+        return detail, lease_conflict
 
     async def tmux_pane_has_codex_session_lease_conflict(
         self,
@@ -17589,7 +18874,7 @@ class AgentPBXTUI(App[None]):
         label: str,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
-        rollback_command: str = "",
+        rollback_command: str | Sequence[str] = "",
         rollback_cwd: str | None = None,
         rollback_env: Mapping[str, str] | None = None,
         tmux_bin: str = "tmux",
@@ -17601,6 +18886,9 @@ class AgentPBXTUI(App[None]):
                 f"refused to restart {label}: no fully qualified managed tmux "
                 "socket was supplied; no process was replaced"
             )
+        argv = shlex.split(command)
+        if not argv or not argv[0]:
+            raise ValueError("Codex restart command has no executable")
         failures: list[str] = []
         lease_conflict = False
         attempts = max(1, CODEX_RESTART_LAUNCH_ATTEMPTS)
@@ -17608,6 +18896,12 @@ class AgentPBXTUI(App[None]):
             "tmux_bin": tmux_bin,
             "socket_path": socket_path,
         }
+        launch_tokens = tuple(dict.fromkeys(
+            value
+            for launch_env in (env, rollback_env)
+            for key in (AGENT_PBX_TOKEN_ENV, MESSAGING_TOKEN_ENV, WORKERBEE_GATEWAY_TOKEN_ENV)
+            if (value := (launch_env or {}).get(key))
+        ))
         pane_guarded = await asyncio.to_thread(
             tmux_support.pane_exists,
             pane_id,
@@ -17641,7 +18935,7 @@ class AgentPBXTUI(App[None]):
                     await asyncio.to_thread(
                         tmux_support.respawn_pane,
                         pane_id,
-                        command=command,
+                        command=argv,
                         cwd=cwd,
                         env=env,
                         **runtime_kwargs,
@@ -17680,19 +18974,14 @@ class AgentPBXTUI(App[None]):
                                 break
                             replacement_ready = True
                             return pane_id
-                        exit_status = await asyncio.to_thread(
-                            tmux_support.pane_dead_status,
+                        detail, lease_conflict = await self.retained_tmux_pane_failure(
                             pane_id,
+                            redact=launch_tokens,
                             **runtime_kwargs,
                         )
-                        status_detail = (
-                            f" with status {exit_status}"
-                            if exit_status is not None
-                            else ""
-                        )
-                        failures.append(
-                            f"{pane_id} exited{status_detail} before Codex restart stabilized"
-                        )
+                        failures.append(detail)
+                        if lease_conflict:
+                            break
                 if attempt < attempts and CODEX_RESTART_RETRY_SECONDS > 0:
                     await asyncio.sleep(CODEX_RESTART_RETRY_SECONDS)
 
@@ -17714,18 +19003,34 @@ class AgentPBXTUI(App[None]):
                         pane_id,
                         **runtime_kwargs,
                     )
+                    if not restored:
+                        detail, _ = await self.retained_tmux_pane_failure(
+                            pane_id, redact=launch_tokens, **runtime_kwargs
+                        )
+                        rollback_detail = f"; rollback failed: {detail}"
+                    if restored and await self.tmux_pane_has_codex_session_lease_conflict(
+                        pane_id, **runtime_kwargs
+                    ):
+                        restored = False
+                        rollback_detail = "; rollback opened Codex's conversation lease dialog"
+                    if restored and not await self.refresh_tmux_runtime_mapping_after_restart(
+                        label, pane_id
+                    ):
+                        restored = False
+                        rollback_detail = "; rollback ran but its managed mapping could not be refreshed"
                 except Exception as exc:
                     rollback_detail = f"; rollback failed: {exc}"
                 else:
-                    rollback_detail = (
-                        "; restored the prior command in the original pane"
-                        if restored
-                        else "; rollback command did not stay running"
-                    )
+                    if not rollback_detail:
+                        rollback_detail = (
+                            "; restored the prior command in the original pane"
+                            if restored
+                            else "; rollback command did not stay running"
+                        )
             detail = "; ".join(failures[-3:]) or "replacement pane did not stay running"
             error_type = CodexSessionLeaseConflictError if lease_conflict else RuntimeError
             raise error_type(
-                f"{label} in-place relaunch failed after {attempts} attempt(s): "
+                f"{label} in-place relaunch failed after {attempt} attempt(s): "
                 f"{detail}{rollback_detail}"
             )
         finally:
@@ -17763,14 +19068,14 @@ class AgentPBXTUI(App[None]):
         *,
         tmux_bin: str = "tmux",
         socket_path: str | None = None,
-    ) -> str:
+    ) -> list[str]:
         """Capture a transient rollback command without persisting launch details."""
         try:
             runtime_kwargs: dict[str, str | None] = {}
             if socket_path is not None or tmux_bin != "tmux":
                 runtime_kwargs = {"tmux_bin": tmux_bin, "socket_path": socket_path}
             return await asyncio.to_thread(
-                tmux_support.pane_start_command,
+                tmux_support.pane_start_argv,
                 pane_id,
                 **runtime_kwargs,
             )
@@ -17932,6 +19237,97 @@ class AgentPBXTUI(App[None]):
         self.tmux_runtime_mapping_error_by_agent.pop(agent_id, None)
         return True
 
+    async def prepare_agent_message_launch(
+        self, agent_id: str, session_id: str, mcp_url: str, *, caller: bool
+    ) -> tuple[str | None, dict[str, str]]:
+        """Get the Agent's own messaging credential without involving WorkerBee."""
+        scope_requested = agent_id in configured_scope_requesters()
+        if not session_id or os.getenv("AGENT_PBX_MESSAGING_ENABLED") != "1":
+            if scope_requested:
+                raise RuntimeError(f"Managed scope for {agent_id} requires messaging and a retained Codex session.")
+            return None, {}
+        client = self.api_client()
+        try:
+            response = await client.post(
+                f"/v2/agents/{quote(agent_id, safe='')}/messaging-credential",
+                json={"codex_session_id": session_id},
+                headers=auth_headers(self.token),
+                timeout=10,
+            )
+            response.raise_for_status()
+            issued = response.json()
+            if not isinstance(issued, dict):
+                raise ValueError("invalid messaging credential response")
+            token = issued["token"]
+            if not isinstance(token, str) or not token:
+                raise ValueError("empty messaging credential")
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            raise RuntimeError(
+                f"Unable to prepare Agent PBX messaging for {agent_id}: "
+                f"{type(exc).__name__}"
+            ) from exc
+        server = "agent-pbx" if caller else "agent-pbx-messages"
+        token_env = AGENT_PBX_TOKEN_ENV if caller else MESSAGING_TOKEN_ENV
+        tools = (*CALLER_AGENT_PBX_APPROVED_TOOLS, *MESSAGE_TOOLS) if caller else MESSAGE_TOOLS
+        if scope_requested:
+            try:
+                await self.verify_scoped_message_catalogue(client, mcp_url, token)
+            except RuntimeError as exc:
+                token_id = issued.get("token_id")
+                if isinstance(token_id, str) and token_id:
+                    try:
+                        revoked = await client.post(
+                            f"/v2/remote/tokens/{quote(token_id, safe='')}/revoke",
+                            json={}, headers=auth_headers(self.token), timeout=5,
+                        )
+                        revoked.raise_for_status()
+                    except httpx.HTTPError:
+                        raise RuntimeError(
+                            f"Scoped MCP preflight failed for {agent_id}: {exc}. "
+                            "Temporary credential cleanup could not be verified."
+                        ) from None
+                raise RuntimeError(f"Scoped MCP preflight failed for {agent_id}: {exc}") from None
+            tools = (*tools, *SCOPE_TOOLS)
+        override = codex_config_override(
+            f"mcp_servers.{server}",
+            {
+                "url": mcp_url,
+                "bearer_token_env_var": token_env,
+                "enabled_tools": list(tools),
+                "default_tools_approval_mode": "approve",
+            },
+        )
+        return override, {token_env: token}
+
+    @staticmethod
+    async def verify_scoped_message_catalogue(
+        client: httpx.AsyncClient, mcp_url: str, token: str,
+    ) -> None:
+        try:
+            response = await client.post(
+                mcp_url.rstrip("/") + "/",
+                headers={
+                    **auth_headers(token),
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2025-03-26",
+                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                timeout=5,
+            )
+            response.raise_for_status()
+            if response.headers.get("content-type", "").startswith("text/event-stream"):
+                payload = json.loads(next(
+                    line[6:] for line in response.text.splitlines() if line.startswith("data: ")
+                ))
+            else:
+                payload = response.json()
+            available = {tool["name"] for tool in payload["result"]["tools"]}
+        except (httpx.HTTPError, KeyError, StopIteration, TypeError, ValueError):
+            raise RuntimeError("the issued credential could not list managed tools") from None
+        missing = set((*MESSAGE_TOOLS, *SCOPE_TOOLS)) - available
+        if missing:
+            raise RuntimeError(f"the issued credential is missing {', '.join(sorted(missing))}")
+
     async def relaunch_operator_root_codex(
         self,
         agent_id: str,
@@ -18021,6 +19417,15 @@ class AgentPBXTUI(App[None]):
         launch_config_overrides.extend(
             codex_model_preset_config_overrides(effective_model_preset)
         )
+        try:
+            message_override, message_env = await self.prepare_agent_message_launch(
+                agent_id, target.session_id, mcp_url, caller=False
+            )
+        except RuntimeError as exc:
+            self.notify(str(exc), severity="error")
+            return False
+        if message_override is not None:
+            launch_config_overrides.append(message_override)
         env = self.operator_launch_env(
             agent_id=agent_id,
             cwd=cwd,
@@ -18028,6 +19433,7 @@ class AgentPBXTUI(App[None]):
             model_preset=effective_model_preset,
             workerbee_gateway_binding=workerbee_gateway_binding,
         )
+        env.update(message_env)
         env["AGENT_PBX_RESUME_CODEX_SESSION_ID"] = target.session_id
         rollback_env = self.operator_launch_env(
             agent_id=agent_id,
@@ -18154,12 +19560,24 @@ class AgentPBXTUI(App[None]):
                 fork_purpose=fork_purpose,
                 access_mode=access_mode,
             )
+            reviewed_workspace_set_digest = None
+            if (
+                git_admin_plan is not None
+                and metadata.get("operator_authority_profile") == "trusted-workbench"
+                and metadata.get("operator_authority_requires_restart")
+            ):
+                reviewed_workspace_set_digest = await self.review_pending_fork_workspace(
+                    agent_id, metadata, git_admin_plan,
+                )
         except LinkedWorktreeQualificationError as exc:
             self.notify(
                 f"Refused to restart {agent_id}: linked-worktree Git administration "
                 f"did not qualify. {exc}",
                 severity="error",
             )
+            return False
+        except (httpx.HTTPError, ValueError) as exc:
+            self.notify(f"Workspace review failed for {agent_id}. {exc}", severity="error")
             return False
         unsafe_persisted_fork_session = (
             str(metadata.get("fork_codex_session_id") or "").strip()
@@ -18234,6 +19652,7 @@ class AgentPBXTUI(App[None]):
                 workerbee_gateway_binding=workerbee_gateway_binding,
                 authority_metadata=metadata,
                 linked_git_admin_plan=git_admin_plan,
+                reviewed_workspace_set_digest=reviewed_workspace_set_digest,
             )
         )
         launch_config_overrides.extend(
@@ -18242,6 +19661,15 @@ class AgentPBXTUI(App[None]):
         launch_config_overrides.extend(
             self.linked_edit_fork_config_overrides(git_admin_plan, metadata)
         )
+        try:
+            message_override, message_env = await self.prepare_agent_message_launch(
+                agent_id, target.session_id if target else "", mcp_url, caller=False
+            )
+        except RuntimeError as exc:
+            self.notify(str(exc), severity="error")
+            return False
+        if message_override is not None:
+            launch_config_overrides.append(message_override)
         sandbox = operator_authority_sandbox(metadata)
 
         def build_bootstrap(mode: str) -> str:
@@ -18319,6 +19747,7 @@ class AgentPBXTUI(App[None]):
                 launch_env["AGENT_PBX_RESUME_CODEX_SESSION_ID"] = (
                     resume_target.session_id
                 )
+            launch_env.update(message_env)
             return launch_env
 
         command = build_command(review_launch_mode, target)
@@ -18503,11 +19932,17 @@ class AgentPBXTUI(App[None]):
             )
             return False
         cwd = str(metadata.get("cwd") or pane.cwd or os.getcwd()).strip()
-        codex_command = await self.codex_command_for_agent_restart(
-            agent,
-            pane,
-            allow_default=True,
-        )
+        try:
+            local_launcher = self.local_caller_codex_launcher(agent_id)
+            if local_launcher is not None:
+                codex_command, launch_path = self.resolved_codex_launch_command(local_launcher)
+            else:
+                codex_command = await self.codex_command_for_agent_restart(
+                    agent, pane, allow_default=True
+                )
+        except RuntimeError as exc:
+            self.notify(f"Unable to prepare the Codex launcher for {agent_id}: {exc}", severity="error")
+            return False
         if not codex_command:
             self.notify(
                 f"{agent_id} has no recoverable Codex launch command; send /quit manually.",
@@ -18523,11 +19958,15 @@ class AgentPBXTUI(App[None]):
             return False
         mcp_url = agent_pbx_mcp_url(self.server)
         try:
+            message_override, message_env = await self.prepare_agent_message_launch(
+                agent_id, session_id, mcp_url, caller=True
+            )
             workerbee_gateway_binding = await self.prepare_workerbee_gateway_launch(
                 agent_id=agent_id,
                 project=str(agent.get("project") or Path(cwd).name),
                 codex_session_id=session_id,
                 profile=workerbee_profile,
+                source_root=cwd if local_launcher is not None else None,
             )
         except RuntimeError as exc:
             self.notify(str(exc), severity="error")
@@ -18540,14 +19979,19 @@ class AgentPBXTUI(App[None]):
             codex_home=self.codex_home_dir(),
             workerbee_gateway_binding=workerbee_gateway_binding,
         )
-        config_overrides.extend(
-            codex_model_preset_config_overrides(effective_model_preset)
-        )
+        if message_override is not None:
+            config_overrides = [
+                override for override in config_overrides
+                if not override.startswith("mcp_servers.agent-pbx=")
+            ]
+            config_overrides.append(message_override)
         command = self.operator_resume_command(
             codex_command,
             session_id,
             cd=cwd,
-            config_overrides=config_overrides,
+            config_overrides=[
+                *config_overrides, *codex_model_preset_config_overrides(effective_model_preset)
+            ],
         )
         env = self.caller_runtime_env(
             agent_id=agent_id,
@@ -18558,11 +20002,38 @@ class AgentPBXTUI(App[None]):
             workerbee_profile=workerbee_profile,
             workerbee_gateway_binding=workerbee_gateway_binding,
         )
-        try:
-            rollback_command = await self.restart_rollback_command(
-                pane.pane_id,
-                **runtime_kwargs,
+        env.update(message_env)
+        rollback_env = None
+        if local_launcher is not None:
+            env["PATH"] = launch_path
+            env["AGENT_PBX_RESUME_CODEX_SESSION_ID"] = session_id
+            # A pane created by a one-use launcher can retain its spent
+            # bootstrap command. Rebuild from the same admitted launcher,
+            # current gateway lease, and the previous model selection.
+            prior_preset = codex_model_preset_from_metadata(metadata)
+            rollback_command = shlex.split(self.operator_resume_command(
+                codex_command,
+                session_id,
+                cd=cwd,
+                config_overrides=[
+                    *config_overrides, *codex_model_preset_config_overrides(prior_preset)
+                ],
+            ))
+            rollback_env = self.caller_runtime_env(
+                agent_id=agent_id,
+                project=str(agent.get("project") or Path(cwd).name),
+                cwd=cwd,
+                mcp_url=mcp_url,
+                model_preset=prior_preset,
+                workerbee_profile=workerbee_profile,
+                workerbee_gateway_binding=workerbee_gateway_binding,
             )
+            rollback_env.update(message_env, PATH=launch_path, AGENT_PBX_RESUME_CODEX_SESSION_ID=session_id)
+        try:
+            if local_launcher is None:
+                rollback_command = await self.restart_rollback_command(
+                    pane.pane_id, **runtime_kwargs
+                )
             new_pane_id = await self.respawn_restart_pane(
                 pane_id=pane.pane_id,
                 command=command,
@@ -18570,12 +20041,14 @@ class AgentPBXTUI(App[None]):
                 cwd=cwd,
                 env=env,
                 rollback_command=rollback_command,
-                rollback_cwd=pane.cwd or cwd,
+                rollback_cwd=cwd if local_launcher is not None else pane.cwd or cwd,
+                rollback_env=rollback_env,
                 **runtime_kwargs,
             )
         except Exception as exc:
-            self.notify(f"Unable to relaunch {agent_id}: {exc}", severity="error")
-            return False
+            return self.record_runtime_migration_failure(
+                agent_id, f"Unable to relaunch {agent_id}: {exc}"
+            )
         self.tmux_agent_targets[agent_id] = new_pane_id
         self.tmux_manual_override_agent_ids.add(agent_id)
         self.tmux_detached_agent_ids.discard(agent_id)
@@ -18852,10 +20325,12 @@ class AgentPBXTUI(App[None]):
             model_preset,
             operator=self.agent_type(agent) == OPERATOR_AGENT_TYPE,
         )
-        codex_command = self.codex_command_on_current_shell(
-            str(metadata.get("codex_command") or self.operator_codex_command())
-        )
         try:
+            is_caller = self.agent_type(agent) != OPERATOR_AGENT_TYPE
+            local_launcher = self.local_caller_codex_launcher(agent_id) if is_caller else None
+            codex_command = local_launcher or self.codex_command_on_current_shell(
+                str(metadata.get("codex_command") or self.operator_codex_command())
+            )
             codex_command, codex_launch_path = self.resolved_codex_launch_command(
                 codex_command
             )
@@ -18873,6 +20348,7 @@ class AgentPBXTUI(App[None]):
                 project=str(agent.get("project") or Path(cwd).name),
                 codex_session_id=session_id,
                 profile=workerbee_profile,
+                source_root=cwd if local_launcher is not None else None,
             )
         except RuntimeError as exc:
             return self.record_runtime_migration_failure(
@@ -18993,6 +20469,21 @@ class AgentPBXTUI(App[None]):
             )
         overrides.extend(self.linked_edit_fork_config_overrides(git_admin_plan, metadata))
         overrides.extend(codex_model_preset_config_overrides(preset))
+        try:
+            message_override, message_env = await self.prepare_agent_message_launch(
+                agent_id, session_id, mcp_url,
+                caller=self.agent_type(agent) != OPERATOR_AGENT_TYPE,
+            )
+        except RuntimeError as exc:
+            return self.record_runtime_migration_failure(agent_id, str(exc))
+        if message_override is not None:
+            if self.agent_type(agent) != OPERATOR_AGENT_TYPE:
+                overrides = [
+                    override for override in overrides
+                    if not override.startswith("mcp_servers.agent-pbx=")
+                ]
+            overrides.append(message_override)
+        env.update(message_env)
         env["PATH"] = codex_launch_path
         env["AGENT_PBX_RESUME_CODEX_SESSION_ID"] = session_id
         command = self.operator_resume_command(
@@ -19002,6 +20493,7 @@ class AgentPBXTUI(App[None]):
             sandbox=sandbox,
             config_overrides=overrides,
         )
+        argv = shlex.split(command)
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", agent_id).strip(".-") or "agent"
         session_name = f"agent-pbx-runtime-{safe_id}"[:240]
         runtime_kwargs = {
@@ -19045,7 +20537,7 @@ class AgentPBXTUI(App[None]):
                 await asyncio.to_thread(
                     tmux_support.respawn_pane,
                     pane_id,
-                    command=command,
+                    command=argv,
                     cwd=cwd,
                     env=env,
                     **runtime_kwargs,
@@ -19250,12 +20742,55 @@ class AgentPBXTUI(App[None]):
         )
         return True
 
+    def visible_idle_input_target(self, agent_id: str) -> bool:
+        return (
+            self.visible_idle_terminal
+            and self.embedded_terminal_v2_enabled
+            and (
+                self.embedded_terminal_agent_id == agent_id
+                or agent_id in self.parked_visible_idle_drafts
+                or self.active_agent_tab == "latest-tab" and self.selected_agent_id == agent_id
+            )
+        )
+
+    def visible_terminal_allows_direct_input(self, agent_id: str) -> bool:
+        if not self.visible_idle_input_target(agent_id):
+            return True
+        if self.visible_idle_input is None and self.visible_terminal_writer_is_current(agent_id):
+            return True
+        self.notify("Take input on the visible terminal before sending keys.", severity="warning")
+        return False
+
     async def resolve_tmux_send_pane(
         self,
         agent_id: str,
         *,
         status: Static | None,
     ) -> tmux_support.TmuxPane | None:
+        guarded = self.visible_idle_input_target(agent_id)
+        if not self.visible_terminal_allows_direct_input(agent_id):
+            return None
+        pane = await self.resolve_tmux_observation_pane(
+            agent_id, status=status, require_managed=guarded
+        )
+        if pane is not None and guarded:
+            if (
+                self.visible_idle_input is not None
+                or not self.visible_terminal_writer_is_current(agent_id)
+            ):
+                return None
+            self.mark_visible_idle_input_attempted()
+        return pane
+
+    async def resolve_tmux_observation_pane(
+        self,
+        agent_id: str,
+        *,
+        status: Static | None,
+        require_managed: bool = False,
+    ) -> tmux_support.TmuxPane | None:
+        """Read exact pane identity without acquiring or marking a writer."""
+
         mapping = await self.fetch_tmux_runtime_mapping(agent_id)
         registered_mapping = (
             mapping
@@ -19290,6 +20825,8 @@ class AgentPBXTUI(App[None]):
                 return None
             self.tmux_agent_targets[agent_id] = pane.pane_id
             return pane
+        if require_managed or self.visible_idle_input_target(agent_id):
+            return None
         try:
             panes = await asyncio.to_thread(tmux_support.list_panes)
         except Exception as exc:
@@ -19404,28 +20941,41 @@ class AgentPBXTUI(App[None]):
         notify_missing: bool = True,
         allow_tmux_pane_fallback: bool = False,
     ) -> bool:
+        if not self.visible_terminal_allows_direct_input(agent_id):
+            return False
+        guarded = self.visible_idle_terminal and self.embedded_terminal_v2_enabled
+        identity = self.embedded_terminal_mapping_identity
+        surface = self.embedded_terminal_surface() if guarded else None
+        client = surface.process if surface is not None else None
         label = CODEX_NATIVE_PLAN_SELECTOR_CHOICES.get(
             selection.index,
             f"option {selection.index}",
         )
         status = self.query_one_or_none("#tmux-status", Static)
-        pane_id = await self.resolve_native_plan_selection_pane_id(
-            agent_id,
-            status=status,
-            notify_missing=notify_missing and not allow_tmux_pane_fallback,
-        )
-        if pane_id is None:
-            if not allow_tmux_pane_fallback:
-                return False
-            pane = await self.resolve_tmux_send_pane(agent_id, status=status)
-            if pane is None:
-                return False
-            pane_id = pane.pane_id
-        sent = await self.send_key_to_tmux_pane(
-            pane_id,
-            str(selection.index),
-            status=status,
-        )
+        pane_id: str | None = None
+        if guarded:
+            sent = await self.send_visible_idle_plan_input(
+                agent_id, identity, client, str(selection.index),
+                status=status, choice=selection.index,
+            )
+        else:
+            pane_id = await self.resolve_native_plan_selection_pane_id(
+                agent_id,
+                status=status,
+                notify_missing=notify_missing and not allow_tmux_pane_fallback,
+            )
+            if pane_id is None:
+                if not allow_tmux_pane_fallback:
+                    return False
+                pane = await self.resolve_tmux_send_pane(agent_id, status=status)
+                if pane is None:
+                    return False
+                pane_id = pane.pane_id
+            sent = await self.send_key_to_tmux_pane(
+                pane_id,
+                str(selection.index),
+                status=status,
+            )
         if not sent:
             return False
         self.tmux_plan_selector_agent_ids.discard(agent_id)
@@ -19445,11 +20995,15 @@ class AgentPBXTUI(App[None]):
                 f"{selection.notes}"
             )
             await asyncio.sleep(PLAN_MODE_FOLLOWUP_DELAY_SECONDS)
-            note_sent = await self.send_text_to_tmux_pane(
-                pane_id,
-                note_message,
-                status=status,
-            )
+            if guarded:
+                note_sent = await self.send_visible_idle_plan_input(
+                    agent_id, identity, client, note_message, status=status,
+                )
+            else:
+                assert pane_id is not None
+                note_sent = await self.send_text_to_tmux_pane(
+                    pane_id, note_message, status=status,
+                )
             if note_sent:
                 await self.record_tmux_joplin_interaction(agent_id, note_message)
             else:
@@ -19461,6 +21015,75 @@ class AgentPBXTUI(App[None]):
         await asyncio.sleep(SLASH_COMMAND_FOLLOWUP_DELAY_SECONDS)
         await self.load_tmux_capture(agent_id)
         return True
+
+    async def send_visible_idle_plan_input(
+        self,
+        agent_id: str,
+        identity: tuple[object, ...] | None,
+        client: object | None,
+        value: str,
+        *,
+        status: Static | None,
+        choice: int | None = None,
+    ) -> bool:
+        def owns_original_client() -> bool:
+            surface = self.embedded_terminal_surface()
+            return (
+                identity is not None
+                and self.visible_idle_input is None
+                and client is not None
+                and surface is not None
+                and surface.process is client
+                and self.embedded_terminal_mapping_identity == identity
+                and self.visible_terminal_writer_is_current(agent_id)
+            )
+
+        async def read_original_mapping() -> dict[str, Any] | None:
+            if not owns_original_client():
+                return None
+            mapping = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+            if (
+                mapping is None
+                or self.visible_terminal_identity(agent_id, mapping) != identity
+                or not owns_original_client()
+            ):
+                return None
+            return mapping
+
+        async with self.embedded_terminal_transition_lock:
+            mapping = await read_original_mapping()
+            if mapping is None:
+                return False
+            pane_id = mapping["pane_id"]
+            runtime_kwargs = {
+                "socket_path": mapping["socket_path"],
+                "tmux_bin": runtime_mapping_tmux_binary(mapping),
+            }
+            if choice is None:
+                self.mark_visible_idle_input_attempted()
+                return await self.send_text_to_tmux_pane(
+                    pane_id, value, status=status, **runtime_kwargs,
+                )
+            try:
+                captured = await asyncio.to_thread(
+                    tmux_support.capture_pane, pane_id, **runtime_kwargs,
+                )
+            except Exception:
+                self.notify("The writer-bound plan selector could not be read.", severity="warning")
+                return False
+            if choice not in codex_native_plan_selector_indices(captured or ""):
+                self.notify(
+                    "The requested plan choice is absent on the writer-bound pane.",
+                    severity="warning",
+                )
+                return False
+            current = await read_original_mapping()
+            if current is None or runtime_mapping_tmux_binary(current) != runtime_kwargs["tmux_bin"]:
+                return False
+            self.mark_visible_idle_input_attempted()
+            return await self.send_key_to_tmux_pane(
+                pane_id, value, status=status, **runtime_kwargs,
+            )
 
     async def resolve_native_plan_selection_pane_id(
         self,
@@ -20993,6 +22616,53 @@ class AgentPBXTUI(App[None]):
             access_mode=access_mode,
             codex_home=self.codex_home_dir(),
         )
+
+    async def review_pending_fork_workspace(
+        self, agent_id: str, metadata: Mapping[str, Any], plan: LinkedWorktreeGitAdminPlan,
+    ) -> str:
+        """Requalify the pending assignment for this launch without marking it active."""
+        client = self.api_client()
+        headers = auth_headers(self.token)
+        response = await client.get(
+            f"/v2/agents/{quote(agent_id, safe='')}/operator-authority",
+            headers=headers, timeout=15,
+        )
+        response.raise_for_status()
+        authority = response.json()
+        workspace = authority.get("workspace_set") or {}
+        digest = workspace.get("member_digest")
+        if (
+            not authority.get("pending_activation")
+            or authority.get("effective_profile") != "trusted-workbench"
+            or not digest or digest != metadata.get("operator_workspace_set_digest")
+            or workspace.get("set_id") != metadata.get("operator_workspace_set_id")
+            or workspace.get("version") != metadata.get("operator_workspace_set_version")
+        ):
+            raise ValueError("The pending assignment changed. Open a fresh rebind review.")
+        members = workspace["members"]
+        roots = [member["path"] for member in members]
+        if set(roots) != set(metadata.get("operator_authority_workspace_roots") or ()):
+            raise ValueError("The pending assignment and launch roots differ.")
+        exact = next((member for member in members if member["path"] == str(plan.worktree_root)), None)
+        if (
+            exact is None or exact["git_common_dir"] != str(plan.common_dir)
+            or set(exact["git_admin_paths"]) != {str(path) for path in plan.writable_paths}
+        ):
+            raise ValueError("The pending assignment no longer matches the exact per-worktree Git plan.")
+        response = await client.post(
+            "/v2/operator/workspace-sets/preview",
+            json={"label": workspace["label"], "members": roots},
+            headers=headers, timeout=30,
+        )
+        response.raise_for_status()
+
+        def topology(rows):
+            return {row["path"]: (row["branch"], row["git_common_dir"], row["linked_worktree"],
+                                  set(row["git_admin_paths"])) for row in rows}
+
+        if topology(response.json()["members"]) != topology(members):
+            raise ValueError("The pending workspace topology changed. Save a new set version before restart.")
+        return digest
 
     @staticmethod
     def linked_edit_fork_config_overrides(
@@ -26061,6 +27731,7 @@ class AgentPBXTUI(App[None]):
         if (
             self.operator_broker_worker_active
             or self.shutting_down
+            or time.monotonic() < self.operator_broker_retry_at
             or not self.operator_broker_posture.root_operator_enabled
             or self.remote_client_role == "observer"
             or not is_local_server_url(self.server)
@@ -26078,6 +27749,8 @@ class AgentPBXTUI(App[None]):
     async def process_operator_broker_requests(self) -> None:
         """Claim and advance one durable local root-supervised request."""
 
+        stage = "list"
+        request_id = ""
         try:
             response = await self.api_client().get(
                 "/v1/operator/broker-checkpoints",
@@ -26086,7 +27759,13 @@ class AgentPBXTUI(App[None]):
             )
             response.raise_for_status()
             payload = response.json()
-            raw = payload.get("requests") if isinstance(payload, dict) else []
+            raw = payload.get("requests") if isinstance(payload, dict) else None
+            if not isinstance(raw, list):
+                raise ValueError("Invalid broker list response")
+            if self.operator_broker_poll_delay:
+                self.log.info("Operator broker list recovered")
+                self.operator_broker_poll_delay = 0.0
+                self.operator_broker_retry_at = 0.0
             request = next(
                 (item for item in raw if isinstance(item, dict)),
                 None,
@@ -26096,6 +27775,7 @@ class AgentPBXTUI(App[None]):
             request_id = str(request.get("request_id") or "").strip()
             if not request_id:
                 return
+            stage = "claim"
             claimed_response = await self.api_client().post(
                 f"/v1/operator/broker-checkpoints/{request_id}/claim",
                 json={
@@ -26104,21 +27784,35 @@ class AgentPBXTUI(App[None]):
                 },
                 headers=auth_headers(self.token),
             )
-            if claimed_response.status_code in {400, 409}:
+            if claimed_response.status_code == 409:
                 return
             claimed_response.raise_for_status()
             claimed = claimed_response.json()
             if not isinstance(claimed, dict):
                 raise RuntimeError("broker claim response was not an object")
             self.operator_broker_request_id = request_id
+            stage = "execute"
             await self.execute_operator_broker_request(claimed)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.notify(
-                f"Operator broker request processing failed: {exc}",
-                severity="error",
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            outcome = f"HTTP {status}" if status is not None else type(exc).__name__
+            subject = f" for {request_id}" if request_id else ""
+            message = f"Operator broker {stage} failed{subject} ({outcome})"
+            self.log.warning(message)
+            transient = isinstance(exc, httpx.TransportError) or (
+                status is not None and (status in {408, 429} or status >= 500)
             )
+            if stage == "list" and transient:
+                if not self.operator_broker_poll_delay:
+                    self.notify(f"{message}. Polling will retry.", severity="warning")
+                self.operator_broker_poll_delay = min(
+                    30.0, max(2.0, self.operator_broker_poll_delay * 2)
+                )
+                self.operator_broker_retry_at = time.monotonic() + self.operator_broker_poll_delay
+            else:
+                self.notify(message, severity="error")
         finally:
             self.operator_broker_request_id = None
             self.operator_broker_worker_active = False
@@ -29920,7 +31614,7 @@ class AgentPBXTUI(App[None]):
         repair_metadata: bool = False,
     ) -> ActiveCodexSession | None:
         if pane is None:
-            pane = await self.resolve_tmux_send_pane(agent_id, status=None)
+            pane = await self.resolve_tmux_observation_pane(agent_id, status=None)
         if pane is not None:
             mapping = self.tmux_runtime_mapping_by_agent.get(agent_id)
             if mapping is None:
@@ -30213,10 +31907,18 @@ class AgentPBXTUI(App[None]):
             return None
 
     async def capture_tmux_raw_for_agent(self, agent_id: str) -> str | None:
-        pane = await self.resolve_tmux_send_pane(agent_id, status=None)
+        pane = await self.resolve_tmux_observation_pane(agent_id, status=None)
         if pane is None:
             return None
-        return await self.capture_tmux_raw_for_pane(pane.pane_id)
+        try:
+            return await asyncio.to_thread(
+                tmux_support.capture_pane,
+                pane.pane_id,
+                lines=0,
+                **self.runtime_tmux_command_kwargs(agent_id),
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return None
 
     async def wait_for_codex_copy_selector(
         self,
@@ -30519,6 +32221,19 @@ class AgentPBXTUI(App[None]):
                 if allow_transcript
                 else None
             )
+        if self.visible_idle_terminal and self.embedded_terminal_v2_enabled:
+            if transcript is not None:
+                return self.remember_codex_copy_capture(
+                    agent_id,
+                    self.copy_capture_from_transcript(
+                        transcript, source_suffix="(native /copy unavailable in visible-idle mode)",
+                    ),
+                )
+            self.notify(
+                "Native /copy is unavailable in visible-idle mode. Use transcript or capture mode.",
+                severity="warning",
+            )
+            return None
         pane = await self.resolve_tmux_send_pane(agent_id, status=None)
         if pane is None:
             self.notify(
@@ -31306,6 +33021,12 @@ class AgentPBXTUI(App[None]):
 
     preview_workerbee_switch = controller_method("_workerbee_controller", "preview_workerbee_switch")
 
+    apply_workerbee_project_switch = controller_method("_workerbee_controller", "apply_workerbee_project_switch")
+
+    preview_workerbee_rebind = controller_method("_workerbee_controller", "preview_workerbee_rebind")
+
+    apply_workerbee_rebind = controller_method("_workerbee_controller", "apply_workerbee_rebind")
+
     apply_workerbee_switch = controller_method("_workerbee_controller", "apply_workerbee_switch")
 
     preview_workerbee_switch_rollback = controller_method("_workerbee_controller", "preview_workerbee_switch_rollback")
@@ -31369,6 +33090,9 @@ class AgentPBXTUI(App[None]):
             self.set_embedded_terminal_enabled(event.value)
 
     def set_embedded_terminal_enabled(self, enabled: bool) -> bool:
+        if not enabled and self.visible_idle_draft_possible:
+            self.notify("Return to View after clearing or submitting the native draft.", severity="warning")
+            return self.embedded_terminal_v2_enabled
         if enabled and (
             not self.tmux_features_available or not self.tmux_local_direct_context
         ):
@@ -31795,6 +33519,10 @@ class AgentPBXTUI(App[None]):
             identity_response.raise_for_status()
             identity = identity_response.json()
             self.remote_client_role = str(identity.get("role") or "local")
+            self.remote_client_can_load_agent_details = (
+                self.remote_client_role == "controller"
+                and identity.get("allowed_agent_ids") == []
+            )
             bound_client_id = str(identity.get("client_id") or "").strip()
             if bound_client_id:
                 self.remote_client_id = bound_client_id
@@ -31812,6 +33540,7 @@ class AgentPBXTUI(App[None]):
         except Exception as exc:
             self.remote_client_role = "local"
             self.remote_client_state_ready = False
+            self.remote_client_can_load_agent_details = False
             self.event_stream_last_error = f"remote client state unavailable: {exc}"
 
     def apply_pending_remote_view_state(self) -> None:
@@ -31993,8 +33722,19 @@ class AgentPBXTUI(App[None]):
         state = envelope.get("state")
         if isinstance(state, dict) and isinstance(state.get("agents"), list):
             agents = [item for item in state["agents"] if isinstance(item, dict)]
+            # Controller snapshots carry a redacted display projection. The
+            # local controller has already loaded its agent details over the
+            # authenticated REST API. Keep those details for agents still
+            # visible in this snapshot, including the session needed to resume.
+            local_controller_projection = (
+                self.tmux_local_direct_context
+                and self.remote_client_state_ready
+                and self.remote_client_can_load_agent_details
+                and envelope.get("role") == "controller"
+            )
+            cached_agents = self.agents if local_controller_projection else {}
             self.agents = {
-                str(agent["agent_id"]): agent
+                str(agent["agent_id"]): cached_agents.get(str(agent["agent_id"]), {}) | agent
                 for agent in agents
                 if agent.get("agent_id")
             }
@@ -32055,10 +33795,27 @@ class AgentPBXTUI(App[None]):
     def handle_event(self, event: dict[str, Any]) -> None:
         self.render_events()
         event_type = str(event.get("type"))
+        if event_type == "scope_permission_requested" and self.scope_permissions_available():
+            self.notify("Owner permission requested. Press F8 to review.", severity="warning")
+            self.schedule_scope_attention_refresh()
         agent_id = self.event_agent_id(event)
         campaign_operator_id = self.operator_campaign_event_operator_id(event)
         operator_kb_operator_id = self.operator_kb_event_operator_id(event)
         selected_agent_id = self.selected_agent_id
+        if (
+            event_type == "agent_message_delivery"
+            and agent_id is not None
+            and agent_id == selected_agent_id
+            and self.visible_idle_terminal
+            and self.active_agent_tab == "latest-tab"
+        ):
+            self.run_async_worker(
+                lambda: self.refresh_tmux_interruption(agent_id, lookup=True),
+                name="tmux-delivery-interruption",
+                group="tmux-delivery-interruption",
+                exclusive=True,
+                exit_on_error=False,
+            )
         selected_detail_visible = (
             agent_id == selected_agent_id and self.selected_agent_detail_visible()
         )
@@ -32675,6 +34432,7 @@ class AgentPBXTUI(App[None]):
         if attention is None:
             return
         attention.update(message)
+        attention.remove_class("scope-approval-active")
         attention.add_class("attention-active")
         self.set_attention_flash_class(True)
         self.set_timer(3.0, lambda: self.clear_flash(generation))
@@ -32686,13 +34444,10 @@ class AgentPBXTUI(App[None]):
         if attention is None:
             self.set_attention_flash_class(False)
             return
-        if not self.unseen_latest_agent_ids and not self.tmux_plan_selector_agent_ids:
-            attention.update("")
-            attention.remove_class("attention-active")
-            self.attention_agent_id = None
-        else:
-            attention.remove_class("attention-active")
-            self.render_unseen_attention()
+        attention.update("")
+        attention.remove_class("attention-active", "unseen-active")
+        self.attention_agent_id = None
+        self.render_unseen_attention()
         self.set_attention_flash_class(False)
 
 

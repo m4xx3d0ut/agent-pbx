@@ -10,6 +10,7 @@ from typing import Any
 from textual.app import ScreenStackError
 from textual.widgets import Static
 
+from ...client import request_scope_review
 from ..screens import (
     DynamicResourceApprovalScreen,
     OperatorHandoffApprovalScreen,
@@ -18,6 +19,7 @@ from ..screens import (
     WorkerBeeControlledRunScreen,
 )
 from ..screens.message_scope import MessageScopeScreen
+from ..screens.scope_permissions import ScopePermissionsScreen
 from ._base import TUIController
 from .operator_handoffs import float_value
 
@@ -82,9 +84,12 @@ class AlertNavigationController(TUIController):
         )):
             return
         dm_screen = screen if isinstance(screen, MessageScopeScreen) else None
+        scope_screen = screen if isinstance(screen, ScopePermissionsScreen) else None
         alerts = await self._dm_alerts(dm_screen)
         if alerts is None:
             return
+        if not any(alert.key not in self._seen for alert in alerts):
+            alerts.extend(await self._scope_alerts(scope_screen))
         if not any(alert.key not in self._seen for alert in alerts):
             alerts.extend(await self._ordinary_alerts())
             self._seen.intersection_update(alert.key for alert in alerts)
@@ -96,12 +101,16 @@ class AlertNavigationController(TUIController):
         # A modal may have closed or gained a confirmation while the reads ran.
         if screen is not None and self.screen is not screen:
             return
-        if dm_screen is not None or (screen is not None and screen in reviews):
+        target = min(remaining, key=Alert.sort_key, default=None)
+        if (
+            dm_screen is not None
+            or (screen is not None and screen in reviews)
+            or (scope_screen is not None and (target is None or target.kind != "scope"))
+        ):
             await screen.dismiss()
-        if not remaining:
+        if target is None:
             self.notify("No Agent or Operator alerts are pending.")
             return
-        target = min(remaining, key=Alert.sort_key)
         await target.open()
         self._seen.add(target.key)
 
@@ -130,6 +139,40 @@ class AlertNavigationController(TUIController):
             MessageScopeScreen(self.host, data, self.selected_agent_id, selected_id=request_id)
         )
 
+    async def _scope_alerts(self, screen: ScopePermissionsScreen | None) -> list[Alert]:
+        if (
+            not self.pending_scope_permission_count
+            or self.remote_client_role == "observer"
+            or not self.scope_permissions_available()
+        ):
+            return []
+        try:
+            key = screen.review_key if screen is not None else self.scope_review_session.initial_key()
+            if key:
+                snapshot = await request_scope_review(self.api_client(), self.token, key, "", None)
+                return [
+                    Alert(
+                        1, alert_time(row.get("created")), "scope", row["id"],
+                        partial(self._show_scope, screen, row["id"]),
+                    )
+                    for row in snapshot["requests"]
+                ]
+        except (OSError, ValueError):
+            # The existing owner review screen handles unlocking and errors.
+            pass
+        return [Alert(1, math.inf, "scope", "unlock", partial(self._show_scope, screen))]
+
+    async def _show_scope(
+        self, screen: ScopePermissionsScreen | None, request_id: str | None = None,
+    ) -> None:
+        if screen is None:
+            await self.push_screen(
+                ScopePermissionsScreen(self.scope_review_session, selected_request_id=request_id),
+                callback=self.scope_review_closed,
+            )
+        elif request_id is not None:
+            screen.focus_request(request_id)
+
     async def _ordinary_alerts(self) -> list[Alert]:
         reads = [
             *(self._workerbee_alerts(agent_id) for agent_id in self.pending_workerbee_controlled_run_operators()),
@@ -156,7 +199,7 @@ class AlertNavigationController(TUIController):
         for agent_id in unseen:
             stamp = alert_time(self.latest_report_timestamp(agent_id))
             alerts.append(
-                Alert(1, stamp, "report", f"{agent_id}:{stamp}", partial(self._show_report, agent_id))
+                Alert(2, stamp, "report", f"{agent_id}:{stamp}", partial(self._show_report, agent_id))
             )
         attention = self.query_one_or_none("#attention", Static)
         agent_id = self.attention_agent_id
@@ -167,7 +210,7 @@ class AlertNavigationController(TUIController):
             and agent_id in self.agents
         ):
             alerts.append(
-                Alert(1, math.inf, "flash", str(self.flash_generation), partial(self._show_report, agent_id))
+                Alert(2, math.inf, "flash", str(self.flash_generation), partial(self._show_report, agent_id))
             )
         return alerts
 
@@ -186,7 +229,7 @@ class AlertNavigationController(TUIController):
     ) -> Iterable[Alert]:
         return [
             Alert(
-                1, alert_time(row.get("created_at")), kind, str(row[id_field]),
+                2, alert_time(row.get("created_at")), kind, str(row[id_field]),
                 partial(self._show_list_review, screen, row, rows),
             )
             for row in rows
@@ -231,7 +274,7 @@ class AlertNavigationController(TUIController):
     async def _ready_action_alerts(self, ready_operators: set[str]) -> Iterable[Alert]:
         return [
             Alert(
-                1, alert_time(row.get("updated_at")), "action", str(row["handoff_id"]),
+                2, alert_time(row.get("updated_at")), "action", str(row["handoff_id"]),
                 partial(self._show_ready_action, row),
             )
             for row in await self.fetch_operator_handoff_actions()

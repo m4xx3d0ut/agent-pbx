@@ -22,6 +22,8 @@ class WorkerBeeSwitchConfirmScreen(ModalScreen[None]):
         self.action = action
 
     def expected_confirmation(self) -> str:
+        if self.action == "rebind":
+            return f"rebind {self.transaction.get('agent_id')}"
         if self.action == "rollback":
             return f"rollback {self.transaction.get('transaction_id')}"
         return f"switch {self.transaction.get('target')}"
@@ -30,32 +32,42 @@ class WorkerBeeSwitchConfirmScreen(ModalScreen[None]):
         before = self.transaction.get("before") or {}
         target = self.transaction.get("target_runtime") or {"backend": self.transaction.get("target")}
         expected = self.expected_confirmation()
-        title = (
-            "Rollback WorkerBee Backend"
-            if self.action == "rollback"
-            else "Switch WorkerBee Backend"
-        )
+        title = {
+            "rollback": "Rollback WorkerBee Backend",
+            "project": "Switch WorkerBee Project Backend",
+            "rebind": "Rebind WorkerBee and Restart Agent",
+        }.get(self.action, "Switch WorkerBee Backend")
+        lines = []
+        if self.action in ("project", "rebind"):
+            lines.extend((
+                f"Agent: {self.transaction['agent_id']}",
+                f"Project: {self.transaction['project_id']} · route revision {self.transaction['source_revision']}",
+            ))
+        if self.action != "rebind":
+            lines.extend((
+                f"Transaction: {self.transaction.get('transaction_id') or '-'}",
+                f"Current: {before.get('backend') or '-'} g{before.get('generation', '-')} "
+                f"instance {before.get('instance_id', '-')}",
+            ))
+        lines.extend((
+            f"Target: {target.get('backend') or '-'} g{target.get('generation', '-')} "
+            f"instance {target.get('instance_id', '-')} · {target.get('source_mode', '-')}",
+            f"Target fingerprint: {target.get('fingerprint', '-')}",
+        ))
+        if self.action == "project":
+            lines.append("This project needs an explicit rebind after the switch.")
+        elif self.action == "rebind":
+            lines.append("Use Access to review the source mode before restarting.")
+        else:
+            lines.append("Existing leases for an older generation require rebind.")
+        lines.append(f'Type "{expected}" to confirm.')
         with Vertical(id="workerbee-switch-panel"):
             yield Static(title, id="workerbee-switch-title")
-            yield Static(
-                "\n".join(
-                    (
-                        f"Transaction: {self.transaction.get('transaction_id') or '-'}",
-                        f"Current: {before.get('backend') or '-'} g{before.get('generation', '-')} "
-                        f"instance {before.get('instance_id', '-')}",
-                        f"Target: {target.get('backend') or '-'} g{target.get('generation', '-')} "
-                        f"instance {target.get('instance_id', '-')} · {target.get('source_mode', '-')}",
-                        f"Target fingerprint: {target.get('fingerprint', '-')}",
-                        "Existing leases for an older generation require rebind.",
-                        f'Type "{expected}" to confirm.',
-                    )
-                ),
-                id="workerbee-switch-summary",
-            )
+            yield Static("\n".join(lines), id="workerbee-switch-summary")
             yield Input(placeholder=expected, id="workerbee-switch-confirm")
             with Horizontal(id="workerbee-switch-actions"):
                 yield Button(
-                    "Rollback" if self.action == "rollback" else "Apply Switch",
+                    {"rollback": "Rollback", "rebind": "Rebind and Restart"}.get(self.action, "Apply Switch"),
                     id="workerbee-switch-run",
                     variant="error",
                 )
@@ -63,16 +75,14 @@ class WorkerBeeSwitchConfirmScreen(ModalScreen[None]):
 
     def submit(self) -> None:
         confirmation = self.query_one("#workerbee-switch-confirm", Input).value
-        if self.action == "rollback":
-            work = self.app.rollback_workerbee_switch(  # type: ignore[attr-defined]
-                self.transaction,
-                confirmation=confirmation,
-            )
+        if self.action == "rebind":
+            work = self.app.apply_workerbee_rebind(self.transaction, confirmation=confirmation)  # type: ignore[attr-defined]
+        elif self.action == "project":
+            work = self.app.apply_workerbee_project_switch(self.transaction, confirmation=confirmation)  # type: ignore[attr-defined]
+        elif self.action == "rollback":
+            work = self.app.rollback_workerbee_switch(self.transaction, confirmation=confirmation)  # type: ignore[attr-defined]
         else:
-            work = self.app.apply_workerbee_switch(  # type: ignore[attr-defined]
-                self.transaction,
-                confirmation=confirmation,
-            )
+            work = self.app.apply_workerbee_switch(self.transaction, confirmation=confirmation)  # type: ignore[attr-defined]
         self.app.run_worker(  # type: ignore[attr-defined]
             work,
             name=f"workerbee-switch-{self.action}",

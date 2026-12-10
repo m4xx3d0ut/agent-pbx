@@ -1780,6 +1780,7 @@ def test_journal_root_symlink_mode_owner_stale_lock_and_orphan_temp(
     _, linked, codex_home, receipt = _prepare(tmp_path, stage_paths=("tracked.txt",))
     victim = tmp_path / "victim"
     victim.mkdir(mode=0o755)
+    victim.chmod(0o755)
     symlink_root = tmp_path / "journal-link"
     symlink_root.symlink_to(victim, target_is_directory=True)
     with pytest.raises(LinkedGitBrokerError, match="unsafe broker journal root|symlink"):
@@ -1793,6 +1794,7 @@ def test_journal_root_symlink_mode_owner_stale_lock_and_orphan_temp(
 
     bad_mode = tmp_path / "journal-mode"
     bad_mode.mkdir(mode=0o755)
+    bad_mode.chmod(0o755)
     with pytest.raises(LinkedGitBrokerError, match="unsafe broker journal root"):
         execute_linked_git_commit(
             receipt,

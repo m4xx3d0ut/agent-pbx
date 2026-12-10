@@ -3,7 +3,9 @@ from __future__ import annotations
 from typing import Any, Literal
 from urllib.parse import quote
 
-from pydantic import BaseModel, Field, computed_field
+from uuid import UUID
+
+from pydantic import BaseModel, Field, computed_field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 
@@ -2388,7 +2390,18 @@ class WorkerBeeSwitchRollbackRequest(BaseModel):
     confirm: bool = False
 
 
-class WorkerBeeWorkspacePrepareRequest(BaseModel):
+class WorkerBeeProjectRouteExpectation(BaseModel):
+    expected_project_id: UUID | None = None
+    expected_route_revision: int | None = Field(default=None, ge=1, lt=2**63 - 1, strict=True)
+
+    @model_validator(mode="after")
+    def require_exact_route_pair(self):
+        if (self.expected_project_id is None) != (self.expected_route_revision is None):
+            raise ValueError("Project expectation requires both UUID and route revision")
+        return self
+
+
+class WorkerBeeWorkspacePrepareRequest(WorkerBeeProjectRouteExpectation):
     project: str | None = Field(default=None, min_length=1, max_length=128)
     source_root: str | None = Field(default=None, min_length=1, max_length=4096)
     include_paths: list[str] = Field(default_factory=list, max_length=64)
@@ -2401,7 +2414,7 @@ class WorkerBeeWorkspacePrepareRequest(BaseModel):
     )
 
 
-class WorkerBeeGatewayLeaseRequest(BaseModel):
+class WorkerBeeGatewayLeaseRequest(WorkerBeeProjectRouteExpectation):
     codex_session_id: str = Field(default="", max_length=240)
     profile: Literal[
         "observe-local", "review-readonly", "local-deploy", "trusted-workbench"
