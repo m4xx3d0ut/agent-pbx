@@ -230,6 +230,7 @@ class RuntimeRepository:
         *,
         client_id: str,
         ttl_seconds: float,
+        expected_updated_at: float | None = None,
     ) -> dict[str, Any]:
         current = now_ts()
         expires_at = current + max(5.0, min(300.0, float(ttl_seconds)))
@@ -237,7 +238,7 @@ class RuntimeRepository:
             begin_immediate(connection)
             row = connection.execute(
                 """
-                SELECT state, writer_client_id, writer_lease_expires_at
+                SELECT state, writer_client_id, writer_lease_expires_at, updated_at
                 FROM tmux_runtime_mappings WHERE entity_id = ?
                 """,
                 (entity_id,),
@@ -248,6 +249,13 @@ class RuntimeRepository:
                 raise ValueError("tmux runtime is stopping; writer acquisition is disabled")
             owner = str(row["writer_client_id"] or "")
             owner_expiry = row["writer_lease_expires_at"]
+            if expected_updated_at is not None and (
+                row["updated_at"] != expected_updated_at
+                or owner != client_id
+                or owner_expiry is None
+                or owner_expiry <= current
+            ):
+                raise ValueError("parked tmux writer lease changed")
             if (
                 owner
                 and owner != client_id
@@ -272,10 +280,12 @@ class RuntimeRepository:
         entity_id: str,
         *,
         client_id: str,
+        expected_updated_at: float | None = None,
     ) -> dict[str, Any]:
         with self._connections.managed() as connection:
+            begin_immediate(connection)
             row = connection.execute(
-                "SELECT writer_client_id FROM tmux_runtime_mappings WHERE entity_id = ?",
+                "SELECT writer_client_id, updated_at FROM tmux_runtime_mappings WHERE entity_id = ?",
                 (entity_id,),
             ).fetchone()
             if row is None:
@@ -283,6 +293,10 @@ class RuntimeRepository:
             owner = str(row["writer_client_id"] or "")
             if owner and owner != client_id:
                 raise ValueError(f"tmux runtime writer is leased to {owner!r}")
+            if expected_updated_at is not None and (
+                row["updated_at"] != expected_updated_at or owner != client_id
+            ):
+                raise ValueError("parked tmux writer lease changed")
             connection.execute(
                 """
                 UPDATE tmux_runtime_mappings

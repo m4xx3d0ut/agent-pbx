@@ -138,12 +138,26 @@ def list_panes(
         tmux_bin=tmux_bin,
         socket_path=socket_path,
     )
-    result = subprocess.run(
-        [*prefix, "list-panes", "-a", "-F", TMUX_PANE_FORMAT],
-        capture_output=True,
-        check=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            [*prefix, "list-panes", "-a", "-F", TMUX_PANE_FORMAT],
+            capture_output=True,
+            check=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1 or (exc.stderr or "").strip() != "no current target":
+            raise
+        # A managed server can stay up without sessions after boot. Confirm
+        # that the same server is reachable before treating its pane list as empty.
+        sessions = subprocess.run(
+            [*prefix, "list-sessions", "-F", "#{session_id}"],
+            capture_output=True,
+            text=True,
+        )
+        if sessions.returncode == 0 and not sessions.stdout.strip() and not sessions.stderr.strip():
+            return []
+        raise
     panes: list[TmuxPane] = []
     for line in result.stdout.splitlines():
         pane = parse_pane_line(line)
@@ -1246,7 +1260,6 @@ def send_text(
         socket_path=socket_path,
         tmux_bin=tmux_bin,
     )
-    buffer_name = f"agent-pbx-{os.getpid()}"
     prefix = _runtime_tmux_command_prefix(tmux_bin=tmux_bin, socket_path=socket_path)
     use_bracketed_paste = (
         bracketed_paste if bracketed_paste is not None else bracketed_paste_enabled()
@@ -1257,6 +1270,7 @@ def send_text(
             delay=submit_delay_seconds, on_stage=on_delivery_stage,
         )
         return mode_cleared
+    buffer_name = f"agent-pbx-{uuid4().hex}"
     subprocess.run(
         [*prefix, "load-buffer", "-b", buffer_name, "-"],
         input=text,
@@ -1267,11 +1281,12 @@ def send_text(
     if use_bracketed_paste:
         paste_cmd.append("-p")
     paste_cmd.extend(["-d", "-b", buffer_name, "-t", target])
-    subprocess.run(
-        paste_cmd,
-        check=True,
-        text=True,
-    )
+    try:
+        subprocess.run(paste_cmd, check=True, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        with suppress(OSError, subprocess.CalledProcessError):
+            subprocess.run([*prefix, "delete-buffer", "-b", buffer_name], check=True, text=True)
+        raise
     if submit:
         if submit_delay_seconds > 0:
             time.sleep(submit_delay_seconds)

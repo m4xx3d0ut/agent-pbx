@@ -187,8 +187,8 @@ def test_store_schema_and_transaction_inventory_are_versioned() -> None:
     )
     assert contract["store_contract"] == _checker().collect_store_contract()
     assert contract["store_contract"]["schema_version"] == 46
-    assert len(contract["store_contract"]["begin_immediate_methods"]) == 35
-    assert len(contract["store_contract"]["method_declarations"]) == 368
+    assert len(contract["store_contract"]["begin_immediate_methods"]) == 36
+    assert len(contract["store_contract"]["method_declarations"]) == 369
     assert contract["store_contract"]["connection"] == {
         "foreign_keys": 1,
         "in_transaction_on_open": False,
@@ -202,7 +202,7 @@ def test_api_route_method_and_operation_id_inventory_is_versioned() -> None:
     expected = json.loads(API_ROUTE_INVENTORY.read_text(encoding="utf-8"))
 
     assert expected == _checker().collect_api_route_inventory()
-    assert len(expected) == 287
+    assert len(expected) == 288
     assert len(
         {
             (item["method"], item["path"], item["operation_id"])
@@ -218,7 +218,14 @@ def test_tui_widget_action_tab_and_keymap_ownership_is_versioned() -> None:
     assert expected == actual
     assert expected["schema"] == "agent-pbx.tui-compatibility-contract/v1"
     assert expected["widget_owner"] == "AgentPBXTUI.compose"
-    assert len(expected["widgets"]) == 245
+    assert len(expected["widgets"]) == 248
+    assert {
+        "dm-scope-banner:Button",
+        "agent-actions:HorizontalScroll",
+        "operator-actions:HorizontalScroll",
+        "compact-hotkeys:Static",
+        "main-hotkeys:Footer",
+    }.issubset(expected["widgets"])
     assert len(expected["tabs"]) == 11
     assert expected["action_owner"] == "AgentPBXTUI"
     assert len(expected["bound_actions"]) == 32
@@ -390,7 +397,7 @@ def test_typed_service_container_preserves_legacy_state_and_route_owner(
         if getattr(getattr(route, "endpoint", None), "__module__", "")
         == "agent_pbx.api_routes.operator"
     ]
-    assert len(operator_routes) == 82
+    assert len(operator_routes) == 83
     operator_authority_routes = [
         route
         for route in app.routes

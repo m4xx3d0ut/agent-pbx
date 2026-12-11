@@ -18,6 +18,37 @@ class OperatorHandoffApprovalScreenProtocol(Protocol):
     app: Any
 
 
+def handoff_approval_phase(handoff: Mapping[str, Any]) -> str:
+    status = str(handoff.get("status") or "-")
+    if status not in {"proposed", "approved", "pending_launch", "sent"}:
+        return status
+    evidence = handoff.get("delivery_evidence") or {}
+    phase = evidence.get("phase")
+    if phase == "dispatching":
+        return "delivery unresolved"
+    if phase == "ambiguous":
+        return "ambiguous · held"
+    if phase:
+        return str(phase).replace("_", " ")
+    if status == "approved" and handoff.get("delivery_status") == "recorded":
+        return "record only"
+    return status.replace("_", " ")
+
+
+def handoff_retry_command(handoff: Mapping[str, Any]) -> str | None:
+    evidence = handoff.get("delivery_evidence") or {}
+    receipt = evidence.get("attempt_receipt") or {}
+    if (
+        handoff.get("status") == "approved"
+        and not handoff.get("expired")
+        and evidence.get("phase") == "refused"
+        and evidence.get("retry_available") is True
+        and receipt.get("command_id") == handoff.get("command_id")
+    ):
+        return receipt.get("command_id") or None
+    return None
+
+
 def operator_ready_action_control(action: Mapping[str, Any]) -> str:
     """Describe the explicit TUI control that advances one durable action."""
 
@@ -118,22 +149,30 @@ class OperatorHandoffApprovalConfirmScreen(ModalScreen[None]):
         operator_agent_id: str,
         handoff_ids: tuple[str, ...],
         approval_screen: "OperatorHandoffApprovalScreenProtocol",
+        retry_command_id: str | None = None,
     ) -> None:
         super().__init__()
         self.operator_agent_id = operator_agent_id
         self.handoff_ids = handoff_ids
         self.approval_screen = approval_screen
+        self.retry_command_id = retry_command_id
 
     def compose(self) -> ComposeResult:
+        title = "Approve Operator handoffs"
+        label = "Approve exact IDs"
+        detail = "The following exact handoff IDs will be preflighted again and approved:"
+        if self.retry_command_id is not None:
+            title = "Retry one refused Operator handoff"
+            label = "Retry exact handoff"
+            detail = f"Prior pre-paste receipt: {self.retry_command_id}\nThe exact target will be checked again."
         with Vertical(id="operator-handoff-confirm-panel"):
-            yield Static("Approve Operator handoffs", id="operator-handoff-confirm-title")
+            yield Static(title, id="operator-handoff-confirm-title")
             yield Static(
-                "The following exact handoff IDs will be preflighted again and approved:\n\n"
-                + "\n".join(self.handoff_ids),
+                detail + "\n\n" + "\n".join(self.handoff_ids),
                 id="operator-handoff-confirm-summary",
             )
             with Horizontal(id="operator-handoff-confirm-actions"):
-                yield Button("Approve exact IDs", id="operator-handoff-confirm", variant="warning")
+                yield Button(label, id="operator-handoff-confirm", variant="warning")
                 yield Button("Cancel", id="operator-handoff-confirm-cancel")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -142,10 +181,12 @@ class OperatorHandoffApprovalConfirmScreen(ModalScreen[None]):
             self.dismiss()
             return
         if event.button.id == "operator-handoff-confirm":
+            options = {"retry_command_id": self.retry_command_id} if self.retry_command_id else {}
             work = self.app.approve_operator_handoff_ids(  # type: ignore[attr-defined]
                 self.operator_agent_id,
                 self.handoff_ids,
                 approval_screen=self.approval_screen,
+                **options,
             )
             self.dismiss()
             self.app.run_worker(  # type: ignore[attr-defined]
@@ -466,6 +507,13 @@ class OperatorHandoffCompletionScreen(ModalScreen[None]):
 class OperatorHandoffApprovalScreen(ModalScreen[None]):
     """Durable action center for exact-ID Operator handoff approvals."""
 
+    DEFAULT_CSS = """
+    OperatorHandoffApprovalScreen #operator-handoff-approval-actions,
+    OperatorHandoffApprovalScreen #operator-handoff-approval-controls {
+        height: 3;
+    }
+    """
+
     BINDINGS = [
         ("escape", "dismiss", "Close"),
         ("space", "toggle_selected", "Mark"),
@@ -500,18 +548,20 @@ class OperatorHandoffApprovalScreen(ModalScreen[None]):
             with Horizontal(id="operator-handoff-approval-actions"):
                 yield Button("Preflight", id="operator-handoff-preflight")
                 yield Button("Approve selected", id="operator-handoff-approve", variant="warning")
+                yield Button("Retry refused", id="operator-handoff-retry", variant="warning")
                 yield Button(
                     "Trust & approve",
                     id="operator-handoff-trust-campaign",
                     variant="warning",
                 )
+            with Horizontal(id="operator-handoff-approval-controls"):
                 yield Button("Cancel selected", id="operator-handoff-cancel", variant="error")
                 yield Button("Refresh", id="operator-handoff-refresh")
                 yield Button("Close", id="operator-handoff-close")
 
     def on_mount(self) -> None:
         table = self.query_one("#operator-handoff-approval-table", DataTable)
-        table.add_columns("Mark", "Created", "Target", "Class", "Status", "Objective", "ID")
+        table.add_columns("Mark", "Created", "Target", "Class", "Phase", "Receipt", "Objective", "ID")
         self.render_rows()
 
     def render_rows(self) -> None:
@@ -534,7 +584,8 @@ class OperatorHandoffApprovalScreen(ModalScreen[None]):
                 self.format_timestamp(handoff.get("created_at")),
                 str(handoff.get("target_operator_agent_id") or "-"),
                 action_class,
-                str(handoff.get("status") or "-"),
+                handoff_approval_phase(handoff),
+                str(handoff.get("command_id") or "-")[:12],
                 self.truncate(str(handoff.get("objective") or "-"), 48),
                 handoff_id,
                 key=handoff_id,
@@ -628,6 +679,20 @@ class OperatorHandoffApprovalScreen(ModalScreen[None]):
                     operator_agent_id=self.operator_agent_id,
                     handoff_ids=handoff_ids,
                     approval_screen=self,
+                )
+            )
+        elif button_id == "operator-handoff-retry":
+            selected = self.selected_handoffs()
+            prior = handoff_retry_command(selected[0]) if len(selected) == 1 else None
+            if prior is None:
+                self.app.notify("Select one handoff with a retryable pre-paste receipt.", severity="warning")
+                return
+            self.app.push_screen(
+                OperatorHandoffApprovalConfirmScreen(
+                    operator_agent_id=self.operator_agent_id,
+                    handoff_ids=handoff_ids,
+                    approval_screen=self,
+                    retry_command_id=prior,
                 )
             )
         elif button_id == "operator-handoff-trust-campaign":

@@ -1,7 +1,7 @@
 # Agent PBX
 
-> **Applies to:** Agent PBX 2.3.x
-> **Last reviewed:** 2026-10-12
+> **Applies to:** Agent PBX 2.8.x
+> **Last reviewed:** 2026-12-10
 
 Agent PBX is a **runtime-grounded Agentic Engineering Control Plane**. It gives
 an engineering operator one durable system for operating Agent and Operator
@@ -26,6 +26,8 @@ and iteration while preserving the ownership of every managed runtime.
 - Product and ownership model: [Concepts and Architecture](Concepts-and-Architecture.md)
 - Keyboard and interface use: [TUI and Keymap](TUI-and-Keymap.md)
 - Agent and Operator lifecycle: [Agents, Operators, and Runtimes](Agents-Operators-and-Runtimes.md)
+- Service startup and recovery on Linux and macOS: [Workstation Services and Recovery](Workstation-Boot-and-Recovery.md)
+- Delivery, campaign evidence, and DM scopes: [Caller and Operator delivery](Caller-and-Operator-delivery.md)
 - Native terminal and recovery access: [Runtime and tmux Operations](Runtime-and-Tmux-Operations.md)
 - Codex model and profile management: [Models, Profiles, and Codex](Models-Profiles-and-Codex.md)
 - Optional runtime truth: [WorkerBee Integration](WorkerBee-Integration.md)

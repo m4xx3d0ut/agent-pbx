@@ -62,6 +62,20 @@ AGENT_ID_PATTERN = re.compile(r"[^a-z0-9_.-]+")
 ACTIVE_MIGRATION_STATUSES = {"online", "working", "waiting", "blocked", "needs_input"}
 
 
+class ManagedProjectRootError(ValueError):
+    def __init__(self, roots: tuple[Path, ...]) -> None:
+        super().__init__("project path is outside approved roots")
+        self.roots = roots
+
+    def public_detail(self) -> dict[str, Any]:
+        return {
+            "code": "MANAGED_PROJECT_OUTSIDE_APPROVED_ROOTS",
+            "message": str(self),
+            "approved_roots": [str(root) for root in self.roots],
+            "next_action": "Select a pinned checkout under an approved root, or request exact-root admission.",
+        }
+
+
 @dataclass(frozen=True)
 class ManagedProject:
     name: str
@@ -198,6 +212,11 @@ class ManagedRuntimeService:
                 "managed caller launches are fixed to the local-deploy WorkerBee profile"
             )
         catalog = self.catalog_loader(self.codex_bin)
+        if not catalog:
+            raise ValueError(
+                "The daemon could not load the Codex model catalog. Set AGENT_PBX_CODEX_BIN "
+                "to an approved executable and verify it supports codex debug models."
+            )
         validation = validate_managed_profile(profile, catalog)
         if not validation.valid:
             raise ValueError("; ".join(validation.errors))
@@ -992,7 +1011,7 @@ class ManagedRuntimeService:
         if not path.is_dir():
             raise ValueError("project path is not a directory")
         if not any(path == root or path.is_relative_to(root) for root in self.project_roots):
-            raise ValueError("project path is outside approved roots")
+            raise ManagedProjectRootError(self.project_roots)
         inspected = self._inspect_git_project(path, ownership={})
         if inspected is None or Path(inspected.path) != path:
             raise ValueError("project path must be a Git repository or worktree root")

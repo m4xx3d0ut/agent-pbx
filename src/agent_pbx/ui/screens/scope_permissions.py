@@ -73,12 +73,18 @@ class ScopePermissionsScreen(ModalScreen[None]):
     ScopePermissionsScreen #scope-operation { width: 1fr; }
     """
 
-    def __init__(self, review_session: ScopeReviewSession | None = None) -> None:
+    def __init__(
+        self,
+        review_session: ScopeReviewSession | None = None,
+        *,
+        selected_request_id: str | None = None,
+    ) -> None:
         super().__init__()
         self.snapshot: dict[str, Any] = {"requests": [], "rules": [], "events": []}
         self.audit = False
         self.review_session = review_session if review_session is not None else ScopeReviewSession()
         self.review_key = ""
+        self._focus_request_id = selected_request_id
 
     def compose(self) -> ComposeResult:
         with Vertical(id="scope-panel"):
@@ -142,19 +148,35 @@ class ScopePermissionsScreen(ModalScreen[None]):
     async def _refresh_snapshot(self) -> None:
         kind, selected = self._selected()
         snapshot = await self._call()
-        if snapshot == self.snapshot:
+        if snapshot == self.snapshot and self._focus_request_id is None:
             return
         operations = snapshot.get("operations", [])
         if operations != self.snapshot.get("operations", []):
             self.query_one(Select).set_options((name, name) for name in operations)
         self.snapshot = snapshot
         self._render_rows()
-        if selected:
+        if self._focus_request_id is not None:
+            self.focus_request(self._focus_request_id)
+        elif selected:
             for index, (row_kind, row) in enumerate(self._rows()):
                 if row_kind == kind and row["id"] == selected["id"]:
                     self.query_one(DataTable).move_cursor(row=index)
                     self._detail()
                     break
+
+    def focus_request(self, request_id: str) -> None:
+        self._focus_request_id = request_id
+        if self.audit:
+            self.audit = False
+            self._render_rows()
+        for index, (kind, row) in enumerate(self._rows()):
+            if kind == "requests" and row["id"] == request_id:
+                table = self.query_one(DataTable)
+                table.move_cursor(row=index)
+                table.focus()
+                self._detail()
+                self._focus_request_id = None
+                return
 
     async def _call(self, suffix: str = "", payload: dict[str, str] | None = None):
         if not self.review_key:
@@ -188,6 +210,15 @@ class ScopePermissionsScreen(ModalScreen[None]):
     def _selected(self):
         table = self.query_one(DataTable)
         rows = self._rows()
+        if self._focus_request_id is not None:
+            return next(
+                (
+                    (kind, row)
+                    for kind, row in rows
+                    if kind == "requests" and row["id"] == self._focus_request_id
+                ),
+                ("", None),
+            )
         return (
             rows[table.cursor_row]
             if rows and 0 <= table.cursor_row < len(rows)
@@ -211,7 +242,9 @@ class ScopePermissionsScreen(ModalScreen[None]):
     def _detail(self) -> None:
         kind, row = self._selected()
         detail = self.query_one("#scope-detail", Static)
-        if row is None:
+        if row is None and self._focus_request_id is not None and self.review_key:
+            detail.update("The selected scope request is no longer pending. Press F8 to continue.")
+        elif row is None:
             detail.update(
                 "No scope records in this view."
                 if self.review_key

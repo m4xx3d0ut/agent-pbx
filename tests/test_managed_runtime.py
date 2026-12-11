@@ -610,6 +610,19 @@ def test_managed_runtime_api_discovers_projects_and_persists_migration(
     )
     assert denied.status_code == 422
 
+    external = init_repo(tmp_path / "fixture" / "copied-worktree")
+    outside = client.post(
+        "/v2/agents/managed-launch/preview",
+        headers=headers,
+        json={"project_path": str(external), "agent_id": "codex-fixture"},
+    )
+    assert outside.status_code == 409
+    detail = outside.json()["detail"]
+    assert detail["code"] == "MANAGED_PROJECT_OUTSIDE_APPROVED_ROOTS"
+    assert detail["approved_roots"] == [str(root)]
+    assert "pinned checkout" in detail["next_action"]
+    assert app.state.store.get_agent("codex-fixture") is None
+
     register = client.post(
         "/v1/agents/register",
         headers=headers,

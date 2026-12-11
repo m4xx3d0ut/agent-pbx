@@ -1,7 +1,7 @@
 # TUI and Keymap
 
-> **Applies to:** Agent PBX 2.3.x
-> **Last reviewed:** 2026-10-10
+> **Applies to:** Agent PBX 2.8.x
+> **Last reviewed:** 2026-12-10
 
 The v2 TUI retains the v1 left/right composition. Agents, Operators, and Events
 occupy the left side. The right side retains its top tab row, including Latest,
@@ -21,20 +21,17 @@ Plain function keys remain PBX-owned even while the terminal has focus:
 | F4 | Focus Latest input/composer |
 | F5 | Focus Operators |
 | F6 / F7 | Previous / next Operator fork |
-| F8 | Focus and acknowledge the next alert |
+| F8 | Focus the next alert for review |
 | F9 | Toggle the active right-side tab workspace full width |
 | F10 | Launch a workspace from approved project roots |
 | F11 / F12 | Navigate backward / forward through Agent, Operator, and right-tab destinations |
 
-F8 treats durable handoff approvals and report alerts as one review queue. An
-approval center is single-flight, so repeated presses cannot stack duplicate
-modals. When the approval center itself is frontmost, F8 closes that reviewed
-view and advances to the next unreviewed approval or report alert. If a
-confirmation dialog is open inside it, finish or dismiss that action first.
-Reviewing does not approve or erase the handoff: unresolved records remain
-durable and F8 can reopen them after the rest of the alert queue is exhausted.
-The approval center also provides audited `Cancel selected` withdrawal for
-source-owned handoffs that have not entered delivery.
+F8 reviews pending DM scopes first, host scope permission requests second, and
+ordinary alerts third. Each group is ordered oldest first. Use the explicit
+decision controls in the review screen. A nested confirmation must finish or
+close before cycling. Pending approvals stay in their durable queue until
+resolved. See [Caller and Operator delivery](Caller-and-Operator-delivery.md)
+for DM grants and acknowledgments.
 
 `Trust & approve` is available only for structured, lease-eligible handoffs.
 It creates the bounded Trusted Workbench campaign lease and applies it to the
@@ -154,6 +151,11 @@ the controls visible but disables policy writes; hidden policy removes the tab
 button and palette actions after server posture is known.
 
 ## Focus and refresh behavior
+
+Events show the newest entries first. Move toward the bottom to read older
+entries. In a narrow terminal, use Tab and Shift+Tab to move through the Agents
+and Operators action bars. The focused button scrolls into view. The bottom
+shortcut guide uses a compact layout at narrow widths.
 
 Async refreshes use generation checks. A completed background task may restore
 focus only if the user has not moved since it began. Agent and Operator order

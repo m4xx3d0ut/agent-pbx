@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+## v2.8.0 - 2026-12-10
+
+### Delivery and runtime
+
+- Preserve exact caller and operator delivery attempts across retry,
+  withdrawal, thread removal, and acknowledgment.
+- Keep campaigns visible while delivery is unresolved and expose durable
+  receipts and separately attributed acknowledgments.
+- Add opt-in, owner-reviewed scopes for direct messages across callers and
+  operators, with bounded approval lifetimes and a dedicated review alert.
+- Isolate tmux paste buffers across concurrent deliveries. Keep managed
+  agent launch and same-thread recovery tied to current runtime evidence.
+
+- Resume a retained Codex session from a verified missing or foreign pane
+  mapping with WorkerBee disabled for that launch. Verify the provider and
+  rebind when workspace access is needed.
+- Document supervised daemon and tmux startup on Linux and Apple silicon
+  macOS, including managed session recovery after an unplanned interruption.
+
+### Added
+
+- Add Cosmec Crisp and nine optional theme presets while preserving existing
+  theme names and defaults.
+
+### Changed
+
+- Use F8 to review pending DM scopes, then host scope permissions, then
+  ordinary alerts. Each group is oldest first and decisions use the review
+  screen controls.
+- Show the newest Events first, preserve the view when reviewing older Events,
+  and show PBX reporting mode in lifecycle inspection.
+- Use Tab or Shift-Tab to reach clipped Agents and Operators actions. Show a
+  compact shortcut guide in narrow terminals.
+- Update the pinned GitHub Actions used for Python setup and PyPI publishing.
+
 ## v2.7.0 - 2026-12-03
 
 - Add durable, independently scoped WorkerBee OSS and Platform Debug project

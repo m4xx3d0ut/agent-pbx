@@ -47,6 +47,24 @@ PBX_PALETTE: dict[str, str] = {
     "executing": "#76a9ff",
 }
 
+# A light, Apple-inspired frame. Native terminal/syntax surfaces keep their
+# own palettes; these colors only style the PBX interface.
+COSMEC_CRISP_PALETTE: dict[str, str] = {
+    "primary": "#0066cc",
+    "secondary": "#51515a",
+    "warning": "#8a4b00",
+    "error": "#ba1a2a",
+    "success": "#167243",
+    "accent": "#0071e3",
+    "foreground": "#1d1d1f",
+    "muted": "#6e6e73",
+    "background": "#f5f5f7",
+    "surface": "#ffffff",
+    "panel": "#e8e8ed",
+    "boost": "#dce9fb",
+    "executing": "#0066cc",
+}
+
 STATE_COLOR_KEYS: dict[CodexRuntimeState, str] = {
     CodexRuntimeState.STARTING: "secondary",
     CodexRuntimeState.READY: "primary",

@@ -5,7 +5,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 import pytest
 
-from agent_pbx.agent_messaging import AgentMessagingService, MessagingIdentity
+from agent_pbx.agent_messaging import AgentMessagingService, MessagingIdentity, MessageRouteError
 from agent_pbx.api import create_app
 from agent_pbx.config import ServerConfig
 from agent_pbx.scope_permissions import SCOPE_TOOLS
@@ -65,8 +65,9 @@ def test_root_reply_pair_and_scope_denials(queue):
     send(queue, "operator-b", "caller-b")
     with pytest.raises(ValueError, match="paired relationship"):
         send(queue, "caller-a", "operator-b")
-    with pytest.raises(ValueError, match="no paired"):
+    with pytest.raises(MessageRouteError, match="paired relationship") as denied:
         send(queue, "unpaired", "operator-b")
+    assert denied.value.permitted_peers == []
     with pytest.raises(ValueError, match="delivered message"):
         send(queue, "operator-b", ROOT, reply_to=original["id"])
     queue.deliver_due()

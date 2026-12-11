@@ -1499,6 +1499,13 @@ acknowledgements. The Agents table also highlights unseen latest reports with
 the blinking alert to jump directly to the first unseen agent's `Latest` tab.
 Disable that with `AGENT_PBX_TUI_AGENT_BLINK=0` or the `Unseen blink` setting.
 
+Press `F8` to review pending DM scopes, then host scope permissions, then
+ordinary alerts. F8 visits the oldest pending item first within each group.
+Approve or deny a scope using its review screen. Events show the
+latest entries first. In the Agents and Operators action rows, `Tab` and
+`Shift+Tab` scroll clipped buttons into view. Inspect the selected agent to
+see its PBX reporting mode.
+
 The TUI layout defaults to `adaptive`: wide terminals use a side-by-side
 Agents/right-pane split, narrow terminals use compact full-width agent views,
 and very small terminals use a tiny mode that shows only Agents or Events on
@@ -1698,14 +1705,58 @@ classes are excluded, and persistence is off by default. Use `/palette history`
 to inspect it, `/palette history clear` to erase it, and `/palette history
 persistence on|off` to control private local persistence.
 
+### Additional Theme Presets
+
+The following presets are available alongside the original Cyberpunk,
+Cyberpunk Accessible, Minimal, Cosmec Crisp, and dynamic custom themes.
+Choose one in `Settings -> Theme`, use `/theme <selector>`, or set
+`AGENT_PBX_TUI_THEME` for a launch.
+
+| Theme | Mode | Selector |
+|---|---|---|
+| Dracula | Dark | `dracula` |
+| Catppuccin Latte | Light | `catppuccin-latte` |
+| Catppuccin Frappé | Dark | `catppuccin-frappe` |
+| Catppuccin Macchiato | Dark | `catppuccin-macchiato` |
+| Catppuccin Mocha | Dark | `catppuccin-mocha` |
+| GitHub Light | Light | `github-light-default` |
+| GitHub Dark | Dark | `github-dark-default` |
+| Solarized Light | Light | `solarized-light` |
+| Solarized Dark | Dark | `solarized-dark` |
+
+![Nine additional Agent PBX theme presets](https://raw.githubusercontent.com/m4xx3d0ut/agent-pbx/b60b3efeca3aedf28418fe1d249e4a42ceeb5731/docs/assets/theme-pack.png)
+
+```bash
+AGENT_PBX_TUI_THEME=catppuccin-mocha agent-pbx tui
+```
+
+The original theme palettes and default selection are unchanged. Legacy
+`github`, `github dark`, and `github-dark` selectors continue to select
+Cyberpunk; use the explicit `-default` selectors for the new GitHub themes.
+Custom themes keep their names and palettes. If a custom name matches a
+preset, the custom theme takes precedence; rename the custom theme to use
+that preset.
+
+These presets style the PBX frame, controls, and status labels. They preserve
+the layout, shortcuts, status meanings, and labels. Native terminal output
+keeps an independent dark canvas, and the code editor retains its selected
+syntax theme. Selection text and status foregrounds are adapted for readable
+contrast without changing the source accent palettes.
+
+Palette references: [Dracula](https://spec.draculatheme.com/),
+[Catppuccin](https://catppuccin.com/palette/),
+[GitHub Primer](https://github.com/primer/github-vscode-theme), and
+[Solarized](https://ethanschoonover.com/solarized/).
+
 ### Custom Theme Creation Guide
 
-Agent PBX ships with the original `cyberpunk`, the opt-in deuteranopia-friendly
-`cyberpunk-accessible` with visibly distinct deep-teal surfaces and stronger
-foreground contrast, `minimal`, and the bundled custom `1337` theme. To create
-your own theme, rename the custom theme, select it, then
-override the color slots with environment variables. Keep personal palettes in
-your gitignored `local.env` or shell profile.
+The original theme choices include `cyberpunk`, the opt-in
+deuteranopia-friendly `cyberpunk-accessible` with visibly distinct deep-teal
+surfaces and stronger foreground contrast, `minimal`, the light Apple-inspired
+`cosmec-crisp`, and the bundled custom `1337` theme. To create your own theme,
+rename the custom theme, select it, then override the color slots with
+environment variables. Keep personal palettes in your gitignored `local.env`
+or shell profile.
 
 ```bash
 AGENT_PBX_TUI_CUSTOM_THEME_NAME=aurora \
@@ -1901,15 +1952,19 @@ TUI checkbox, layout, and theme selections persist between sessions in
 settings file. Explicit environment variables still override saved settings for
 that launch.
 
-The default TUI theme uses a cyberpunk palette with neon cyan, magenta, yellow,
-and green over a dark terminal base. Use the `Theme` selector in `Settings` or
-set `AGENT_PBX_TUI_THEME` to choose another built-in theme. `minimal` uses a
-plain black/white terminal base while preserving semantic highlight colors for
-alerts, status, and activity. `cyberpunk-accessible` uses a deep-teal surface
-stack and high-contrast cool status colors so it remains visibly different
-from the original navy/purple `cyberpunk` theme. `1337` keeps the black and
-bright-green terminal look. See the custom theme guide above for user-defined
-palettes.
+The default TUI theme uses a cyberpunk palette with neon cyan, magenta,
+yellow, and green over a dark terminal base. Use the `Theme` selector in
+`Settings` or set `AGENT_PBX_TUI_THEME` to choose another built-in theme.
+`minimal` uses a plain black/white terminal base while preserving semantic
+highlight colors for alerts, status, and activity. `cyberpunk-accessible` uses
+a deep-teal surface stack and high-contrast cool status colors so it remains
+visibly different from the original navy/purple `cyberpunk` theme.
+`cosmec-crisp` uses soft silver and white surfaces, dark text, blue focus
+accents, and quiet rounded frame borders. Native terminal and code editor
+colors remain independent. Select **Cosmec Crisp** in Settings, run `/theme
+cosmec-crisp`, or launch with `AGENT_PBX_TUI_THEME=cosmec-crisp agent-pbx
+tui`. `1337` keeps the black and bright-green terminal look. See the custom
+theme guide above for user-defined palettes.
 
 ## TUI History Thread
 

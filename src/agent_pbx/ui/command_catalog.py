@@ -8,9 +8,11 @@ from textual.app import SystemCommand
 
 from ..terminal import EMBEDDED_SCROLL_MODE_CHILD, EMBEDDED_SCROLL_MODE_TMUX
 from . import model_commands, preferences
+from .theme_registry import THEME_SPECS, resolve_theme_selector
 
 
 ACCESSIBLE_TUI_THEME = preferences.ACCESSIBLE_TUI_THEME
+COSMEC_CRISP_TUI_THEME = preferences.COSMEC_CRISP_TUI_THEME
 ADAPTIVE_TUI_LAYOUT = preferences.ADAPTIVE_TUI_LAYOUT
 COMPACT_TUI_LAYOUT = preferences.COMPACT_TUI_LAYOUT
 DEFAULT_TUI_THEME = preferences.DEFAULT_TUI_THEME
@@ -101,6 +103,7 @@ REVIEWED_COMMAND_TITLES = (
     '/commands reload',
     '/ctrlc',
     '/detail',
+    '/dm scopes',
     '/editor',
     '/editor check',
     '/editor close',
@@ -233,19 +236,20 @@ REVIEWED_COMMAND_TITLES = (
     '/purge agent',
     '/refresh',
     '/restart',
+    '/resume without workerbee',
     '/show hidden agents',
     '/subagents',
-    '/theme cyberpunk',
-    '/theme cyberpunk-accessible',
-    '/theme minimal',
+    *(f"/theme {spec.name}" for spec in THEME_SPECS),
     '/thread',
     '/thread export',
     '/tmux',
     '/tmux pop in',
     '/tmux pop out',
+    '/tmux return to view',
     '/tmux scroll mode child',
     '/tmux scroll mode history',
     '/tmux scrollback',
+    '/tmux take control',
     '/tmux terminal',
     '/unblock',
     '/unhide agent',
@@ -311,6 +315,8 @@ def iter_system_commands(
     terminal_modes: CodexTerminalModes,
 ) -> Iterable[SystemCommand]:
     catalog = CommandCatalog()
+    if getattr(app, "dm_scope_review_enabled", False):
+        yield catalog.command("/dm scopes", "Review and grant direct-message scopes", app.palette_message_scope_review)
     yield catalog.command("/refresh", "Refresh agents, events, and selected agent", app.palette_refresh)
     yield catalog.command("/detail", "Request detail for the selected agent", app.palette_request_detail)
     yield catalog.command("/ping", "Ping the selected nohup-mode agent", app.palette_ping)
@@ -350,6 +356,8 @@ def iter_system_commands(
     yield catalog.command("/esc", "Send Escape to the selected agent", app.palette_escape)
     yield catalog.command("/ctrlc", "Send Ctrl+C to the selected tmux pane", app.palette_ctrl_c)
     yield from model_commands.iter_restart_commands(app, catalog)
+    yield catalog.command("/tmux return to view", "Release a verified clear writer for the selected pane", app.palette_tmux_return_to_view)
+    yield catalog.command("/tmux take control", "Acquire the selected managed pane's writer", app.palette_tmux_take_control)
     yield catalog.command("/codex", "Open global Codex config", app.palette_codex_config)
     yield catalog.command("/codex config", "Open global Codex config", app.palette_codex_config)
     yield catalog.command("/codex config refresh", "Refresh global Codex config", app.palette_codex_config_refresh)
@@ -716,13 +724,13 @@ def iter_system_commands(
     yield catalog.command("/show hidden agents", "Toggle hidden agents in the Agents view", app.palette_toggle_hidden_agents)
     yield catalog.command("/unhide agent", "Unhide the selected hidden agent", app.palette_unhide_agent)
     yield catalog.command("/purge agent", "Hide selected agent and delete its thread data", app.palette_purge_agent)
-    yield catalog.command("/theme cyberpunk", "Use the Cyberpunk theme", lambda: app.palette_set_theme(DEFAULT_TUI_THEME))
-    yield catalog.command(
-        "/theme cyberpunk-accessible",
-        "Use the deuteranopia-friendly Cyberpunk theme",
-        lambda: app.palette_set_theme(ACCESSIBLE_TUI_THEME),
-    )
-    yield catalog.command("/theme minimal", "Use the high-compatibility Minimal theme", lambda: app.palette_set_theme(MINIMAL_TUI_THEME))
+    for spec in THEME_SPECS:
+        if resolve_theme_selector(spec.name, custom_name=app.custom_theme_name) == app.custom_theme_name:
+            continue
+        yield catalog.command(
+            f"/theme {spec.name}", f"Use the {spec.label} theme",
+            lambda name=spec.name: app.palette_set_theme(name),
+        )
     yield catalog.command(f"/theme {app.custom_theme_name}", "Use the custom TUI theme", lambda: app.palette_set_theme(app.custom_theme_name))
     yield catalog.command("/layout adaptive", "Use adaptive layout mode", lambda: app.palette_set_layout(ADAPTIVE_TUI_LAYOUT))
     yield catalog.command("/layout split", "Use split layout mode", lambda: app.palette_set_layout(SPLIT_TUI_LAYOUT))

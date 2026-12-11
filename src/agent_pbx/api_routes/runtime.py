@@ -51,7 +51,6 @@ def register_runtime_routes(
     app: FastAPI,
     *,
     inspect_tmux_runtime_mapping_live: Any,
-    inspect_codex_model_catalog: Any,
     list_runtime_panes: Any,
     load_codex_config_view: Any,
     patch_codex_config: Any,
@@ -306,8 +305,9 @@ def register_runtime_routes(
         "/v2/codex/profiles",
         dependencies=[Depends(require_token)],
     )
-    async def get_codex_profiles() -> dict[str, object]:
-        catalog = await asyncio.to_thread(inspect_codex_model_catalog)
+    async def get_codex_profiles(request: Request) -> dict[str, object]:
+        service = request.app.state.managed_runtime
+        catalog = await asyncio.to_thread(service.catalog_loader, service.codex_bin)
         model_policy = await asyncio.to_thread(load_codex_model_policy)
         overlay_path = Path(
             os.getenv("AGENT_PBX_PERSONALITY_OVERLAY")
@@ -758,7 +758,15 @@ def register_runtime_routes(
                 status_code=409,
                 detail="tmux runtime is stopping; writer acquisition is disabled",
             )
+        if payload.expected_updated_at is not None and (
+            previous["updated_at"] != payload.expected_updated_at
+            or previous.get("writer_client_id") != payload.client_id
+            or str(previous.get("state") or "") != "ready"
+        ):
+            raise HTTPException(status_code=409, detail="parked tmux writer lease changed")
         assessment = await inspect_tmux_runtime_mapping_live(previous)
+        if payload.expected_updated_at is not None and not assessment["safe"]:
+            raise HTTPException(status_code=409, detail="parked tmux pane is unavailable")
         if not assessment["safe"]:
             store.set_tmux_runtime_state(
                 entity_id,
@@ -792,6 +800,7 @@ def register_runtime_routes(
                 entity_id,
                 client_id=payload.client_id,
                 ttl_seconds=payload.ttl_seconds,
+                expected_updated_at=payload.expected_updated_at,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -819,6 +828,7 @@ def register_runtime_routes(
             mapping = store.release_tmux_writer_lease(
                 entity_id,
                 client_id=payload.client_id,
+                expected_updated_at=payload.expected_updated_at,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

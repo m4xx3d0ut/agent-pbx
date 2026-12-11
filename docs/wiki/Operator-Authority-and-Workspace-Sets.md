@@ -162,7 +162,7 @@ On a dedicated personal workstation a suitable local overlay is:
 export AGENT_PBX_OPERATOR_AUTHORITY_PROFILE_CEILING="trusted-workbench"
 export AGENT_PBX_OPERATOR_AUTHORITY_DEFAULT_PROFILE="trusted-workbench"
 export AGENT_PBX_OPERATOR_AUTHORITY_ROOT_CEILING_JSON="[\"$HOME/git\"]"
-export AGENT_PBX_OPERATOR_AUTHORITY_WORKFLOW_LABEL="Rosie Workbench"
+export AGENT_PBX_OPERATOR_AUTHORITY_WORKFLOW_LABEL="Engineering Workbench"
 ```
 
 The JSON must contain the expanded absolute path. The workstation label is

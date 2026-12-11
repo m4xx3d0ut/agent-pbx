@@ -26,10 +26,9 @@ from rich.color import Color, ColorParseError
 from rich.text import Text
 from textual.app import App, ComposeResult, ScreenStackError, SystemCommand
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.css.query import NoMatches
 from textual.events import Click, DescendantFocus, Event, Key, MouseDown, Paste, Resize
-from textual.theme import Theme
 from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import (
@@ -177,6 +176,7 @@ from .terminal_delivery import (
     classify_codex_terminal_capture,
     codex_composer_is_empty,
 )
+from .ui.screens.message_scope import MessageScopeScreen
 from .runtime_tmux import (
     RuntimePopPlan,
     RuntimeServerMode,
@@ -206,10 +206,12 @@ from .ui import (
     references as ui_references,
     runtime as ui_runtime,
     screens as ui_screens,
+    theme_styles as ui_theme_styles,
     widgets as ui_widgets,
 )
 from .ui.async_jobs import AsyncGenerationGate
 from .ui.button_router import route_button_pressed
+from .ui.controllers.alerts import AlertNavigationController
 from .ui.command_catalog import (
     REVIEWED_COMMAND_TITLES,
     CodexTerminalModes,
@@ -354,6 +356,7 @@ markdown_fence_for = ui_references.markdown_fence_for
 pull_request_ref_completion_tokens = ui_references.pull_request_ref_completion_tokens
 
 ACCESSIBLE_TUI_THEME = ui_preferences.ACCESSIBLE_TUI_THEME
+COSMEC_CRISP_TUI_THEME = ui_preferences.COSMEC_CRISP_TUI_THEME
 ADAPTIVE_TUI_LAYOUT = ui_preferences.ADAPTIVE_TUI_LAYOUT
 COMPACT_TUI_LAYOUT = ui_preferences.COMPACT_TUI_LAYOUT
 DEFAULT_CUSTOM_THEME_NAME = ui_preferences.DEFAULT_CUSTOM_THEME_NAME
@@ -1111,34 +1114,10 @@ class LinkedGitBrokerTuiContext:
     plan_public: dict[str, Any]
 
 
-CYBERPUNK_PALETTE = textual_palette()
-CYBERPUNK_ACCESSIBLE_PALETTE = textual_palette(PBX_PALETTE)
-MINIMAL_PALETTE = {
-    "primary": "#ffffff",
-    "secondary": "#c0c0c0",
-    "warning": "#ffff00",
-    "error": "#ff0000",
-    "success": "#00ff00",
-    "accent": "#ffffff",
-    "foreground": "#ffffff",
-    "background": "#000000",
-    "surface": "#000000",
-    "panel": "#000000",
-    "boost": "#ffffff",
-}
-DEFAULT_CUSTOM_PALETTE = {
-    "primary": "#00ff00",
-    "secondary": "#00ff00",
-    "warning": "#00ff00",
-    "error": "#00ff00",
-    "success": "#00ff00",
-    "accent": "#00ff00",
-    "foreground": "#00ff00",
-    "background": "#000000",
-    "surface": "#000000",
-    "panel": "#000000",
-    "boost": "#00ff00",
-}
+CYBERPUNK_PALETTE = ui_theme_styles.CYBERPUNK_PALETTE
+CYBERPUNK_ACCESSIBLE_PALETTE = ui_theme_styles.CYBERPUNK_ACCESSIBLE_PALETTE
+MINIMAL_PALETTE = ui_theme_styles.MINIMAL_PALETTE
+DEFAULT_CUSTOM_PALETTE = ui_theme_styles.DEFAULT_CUSTOM_PALETTE
 
 
 def workflow_projection_event_requires_agent_refresh(event_type: str) -> bool:
@@ -1152,30 +1131,13 @@ def workflow_projection_event_requires_agent_refresh(event_type: str) -> bool:
     )
 
 
-def build_theme(name: str, palette: dict[str, str]) -> Theme:
-    return Theme(
-        name=name,
-        primary=palette["primary"],
-        secondary=palette["secondary"],
-        warning=palette["warning"],
-        error=palette["error"],
-        success=palette["success"],
-        accent=palette["accent"],
-        foreground=palette["foreground"],
-        background=palette["background"],
-        surface=palette["surface"],
-        panel=palette["panel"],
-        boost=palette["boost"],
-        dark=True,
-    )
+build_theme = ui_theme_styles.build_theme
 
 
-THEME_CYBERPUNK = build_theme(DEFAULT_TUI_THEME, CYBERPUNK_PALETTE)
-THEME_CYBERPUNK_ACCESSIBLE = build_theme(
-    ACCESSIBLE_TUI_THEME,
-    CYBERPUNK_ACCESSIBLE_PALETTE,
-)
-THEME_MINIMAL = build_theme(MINIMAL_TUI_THEME, MINIMAL_PALETTE)
+THEME_CYBERPUNK = ui_theme_styles.THEMES_BY_NAME[DEFAULT_TUI_THEME]
+THEME_CYBERPUNK_ACCESSIBLE = ui_theme_styles.THEMES_BY_NAME[ACCESSIBLE_TUI_THEME]
+THEME_MINIMAL = ui_theme_styles.THEMES_BY_NAME[MINIMAL_TUI_THEME]
+THEME_COSMEC_CRISP = ui_theme_styles.THEME_COSMEC_CRISP
 
 
 def env_flag(*names: str, default: bool = False) -> bool:
@@ -1244,6 +1206,9 @@ def is_custom_theme_selector(theme: str, custom_name: str) -> bool:
     }
 
 
+is_cosmec_crisp_theme_selector = ui_theme_styles.is_cosmec_crisp_theme_selector
+
+
 def is_minimal_theme_selector(theme: str) -> bool:
     normalized = theme.strip().lower().replace("_", "-")
     return normalized in {
@@ -1294,15 +1259,7 @@ def env_theme_value(custom_name: str | None = None) -> str | None:
     if "AGENT_PBX_TUI_THEME" not in os.environ:
         return None
     theme = os.getenv("AGENT_PBX_TUI_THEME", "").strip().lower()
-    if is_custom_theme_selector(theme, resolved_custom_name):
-        return resolved_custom_name
-    if is_minimal_theme_selector(theme):
-        return MINIMAL_TUI_THEME
-    if is_accessible_theme_selector(theme):
-        return ACCESSIBLE_TUI_THEME
-    if is_default_theme_selector(theme):
-        return DEFAULT_TUI_THEME
-    return None
+    return ui_theme_styles.resolve_theme_selector(theme, custom_name=resolved_custom_name, default=None)
 
 
 def resolve_layout(layout_name: str) -> str:
@@ -3486,21 +3443,34 @@ class AgentPBXTUI(App[None]):
         height: 1fr;
     }
 
-    #agent-actions {
+    #agent-actions, #operator-actions {
         height: 3;
+        scrollbar-size-horizontal: 0;
     }
 
-    #operator-actions {
-        height: 3;
+    #compact-hotkeys {
+        display: none;
+        dock: bottom;
+        height: 1;
+        color: $footer-foreground;
+        background: $footer-background;
+    }
+
+    Screen.narrow-footer #main-hotkeys {
+        display: none;
+    }
+
+    Screen.narrow-footer #compact-hotkeys {
+        display: block;
     }
 
     #agent-actions Button {
         width: 1fr;
+        min-width: 18;
     }
 
     #operator-actions Button {
         width: 12;
-        min-width: 7;
     }
 
     #agent-tabs {
@@ -4178,7 +4148,7 @@ class AgentPBXTUI(App[None]):
         min-height: 4;
         max-height: 5;
     }
-    """
+    """ + ui_theme_styles.THEME_CSS
 
     BINDINGS = [
         ("r", "refresh", "Refresh"),
@@ -4308,6 +4278,8 @@ class AgentPBXTUI(App[None]):
     ) -> None:
         super().__init__()
         self._campaign_controller = CampaignController(self)
+        self._alert_navigation_controller = AlertNavigationController(self)
+        self.pending_message_scope_count = 0
         self._operator_handoff_controller = OperatorHandoffController(self)
         self._workerbee_controller = WorkerBeeController(self)
         self._workerbee_lifecycle_controller = WorkerBeeLifecycleController(self)
@@ -4319,9 +4291,8 @@ class AgentPBXTUI(App[None]):
         self.custom_theme_name = env_custom_theme_name()
         self.custom_palette = env_custom_palette()
         self.custom_theme = build_theme(self.custom_theme_name, self.custom_palette)
-        self.register_theme(THEME_CYBERPUNK)
-        self.register_theme(THEME_CYBERPUNK_ACCESSIBLE)
-        self.register_theme(THEME_MINIMAL)
+        for theme in ui_theme_styles.STATIC_THEMES:
+            self.register_theme(theme)
         self.register_theme(self.custom_theme)
         self.server = server.rstrip("/")
         self.token = token
@@ -4561,21 +4532,9 @@ class AgentPBXTUI(App[None]):
         self.unseen_latest_agent_ids: set[str] = set()
         self.pending_scope_permission_count = 0
         self.pending_handoff_approval_operator_ids: set[str] = set()
-        self.reviewed_workerbee_run_signatures: dict[
-            str, tuple[int, float | None]
-        ] = {}
         self.workerbee_run_opening_operator_id: str | None = None
-        self.reviewed_handoff_approval_signatures: dict[
-            str, tuple[int, float | None]
-        ] = {}
         self.handoff_approval_opening_operator_id: str | None = None
-        self.reviewed_handoff_action_signatures: dict[
-            str, tuple[int, float | None]
-        ] = {}
         self.handoff_action_opening_operator_id: str | None = None
-        self.reviewed_completion_receipt_signatures: dict[
-            str, tuple[int, float | None]
-        ] = {}
         self.completion_receipt_opening_operator_id: str | None = None
         self.local_starred_agent_ids = str_set_setting(
             self.settings,
@@ -4813,6 +4772,9 @@ class AgentPBXTUI(App[None]):
         self.tmux_stop_in_progress_agent_ids: set[str] = set()
         self.embedded_terminal_agent_id: str | None = None
         self.embedded_terminal_target: str | None = None
+        self.parked_tmux_writers: dict[str, dict[str, Any]] = {}
+        self.tmux_view_only_agents: set[str] = set()
+        self.dm_scope_review_enabled = env_flag("AGENT_PBX_DM_SCOPE_REQUESTS")
         self.embedded_terminal_mapping_identity: tuple[object, ...] | None = None
         self.embedded_terminal_selection_generation: int | None = None
         self.embedded_terminal_writer_held = False
@@ -5980,14 +5942,12 @@ class AgentPBXTUI(App[None]):
                 if str(lease.get("scope") or "") != "one_task":
                     return
                 evidence = snapshot.get("evidence")
-                detail = (
-                    evidence.get("detail")
-                    if isinstance(evidence, Mapping)
-                    and isinstance(evidence.get("detail"), Mapping)
-                    else {}
-                )
+                if not isinstance(evidence, Mapping):
+                    return
+                detail = evidence.get("detail")
                 if (
                     str(evidence.get("source") or "") == "app_server"
+                    and isinstance(detail, Mapping)
                     and str(detail.get("method") or "") == "turn/started"
                 ):
                     try:
@@ -6817,6 +6777,10 @@ class AgentPBXTUI(App[None]):
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         yield Static("", id="attention")
+        if self.dm_scope_review_enabled:
+            banner = Button("DM SCOPE", id="dm-scope-banner")
+            banner.display = False
+            yield banner
         with Horizontal(id="main"):
             with Vertical(id="left"):
                 yield Static("Agents (g 1-0)", id="agents-title")
@@ -6825,7 +6789,7 @@ class AgentPBXTUI(App[None]):
                     cursor_type="row",
                     show_row_labels=False,
                 )
-                with Horizontal(id="agent-actions"):
+                with HorizontalScroll(id="agent-actions"):
                     yield Button("Start Operator", id="start-operator")
                     yield Button("Star/Unstar (p)", id="star-agent")
                     yield Button("Show Hidden (h)", id="toggle-hidden-agents")
@@ -6839,7 +6803,7 @@ class AgentPBXTUI(App[None]):
                     cursor_type="row",
                     show_row_labels=False,
                 )
-                with Horizontal(id="operator-actions"):
+                with HorizontalScroll(id="operator-actions"):
                     yield Button("Start O", id="operator-start")
                     yield Button("Hist y", id="operator-history")
                     yield Button("Resume u", id="operator-resume")
@@ -7228,9 +7192,13 @@ class AgentPBXTUI(App[None]):
                                     variant="error",
                                 )
                             yield Static(self.joplin_hotkeys_text(), id="joplin-hotkeys")
-        yield Footer()
+        yield Footer(id="main-hotkeys")
+        yield Static("F8 Alerts · F10 Project · Ctrl+P Commands", id="compact-hotkeys")
 
     async def on_mount(self) -> None:
+        if self.dm_scope_review_enabled:
+            await self.refresh_message_scope_banner()
+            self.set_interval(5, self.refresh_message_scope_banner)
         self.api_client()
         self.apply_theme_class()
         self.update_effective_layout()
@@ -7582,6 +7550,16 @@ class AgentPBXTUI(App[None]):
             exclusive=True,
         )
 
+    def palette_resume_without_workerbee(self) -> None:
+        agent_id = self.palette_agent_id()
+        if agent_id is None:
+            return
+        self.run_worker(
+            self.resume_tmux_codex_in_managed_runtime(agent_id, without_workerbee=True),
+            name=f"tmux-resume-{slugify(agent_id)}",
+            exclusive=True,
+        )
+
     def persisted_restart_model_notice(self, agent_id: str) -> str | None:
         """Explain when a process restart will preserve a non-default model."""
 
@@ -7603,6 +7581,48 @@ class AgentPBXTUI(App[None]):
     def palette_toggle_embedded_terminal(self) -> None:
         self.set_embedded_terminal_enabled(not self.embedded_terminal_v2_enabled)
 
+    def palette_tmux_return_to_view(self) -> None:
+        self.run_async_worker(
+            self.return_tmux_to_view, name="tmux-return-to-view", exclusive=True,
+        )
+
+    async def return_tmux_to_view(self) -> None:
+        agent_id = self.selected_agent_id
+        if not agent_id:
+            return
+        if self.visible_idle_terminal:
+            identity = self.embedded_terminal_mapping_identity
+            if identity is not None:
+                await self.apply_palette_tmux_writer(
+                    agent_id, self.agent_selection_generation, identity, False
+                )
+            return
+        if self.embedded_terminal_agent_id == agent_id:
+            if not self.park_embedded_tmux_writer():
+                self.notify("Refresh the pane before returning its writer to View.", severity="warning")
+                return
+            self.tmux_view_only_agents.add(agent_id)
+            await self.detach_embedded_tmux_terminal(release_lease=False)
+        else:
+            self.tmux_view_only_agents.add(agent_id)
+        await self.renew_parked_tmux_writers(only_agent=agent_id)
+        parked = self.parked_tmux_writers.get(agent_id)
+        if parked:
+            self.notify(
+                f"Writer retained for pane {parked['pane_id']}. Use /tmux take control to inspect its composer.",
+                severity="warning",
+            )
+        if self.selected_agent_id == agent_id:
+            await self.load_tmux_capture(agent_id)
+
+    def palette_tmux_take_control(self) -> None:
+        if self.visible_idle_terminal:
+            self.palette_set_tmux_writer(True)
+            return
+        agent_id = self.selected_agent_id
+        if agent_id:
+            self.tmux_view_only_agents.discard(agent_id)
+            self.run_async_worker(lambda: self.load_tmux_capture(agent_id), name="tmux-take-control", exclusive=True)
     def palette_set_tmux_writer(self, request_write: bool) -> None:
         agent_id = self.selected_agent_id
         generation = self.agent_selection_generation
@@ -7789,6 +7809,16 @@ class AgentPBXTUI(App[None]):
             )
             launched.raise_for_status()
             payload = launched.json()
+        except httpx.HTTPStatusError as exc:
+            try:
+                detail = exc.response.json().get("detail")
+            except (ValueError, AttributeError):
+                detail = None
+            if isinstance(detail, dict):
+                detail = " ".join(str(detail.get(key) or "") for key in ("message", "next_action")).strip()
+            message = detail[:420] if isinstance(detail, str) and detail else str(exc)
+            self.notify(f"Managed Agent launch failed: {message}", severity="error")
+            return False
         except Exception as exc:
             self.notify(f"Managed Agent launch failed: {exc}", severity="error")
             return False
@@ -8894,6 +8924,47 @@ class AgentPBXTUI(App[None]):
             name="palette-issue-clear",
             exclusive=True,
         )
+
+    async def message_scope_payload(
+        self, method: str, path: str, payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            response = await self.api_client().request(
+                method, path, json=payload, headers=auth_headers(self.token), timeout=5,
+            )
+            if response.is_error:
+                detail = response.json().get("detail")
+                raise RuntimeError(detail if isinstance(detail, str) else "DM scope request was rejected.")
+            return response.json()
+        except (httpx.HTTPError, ValueError) as error:
+            raise RuntimeError(f"Unable to read DM scope review · {error}") from error
+
+    async def refresh_message_scope_banner(self) -> None:
+        banner = self.query_one_or_none("#dm-scope-banner", Button)
+        if banner is None or self.remote_client_role == "observer":
+            return
+        try:
+            summary = await self.message_scope_payload("GET", "/v2/messages/scopes?summary=true")
+        except RuntimeError:
+            return
+        count = self.pending_message_scope_count = int(summary["pending_count"])
+        banner.display = count > 0
+        banner.label = f"DM SCOPE · {count} pending"
+        accent = os.getenv("AGENT_PBX_DM_SCOPE_ACCENT", "")
+        banner.styles.background = accent if re.fullmatch(r"#[0-9a-fA-F]{6}", accent) else "#65409a"
+        banner.styles.color = "white"
+        banner.styles.width = "100%"
+
+    async def open_message_scope_review(self) -> None:
+        try:
+            data = await self.message_scope_payload("GET", "/v2/messages/scopes")
+        except RuntimeError as error:
+            self.notify(str(error), severity="warning")
+            return
+        self.push_screen(MessageScopeScreen(self, data, self.selected_agent_id))
+
+    def palette_message_scope_review(self) -> None:
+        self.run_async_worker(self.open_message_scope_review, name="message-scope-review", exclusive=True)
 
     def palette_operator_start(self) -> None:
         self.run_worker(
@@ -10198,7 +10269,8 @@ class AgentPBXTUI(App[None]):
                 tmux_popout_mode=self.tmux_popout_mode,
                 custom_theme_name=self.custom_theme_name,
                 theme_name=self.ui_theme,
-            )
+            ),
+            callback=lambda _: self.render_agents(),
         )
 
     def action_focus_agents(self) -> None:
@@ -10861,8 +10933,6 @@ class AgentPBXTUI(App[None]):
             STARRED_AGENT_COLUMN,
             "New",
             "Agent",
-            "Type",
-            "PBX",
             "Plan",
             "Status",
             "Project",
@@ -10896,7 +10966,6 @@ class AgentPBXTUI(App[None]):
                 "Flow",
                 "Camp",
                 *live,
-                "PBX",
                 "Hidden",
             )
         return (
@@ -10904,7 +10973,6 @@ class AgentPBXTUI(App[None]):
             "New",
             "State",
             "Operator",
-            "PBX",
             "Flow",
             "Camp",
             *live,
@@ -10994,8 +11062,6 @@ class AgentPBXTUI(App[None]):
             "New": self.format_agent_alert(agent_id),
             "Agent": agent_id,
             "Operator": agent_id,
-            "Type": self.format_agent_type(agent),
-            "PBX": self.format_pbx_active(agent),
             "Plan": self.format_plan_state(agent),
             "Status": self.format_agent_status(agent),
             "State": self.format_operator_workflow_state(agent),
@@ -11850,9 +11916,6 @@ class AgentPBXTUI(App[None]):
             value = str(metadata.get("agent_type") or "").strip().lower()
         return OPERATOR_AGENT_TYPE if value == OPERATOR_AGENT_TYPE else CALLER_AGENT_TYPE
 
-    def format_agent_type(self, agent: dict[str, Any]) -> str:
-        return "op" if self.agent_type(agent) == OPERATOR_AGENT_TYPE else "call"
-
     def operator_role(self, agent: dict[str, Any]) -> str:
         metadata = agent.get("metadata") if isinstance(agent.get("metadata"), dict) else {}
         role = str(metadata.get("operator_role") or "").strip().lower()
@@ -12171,10 +12234,10 @@ class AgentPBXTUI(App[None]):
                 if not value:
                     continue
                 style = state_style if name != "New" else "bold yellow"
-                styled[index] = Text(value, style=style)
+                styled[index] = Text(value, style=ui_theme_styles.agent_row_style(self.ui_theme, style, self.custom_theme_name))
             if self.is_hidden_agent(agent):
                 return [
-                    Text(str(cell), style="dim yellow")
+                    Text(str(cell), style=ui_theme_styles.agent_row_style(self.ui_theme, "dim yellow", self.custom_theme_name))
                     if not isinstance(cell, Text)
                     else cell
                     for cell in styled
@@ -12206,7 +12269,7 @@ class AgentPBXTUI(App[None]):
                 style = "bold green"
         if style is None:
             return cells
-        return [Text(cell, style=style) for cell in cells]
+        return [Text(cell, style=ui_theme_styles.agent_row_style(self.ui_theme, style, self.custom_theme_name)) for cell in cells]
 
     def normalized_latest_report_status(self, agent: dict[str, Any] | None) -> str:
         if agent is None:
@@ -12482,22 +12545,6 @@ class AgentPBXTUI(App[None]):
             return False
         return await self.open_agent_latest(agent_id)
 
-    def next_alert_agent_id(self) -> str | None:
-        """Resolve exactly the alert currently represented by the top banner."""
-
-        attention = self.query_one_or_none("#attention", Static)
-        if (
-            attention is not None
-            and attention.has_class("attention-active")
-            and self.attention_agent_id in self.agents
-        ):
-            return self.attention_agent_id
-        for _label, agent_ids in self.unseen_latest_alert_groups():
-            for agent_id in agent_ids:
-                if agent_id in self.agents:
-                    return agent_id
-        return None
-
     def pending_handoff_operators(self) -> list[str]:
         """Return source Operators with durable approvals, oldest request first."""
 
@@ -12516,11 +12563,6 @@ class AgentPBXTUI(App[None]):
             )
         )
         self.pending_handoff_approval_operator_ids = set(operator_ids)
-        self.reviewed_handoff_approval_signatures = {
-            agent_id: signature
-            for agent_id, signature in self.reviewed_handoff_approval_signatures.items()
-            if agent_id in self.pending_handoff_approval_operator_ids
-        }
         return operator_ids
 
     def pending_workerbee_controlled_run_operators(self) -> list[str]:
@@ -12542,48 +12584,7 @@ class AgentPBXTUI(App[None]):
                 agent_id,
             )
         )
-        valid = set(operator_ids)
-        self.reviewed_workerbee_run_signatures = {
-            agent_id: signature
-            for agent_id, signature in self.reviewed_workerbee_run_signatures.items()
-            if agent_id in valid
-        }
         return operator_ids
-
-    def workerbee_controlled_run_signature(
-        self, operator_agent_id: str
-    ) -> tuple[int, float | None]:
-        agent = self.agents.get(operator_agent_id) or {}
-        return (
-            int(agent.get("pending_workerbee_controlled_run_count") or 0),
-            float_value(agent.get("oldest_workerbee_controlled_run_created_at")),
-        )
-
-    def unreviewed_workerbee_controlled_run_operators(self) -> list[str]:
-        return [
-            operator_agent_id
-            for operator_agent_id in self.pending_workerbee_controlled_run_operators()
-            if self.reviewed_workerbee_run_signatures.get(operator_agent_id)
-            != self.workerbee_controlled_run_signature(operator_agent_id)
-        ]
-
-    def handoff_approval_signature(
-        self,
-        operator_agent_id: str,
-    ) -> tuple[int, float | None]:
-        agent = self.agents.get(operator_agent_id) or {}
-        return (
-            int(agent.get("pending_handoff_approval_count") or 0),
-            float_value(agent.get("oldest_pending_handoff_created_at")),
-        )
-
-    def unreviewed_handoff_operators(self) -> list[str]:
-        return [
-            operator_agent_id
-            for operator_agent_id in self.pending_handoff_operators()
-            if self.reviewed_handoff_approval_signatures.get(operator_agent_id)
-            != self.handoff_approval_signature(operator_agent_id)
-        ]
 
     def pending_completion_operators(self) -> list[str]:
         """Return receipt recipients with unacknowledged terminal results."""
@@ -12600,31 +12601,7 @@ class AgentPBXTUI(App[None]):
                 agent_id,
             )
         )
-        valid_ids = set(operator_ids)
-        self.reviewed_completion_receipt_signatures = {
-            agent_id: signature
-            for agent_id, signature in self.reviewed_completion_receipt_signatures.items()
-            if agent_id in valid_ids
-        }
         return operator_ids
-
-    def completion_receipt_signature(
-        self,
-        operator_agent_id: str,
-    ) -> tuple[int, float | None]:
-        agent = self.agents.get(operator_agent_id) or {}
-        return (
-            int(agent.get("pending_completion_delivery_count") or 0),
-            float_value(agent.get("oldest_completion_delivery_at")),
-        )
-
-    def unreviewed_completion_operators(self) -> list[str]:
-        return [
-            operator_agent_id
-            for operator_agent_id in self.pending_completion_operators()
-            if self.reviewed_completion_receipt_signatures.get(operator_agent_id)
-            != self.completion_receipt_signature(operator_agent_id)
-        ]
 
     def ready_handoff_action_operators(self) -> list[str]:
         operator_ids = [
@@ -12641,30 +12618,7 @@ class AgentPBXTUI(App[None]):
                 agent_id,
             )
         )
-        self.reviewed_handoff_action_signatures = {
-            agent_id: signature
-            for agent_id, signature in self.reviewed_handoff_action_signatures.items()
-            if agent_id in operator_ids
-        }
         return operator_ids
-
-    def handoff_action_signature(
-        self,
-        operator_agent_id: str,
-    ) -> tuple[int, float | None]:
-        agent = self.agents.get(operator_agent_id) or {}
-        return (
-            int(agent.get("ready_handoff_action_count") or 0),
-            float_value(agent.get("oldest_ready_handoff_action_at")),
-        )
-
-    def unreviewed_handoff_action_operators(self) -> list[str]:
-        return [
-            operator_agent_id
-            for operator_agent_id in self.ready_handoff_action_operators()
-            if self.reviewed_handoff_action_signatures.get(operator_agent_id)
-            != self.handoff_action_signature(operator_agent_id)
-        ]
 
     def active_ready_action_screen(self) -> OperatorReadyActionScreen | None:
         try:
@@ -12743,147 +12697,7 @@ class AgentPBXTUI(App[None]):
         )
 
     async def action_focus_next_alert(self) -> None:
-        try:
-            active_screen = self.screen
-        except ScreenStackError:
-            active_screen = None
-        if isinstance(active_screen, DynamicResourceApprovalScreen):
-            active_screen.action_approve_selected()
-            return
-        closed_scope = isinstance(active_screen, ScopePermissionsScreen)
-        if isinstance(active_screen, ScopePermissionsScreen):
-            await active_screen.dismiss()
-        if (
-            self.handoff_approval_opening_operator_id is not None
-            or self.handoff_action_opening_operator_id is not None
-            or self.completion_receipt_opening_operator_id is not None
-            or self.workerbee_run_opening_operator_id is not None
-        ):
-            self.notify(
-                "Operator handoff approvals are already opening.",
-                severity="information",
-            )
-            return
-        active_workerbee = self.active_workerbee_controlled_run_screen()
-        closed_workerbee = False
-        if active_workerbee is not None:
-            if self.screen is not active_workerbee:
-                self.notify(
-                    "Finish or cancel the current WorkerBee run action before cycling alerts.",
-                    severity="warning",
-                )
-                return
-            await active_workerbee.dismiss()
-            closed_workerbee = True
-        active_action = self.active_ready_action_screen()
-        if active_action is not None:
-            if self.screen is not active_action:
-                self.notify(
-                    "Finish or close the current ready action before cycling alerts.",
-                    severity="warning",
-                )
-                return
-            await active_action.dismiss()
-        active_approval = self.active_handoff_approval_screen()
-        closed_approval = False
-        if active_approval is not None:
-            if self.screen is not active_approval:
-                self.notify(
-                    "Finish or cancel the current handoff action before cycling alerts.",
-                    severity="warning",
-                )
-                return
-            await active_approval.dismiss()
-            closed_approval = True
-        active_completion = self.active_completion_receipt_screen()
-        closed_completion = False
-        if active_completion is not None:
-            if self.screen is not active_completion:
-                self.notify(
-                    "Finish or close the current completion action before cycling alerts.",
-                    severity="warning",
-                )
-                return
-            await active_completion.dismiss()
-            closed_completion = True
-        if self.pending_scope_permission_count and not closed_scope:
-            self.palette_scope_permissions()
-            return
-        workerbee_ids = self.unreviewed_workerbee_controlled_run_operators()
-        if workerbee_ids:
-            await self.open_workerbee_controlled_run_center(workerbee_ids[0])
-            return
-        approval_ids = self.unreviewed_handoff_operators()
-        if approval_ids:
-            await self.open_operator_handoff_approval_center(approval_ids[0])
-            return
-        completion_ids = self.unreviewed_completion_operators()
-        if completion_ids:
-            await self.open_operator_completion_center(completion_ids[0])
-            return
-        action_ids = self.unreviewed_handoff_action_operators()
-        if action_ids:
-            await self.open_operator_ready_action(action_ids[0])
-            return
-        agent_id = self.next_alert_agent_id()
-        if agent_id is not None:
-            if not await self.open_agent_latest(agent_id):
-                self.notify(
-                    f"Alert target {agent_id} is no longer available.",
-                    severity="warning",
-                )
-                return
-            # End any temporary event flash immediately. open_agent_latest() has
-            # already acknowledged this entity's latest report and rerendering now
-            # advances the banner to the next pending alert, if one exists.
-            self.clear_flash(self.flash_generation)
-            return
-        remaining_workerbee = self.pending_workerbee_controlled_run_operators()
-        if remaining_workerbee:
-            if closed_workerbee:
-                self.notify(
-                    "No other alerts are pending; WorkerBee run review remains openable with F8."
-                )
-                return
-            for operator_agent_id in remaining_workerbee:
-                self.reviewed_workerbee_run_signatures.pop(operator_agent_id, None)
-            await self.open_workerbee_controlled_run_center(remaining_workerbee[0])
-            return
-        remaining_approvals = self.pending_handoff_operators()
-        if remaining_approvals:
-            if closed_approval:
-                self.notify(
-                    "No other Agent or Operator alerts are pending; approval review remains openable with F8.",
-                )
-                return
-            for operator_agent_id in remaining_approvals:
-                self.reviewed_handoff_approval_signatures.pop(operator_agent_id, None)
-            await self.open_operator_handoff_approval_center(remaining_approvals[0])
-            return
-        remaining_completions = self.pending_completion_operators()
-        if remaining_completions:
-            if closed_completion:
-                self.notify(
-                    "No other alerts are pending; completion receipts remain openable with F8.",
-                )
-                return
-            for operator_agent_id in remaining_completions:
-                self.reviewed_completion_receipt_signatures.pop(
-                    operator_agent_id,
-                    None,
-                )
-            await self.open_operator_completion_center(remaining_completions[0])
-            return
-        remaining_actions = self.ready_handoff_action_operators()
-        if remaining_actions:
-            for operator_agent_id in remaining_actions:
-                self.reviewed_handoff_action_signatures.pop(operator_agent_id, None)
-            await self.open_operator_ready_action(remaining_actions[0])
-            return
-        if self.pending_scope_permission_count:
-            self.notify("Scope requests remain openable with F8.")
-            return
-        self.notify("No Agent or Operator alerts are pending.")
+        await self._alert_navigation_controller.action_focus_next_alert()
 
     async def open_agent_latest(self, agent_id: str) -> bool:
         if agent_id not in self.agents:
@@ -14294,8 +14108,9 @@ class AgentPBXTUI(App[None]):
         if smooth_terminal_handoff and self.embedded_terminal_transition_agent_id != agent_id:
             self.begin_embedded_terminal_transition(agent_id)
         if agent_id != previous_agent_id:
+            parked = self.park_embedded_tmux_writer()
             await self.detach_embedded_tmux_terminal(
-                release_lease=True,
+                release_lease=not parked,
                 preserve_transition=smooth_terminal_handoff,
             )
             await self.detach_terminal_editor_surface()
@@ -14823,6 +14638,9 @@ class AgentPBXTUI(App[None]):
         stream = self.query_one_or_none("#tmux-stream", TextArea)
         if status is None or stream is None:
             return
+        if agent_id in self.tmux_view_only_agents:
+            await self.load_managed_tmux_view(agent_id, status, stream)
+            return
         if self.embedded_terminal_v2_enabled:
             if self.visible_idle_terminal and selection_generation is None:
                 selection_generation = self.agent_selection_generation
@@ -15018,6 +14836,40 @@ class AgentPBXTUI(App[None]):
             cache_key=agent_id,
         )
         self.render_agents()
+
+    async def load_managed_tmux_view(self, agent_id: str, status: Static, stream: TextArea) -> None:
+        generation = self.agent_selection_generation
+        mapping = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+        if not self.agent_selection_is_current(agent_id, generation):
+            return
+        if not mapping or mapping.get("state") != "ready":
+            self.update_tmux_status(status, "View · managed pane unavailable", cache_key=agent_id)
+            stream.text = "The retained managed pane needs reconciliation."
+            return
+        pane_id = mapping["pane_id"]
+        try:
+            frame = await asyncio.to_thread(
+                tmux_support.capture_pane_frame, pane_id,
+                tmux_bin=runtime_mapping_tmux_binary(mapping), socket_path=mapping["socket_path"],
+            )
+            ticks = await asyncio.to_thread(runtime_process_start_ticks, mapping["pane_pid"])
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            frame = None
+            ticks = None
+        if not self.agent_selection_is_current(agent_id, generation) or agent_id not in self.tmux_view_only_agents:
+            return
+        writer = mapping.get("writer_client_id") if mapping.get("writer_lease_active") else None
+        owner = f" · writer {writer}" if writer and writer != self.tmux_terminal_client_id else (
+            " · writer parked by this TUI" if writer else ""
+        )
+        self.update_tmux_status(
+            status, f"View · {pane_id}{owner} · /tmux take control", cache_key=agent_id,
+        )
+        if frame and frame.pane_pid == mapping["pane_pid"] and ticks == mapping["process_start_ticks"]:
+            displayed = self.crop_tmux_capture_for_display("\n".join(frame.lines))
+            self.update_tmux_stream(stream, displayed, cache_key=f"{mapping['server_id']}:{pane_id}")
+        else:
+            stream.text = "The exact pane frame is unavailable."
 
     async def ensure_tmux_runtime_mapping(
         self,
@@ -15387,7 +15239,9 @@ class AgentPBXTUI(App[None]):
     ) -> bool:
         return ui_runtime.runtime_mapping_is_on_distinct_server(mapping)
 
-    async def acquire_tmux_writer_lease(self, agent_id: str) -> dict[str, Any] | None:
+    async def acquire_tmux_writer_lease(
+        self, agent_id: str, *, expected_updated_at: float | None = None,
+    ) -> dict[str, Any] | None:
         if self.host_liveness_lost:
             self.tmux_runtime_mapping_error_by_agent.setdefault(
                 agent_id,
@@ -15402,6 +15256,8 @@ class AgentPBXTUI(App[None]):
                 json={
                     "client_id": self.tmux_terminal_client_id,
                     "ttl_seconds": TMUX_WRITER_LEASE_SECONDS,
+                    **({"expected_updated_at": expected_updated_at}
+                       if expected_updated_at is not None else {}),
                 },
                 headers=auth_headers(self.token),
             )
@@ -15423,13 +15279,17 @@ class AgentPBXTUI(App[None]):
         self.tmux_runtime_mapping_error_by_agent.pop(agent_id, None)
         return mapping
 
-    async def release_tmux_writer_lease(self, agent_id: str) -> bool:
+    async def release_tmux_writer_lease(
+        self, agent_id: str, *, expected_updated_at: float | None = None,
+    ) -> bool:
         try:
             response = await self.api_client().post(
                 f"/v2/tmux/runtimes/{quote(agent_id, safe='')}/writer/release",
                 json={
                     "client_id": self.tmux_terminal_client_id,
                     "ttl_seconds": TMUX_WRITER_LEASE_SECONDS,
+                    **({"expected_updated_at": expected_updated_at}
+                       if expected_updated_at is not None else {}),
                 },
                 headers=auth_headers(self.token),
             )
@@ -16128,6 +15988,7 @@ class AgentPBXTUI(App[None]):
             not self.embedded_terminal_v2_enabled
             or self.active_agent_tab != "latest-tab"
             or agent_id != self.selected_agent_id
+            or agent_id in self.tmux_view_only_agents
             or str(mapping.get("state") or "") != "ready"
             or (
                 selection_generation is not None
@@ -16214,6 +16075,7 @@ class AgentPBXTUI(App[None]):
                 await self.release_tmux_writer_lease(agent_id)
             return False
         try:
+            self.parked_tmux_writers.pop(agent_id, None)
             self.embedded_terminal_agent_id = agent_id
             self.embedded_terminal_mapping_identity = identity
             self.embedded_terminal_selection_generation = selection_generation
@@ -16569,6 +16431,80 @@ class AgentPBXTUI(App[None]):
         self.notify("Tmux scrollback active; use arrows, Page Up/Down, or swipe.")
         return True
 
+    def park_embedded_tmux_writer(self) -> bool:
+        if self.visible_idle_terminal:
+            return False
+        agent_id = self.embedded_terminal_agent_id
+        mapping = self.tmux_runtime_mapping_by_agent.get(agent_id or "")
+        if (
+            not agent_id or not mapping or mapping.get("state") != "ready"
+            or not mapping.get("writer_lease_active")
+            or mapping.get("writer_client_id") != self.tmux_terminal_client_id
+            or not isinstance(mapping.get("process_start_ticks"), int)
+            or not isinstance(mapping.get("writer_lease_expires_at"), (int, float))
+        ):
+            return False
+        self.parked_tmux_writers[agent_id] = mapping.copy()
+        return True
+
+    @staticmethod
+    def parked_tmux_pane_identity(mapping: Mapping[str, Any]) -> tuple[Any, ...]:
+        return tuple(mapping.get(key) for key in (
+            "server_id", "socket_path", "session_name", "window_id", "pane_id",
+            "pane_pid", "process_start_ticks", "codex_session_id", "cwd",
+        ))
+
+    async def renew_parked_tmux_writers(self, *, only_agent: str | None = None) -> None:
+        for agent_id, parked in tuple(self.parked_tmux_writers.items()):
+            if self.embedded_terminal_agent_id == agent_id or (only_agent and agent_id != only_agent):
+                continue
+            if time.time() >= parked["writer_lease_expires_at"]:
+                self.parked_tmux_writers.pop(agent_id, None)
+                continue
+            current = await self.fetch_tmux_runtime_mapping(agent_id, force=True)
+            if current is None:
+                continue
+            if (
+                current.get("state") != "ready" or not current.get("writer_lease_active")
+                or current.get("writer_client_id") != self.tmux_terminal_client_id
+                or self.parked_tmux_pane_identity(parked) != self.parked_tmux_pane_identity(current)
+            ):
+                if self.parked_tmux_writers.get(agent_id) is parked:
+                    self.parked_tmux_writers.pop(agent_id, None)
+                continue
+            try:
+                frame = await asyncio.to_thread(
+                    tmux_support.capture_pane_frame, current["pane_id"],
+                    tmux_bin=runtime_mapping_tmux_binary(current),
+                    socket_path=current["socket_path"],
+                )
+                ticks = await asyncio.to_thread(runtime_process_start_ticks, current["pane_pid"])
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                frame = None
+                ticks = await asyncio.to_thread(runtime_process_start_ticks, current["pane_pid"])
+            if (
+                self.shutting_down
+                or self.parked_tmux_writers.get(agent_id) is not parked
+                or self.embedded_terminal_agent_id == agent_id
+                or agent_id in self.tmux_stop_in_progress_agent_ids
+                or ticks != current["process_start_ticks"]
+                or (frame is not None and frame.pane_pid != current["pane_pid"])
+            ):
+                continue
+            revision = current["updated_at"]
+            if frame is not None and codex_composer_is_empty(frame):
+                released = await self.release_tmux_writer_lease(agent_id, expected_updated_at=revision)
+                if released and self.parked_tmux_writers.get(agent_id) is parked:
+                    self.parked_tmux_writers.pop(agent_id, None)
+                continue
+            renewed = await self.acquire_tmux_writer_lease(agent_id, expected_updated_at=revision)
+            if (
+                renewed and self.parked_tmux_writers.get(agent_id) is parked
+                and self.parked_tmux_pane_identity(parked) == self.parked_tmux_pane_identity(renewed)
+                and renewed.get("writer_client_id") == self.tmux_terminal_client_id
+            ):
+                self.parked_tmux_writers[agent_id] = renewed
+
     def schedule_tmux_writer_lease_renewal(self) -> None:
         agent_id = self.embedded_terminal_agent_id
         active_writer = (
@@ -16576,7 +16512,9 @@ class AgentPBXTUI(App[None]):
             and agent_id not in self.tmux_stop_in_progress_agent_ids
             and (not self.visible_idle_terminal or self.embedded_terminal_writer_held)
         )
-        if self.host_liveness_lost or not (active_writer or self.parked_visible_idle_drafts):
+        if self.host_liveness_lost or not (
+            active_writer or self.parked_visible_idle_drafts or self.parked_tmux_writers
+        ):
             return
         self.run_async_worker(
             self.renew_embedded_tmux_writer_lease_if_active,
@@ -16595,6 +16533,7 @@ class AgentPBXTUI(App[None]):
             if fallback is not None and fallback == self.selected_agent_id:
                 await self.load_tmux_capture(fallback)
         elif await self.check_terminal_writer_host_liveness():
+            await self.renew_parked_tmux_writers()
             await self._renew_embedded_tmux_writer_lease_if_active()
 
     async def check_terminal_writer_host_liveness(self) -> bool:
@@ -16642,11 +16581,7 @@ class AgentPBXTUI(App[None]):
 
     async def _renew_embedded_tmux_writer_lease_if_active(self) -> str | None:
         agent_id = self.embedded_terminal_agent_id
-        if (
-            self.host_liveness_lost
-            or not agent_id
-            or agent_id in self.tmux_stop_in_progress_agent_ids
-        ):
+        if self.host_liveness_lost or not agent_id or agent_id in self.tmux_stop_in_progress_agent_ids:
             return None
         if self.visible_idle_terminal and not self.embedded_terminal_writer_held:
             return None
@@ -17529,6 +17464,9 @@ class AgentPBXTUI(App[None]):
         )
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "dm-scope-banner":
+            await self.open_message_scope_review()
+            return
         await route_button_pressed(self, str(event.button.id or ""))
 
     def on_select_changed(self, event: Select.Changed) -> None:
@@ -17716,6 +17654,10 @@ class AgentPBXTUI(App[None]):
                 message_input, message.strip()
             ):
                 return
+            return
+        if agent_id in self.tmux_view_only_agents:
+            if not await self.execute_local_slash_command_from_input(message_input, message.strip()):
+                self.notify("This pane is in View. Use /tmux take control to send input.", severity="warning")
             return
         if is_plan_toggle_message(message):
             toggled = await self.toggle_plan_mode_from_input(agent_id, via_tmux=True)
@@ -20300,6 +20242,7 @@ class AgentPBXTUI(App[None]):
         agent_id: str,
         *,
         model_preset: CodexModelPreset | None = None,
+        without_workerbee: bool = False,
     ) -> bool:
         """Resume a preserved identity on the configured managed runtime server.
 
@@ -20324,7 +20267,18 @@ class AgentPBXTUI(App[None]):
                 "Managed cross-server resume requires a ready dedicated runtime server.",
                 severity="warning",
             )
-        source_mapping = await self.fetch_tmux_runtime_mapping(agent_id)
+        if without_workerbee:
+            source_mapping = await self.fetch_tmux_runtime_mapping_for_stop(agent_id)
+        else:
+            source_mapping = await self.fetch_tmux_runtime_mapping(agent_id)
+        if without_workerbee and (
+            source_mapping is None or source_mapping.get("state") not in {"missing", "foreign"}
+        ):
+            return self.record_runtime_migration_failure(
+                agent_id,
+                "Resume without WorkerBee requires a verified missing or foreign runtime mapping.",
+                severity="warning",
+            )
         if isinstance(source_mapping, dict) and str(source_mapping.get("state") or "") == "ready":
             if str(source_mapping.get("server_id") or "") == identity.server_id:
                 return await self.restart_tmux_codex_session(agent_id)
@@ -20359,6 +20313,19 @@ class AgentPBXTUI(App[None]):
                 agent_id,
                 f"{agent_id}'s working directory is unavailable: {cwd!r}",
             )
+        if without_workerbee and self.operator_role(agent) == OPERATOR_ROLE_FORK:
+            try:
+                fork_identity = self.operator_fork_resume_identity(agent_id, cwd=cwd)
+            except ValueError as exc:
+                return self.record_runtime_migration_failure(agent_id, str(exc))
+            if (
+                fork_identity is None
+                or not self.operator_session_can_resume(agent_id, session_id)
+                or Path(fork_identity["work_root"]).resolve() != Path(cwd).resolve()
+            ):
+                return self.record_runtime_migration_failure(
+                    agent_id, "The retained fork thread or work root could not be verified."
+                )
         if not await self.ensure_codex_resume_session_available(
             agent_id,
             session_id,
@@ -20408,19 +20375,21 @@ class AgentPBXTUI(App[None]):
             )
         mcp_url = agent_pbx_mcp_url(self.server)
         workerbee_profile = self.workerbee_profile_for_agent(agent)
-        try:
-            workerbee_gateway_binding = await self.prepare_workerbee_gateway_launch(
-                agent_id=agent_id,
-                project=str(agent.get("project") or Path(cwd).name),
-                codex_session_id=session_id,
-                profile=workerbee_profile,
-                source_root=cwd if local_launcher is not None else None,
-            )
-        except RuntimeError as exc:
-            return self.record_runtime_migration_failure(
-                agent_id,
-                str(exc),
-            )
+        workerbee_gateway_binding = None
+        if not without_workerbee:
+            try:
+                workerbee_gateway_binding = await self.prepare_workerbee_gateway_launch(
+                    agent_id=agent_id,
+                    project=str(agent.get("project") or Path(cwd).name),
+                    codex_session_id=session_id,
+                    profile=workerbee_profile,
+                    source_root=cwd if local_launcher is not None else None,
+                )
+            except RuntimeError as exc:
+                return self.record_runtime_migration_failure(
+                    agent_id,
+                    str(exc),
+                )
         sandbox: str | None = None
         git_admin_plan: LinkedWorktreeGitAdminPlan | None = None
         if self.agent_type(agent) == OPERATOR_AGENT_TYPE:
@@ -20550,6 +20519,9 @@ class AgentPBXTUI(App[None]):
                 ]
             overrides.append(message_override)
         env.update(message_env)
+        if without_workerbee:
+            overrides = [value for value in overrides if not value.startswith("mcp_servers.workerbee=")]
+            overrides.append(codex_config_override("mcp_servers.workerbee.enabled", False))
         env["PATH"] = codex_launch_path
         env["AGENT_PBX_RESUME_CODEX_SESSION_ID"] = session_id
         command = self.operator_resume_command(
@@ -20744,6 +20716,14 @@ class AgentPBXTUI(App[None]):
             "last_tmux_restart_mode": "managed_cross_server_resume",
             **self.workerbee_gateway_metadata(workerbee_gateway_binding),
         }
+        if without_workerbee:
+            updated_metadata.update({
+                WORKERBEE_GATEWAY_LEASE_METADATA_KEY: None,
+                WORKERBEE_WORKSPACE_BINDING_METADATA_KEY: None,
+                "workerbee_bound_backend": None,
+                "workerbee_backend_generation": None,
+                "workerbee_binding_state": None,
+            })
         if git_admin_plan is not None:
             updated_metadata["linked_git_admin"] = git_admin_plan.public_dict()
         else:
@@ -20805,6 +20785,7 @@ class AgentPBXTUI(App[None]):
         self.notify(
             f"Resumed {agent_id} on managed tmux pane {pane_id} using "
             f"{preset.label if preset else 'its persisted model'}."
+            + (" WorkerBee is disabled for this session." if without_workerbee else "")
         )
         return True
 
@@ -21752,8 +21733,7 @@ class AgentPBXTUI(App[None]):
         await self.refresh_events()
         self.notify(f"Repaired runtime mapping for {agent_id}.")
 
-    @staticmethod
-    def format_lifecycle_inspection(payload: dict[str, Any]) -> str:
+    def format_lifecycle_inspection(self, payload: dict[str, Any]) -> str:
         agent = payload.get("agent") if isinstance(payload.get("agent"), dict) else {}
         codex = payload.get("codex") if isinstance(payload.get("codex"), dict) else {}
         workspace = (
@@ -21761,11 +21741,13 @@ class AgentPBXTUI(App[None]):
         )
         runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
         actions = payload.get("actions") if isinstance(payload.get("actions"), dict) else {}
+        roster_agent = self.agents.get(str(payload.get("entity_id")), {})
+        pbx_mode = self.format_pbx_active({**roster_agent, **agent})
         lines = [
             f"Lifecycle: {payload.get('entity_id') or '-'}",
             f"Kind: {payload.get('entity_kind') or '-'}",
             f"State: {payload.get('lifecycle_state') or '-'}",
-            f"PBX active: {agent.get('pbx_active')}",
+            f"PBX mode: {pbx_mode}",
             f"Starred: {agent.get('starred')} · Archived: {agent.get('archived')}",
             f"Codex session: {codex.get('session_id') or '-'}",
             f"Workspace: {workspace.get('path') or '-'} ({'ready' if workspace.get('available') else 'missing'})",
@@ -32644,6 +32626,10 @@ class AgentPBXTUI(App[None]):
             agent_id,
             note_id or None,
         )
+        note_link = note.get("note_link")
+        if isinstance(note_link, str) and note_link:
+            # The write response proves local custody even while refresh is unavailable.
+            self.notify(f"Note saved locally · {note_link}")
         if self.query_one_or_none("#joplin-notes", DataTable) is not None:
             self.render_joplin_notes(
                 agent_id,
@@ -33217,6 +33203,7 @@ class AgentPBXTUI(App[None]):
         self.theme = self.ui_theme
         self.save_settings()
         self.apply_theme_class()
+        self.render_agents()
 
     def set_joplin_copy_mode(self, mode: str) -> None:
         self.joplin_copy_mode = normalize_joplin_copy_mode(mode)
@@ -33236,6 +33223,7 @@ class AgentPBXTUI(App[None]):
         )
 
     def apply_theme_class(self) -> None:
+        ui_theme_styles.apply_frame_classes(self, self.ui_theme, self.custom_theme_name)
         use_custom_theme = self.ui_theme == self.custom_theme_name
         try:
             screens = list(self.screen_stack)
@@ -33243,6 +33231,7 @@ class AgentPBXTUI(App[None]):
             return
         for screen in screens:
             screen.set_class(use_custom_theme, "custom-theme")
+            screen.set_class(self.ui_theme == COSMEC_CRISP_TUI_THEME, "cosmec-crisp-theme")
 
     def is_compact_layout(self) -> bool:
         return self.is_collapsed_layout()
@@ -33306,6 +33295,7 @@ class AgentPBXTUI(App[None]):
             right.styles.display = "block"
             left.styles.width = "100%"
             right.styles.width = "100%"
+        self.screen.set_class(self.size.width < 88, "narrow-footer")
         self.apply_tiny_events_visibility()
 
     def apply_tiny_events_visibility(self) -> None:
@@ -33313,10 +33303,10 @@ class AgentPBXTUI(App[None]):
         agents = self.query_one_or_none("#agents", DataTable)
         operators_title = self.query_one_or_none("#operators-title", Static)
         operators = self.query_one_or_none("#operators", DataTable)
-        operator_actions = self.query_one_or_none("#operator-actions", Horizontal)
+        operator_actions = self.query_one_or_none("#operator-actions", HorizontalScroll)
         events_title = self.query_one_or_none("#events-title", Static)
         events = self.query_one_or_none("#events", DataTable)
-        agent_actions = self.query_one_or_none("#agent-actions", Horizontal)
+        agent_actions = self.query_one_or_none("#agent-actions", HorizontalScroll)
         widgets = [
             agents_title,
             agents,
@@ -33409,6 +33399,11 @@ class AgentPBXTUI(App[None]):
             focused = None
         focused_id = str(getattr(focused, "id", "") or "")
         if self.compact_view == "home":
+            if not self.is_tiny_layout() and focused is not None and any(
+                parent.id in {"agent-actions", "operator-actions"}
+                for parent in focused.ancestors
+            ):
+                return
             visible_home_focus_ids = {
                 "agents",
                 "operators",
@@ -33495,15 +33490,7 @@ class AgentPBXTUI(App[None]):
             self.apply_layout_class()
 
     def resolve_theme(self, theme_name: str) -> str:
-        if is_custom_theme_selector(theme_name, self.custom_theme_name):
-            return self.custom_theme_name
-        if is_minimal_theme_selector(theme_name):
-            return MINIMAL_TUI_THEME
-        if is_accessible_theme_selector(theme_name):
-            return ACCESSIBLE_TUI_THEME
-        if is_default_theme_selector(theme_name):
-            return DEFAULT_TUI_THEME
-        return DEFAULT_TUI_THEME
+        return ui_theme_styles.resolve_theme_selector(theme_name, custom_name=self.custom_theme_name) or DEFAULT_TUI_THEME
 
     def save_settings(self) -> None:
         self.settings = {
@@ -34133,14 +34120,29 @@ class AgentPBXTUI(App[None]):
         if table is None:
             return
         position = self.data_table_position(table)
+        top_row = int(table.scroll_y)
+        top_id = (
+            str(table.get_row_at(top_row)[0])
+            if top_row and table.is_valid_row_index(top_row)
+            else None
+        )
         table.clear()
-        for event in self.events[-50:]:
+        newest_first = sorted(
+            self.events[-50:], key=lambda event: int(event["event_id"]), reverse=True
+        )
+        for event in newest_first:
             table.add_row(
                 str(event["event_id"]),
                 event["type"],
                 event.get("subject_id") or "",
                 key=str(event["event_id"]),
             )
+        if top_id is not None and top_id in table.rows:
+            offset = table.get_row_index(top_id) - top_row
+            position["scroll_y"] += offset
+            position["scroll_target_y"] += offset
+        elif top_row == 0 and position["row"] == 0:
+            position["row_key"] = ""
         self.restore_data_table_position(table, position)
 
     def render_thread(self, thread: list[dict[str, Any]]) -> None:
@@ -34440,6 +34442,8 @@ class AgentPBXTUI(App[None]):
         payload = event.get("payload")
         if not isinstance(payload, dict):
             return None
+        if payload.get("campaign_event_id") and payload.get("fork_agent_id") == self.selected_agent_id:
+            return self.selected_agent_id
         agent_id = payload.get("operator_agent_id")
         return str(agent_id) if agent_id else None
 

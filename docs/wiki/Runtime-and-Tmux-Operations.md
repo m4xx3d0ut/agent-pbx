@@ -1,7 +1,7 @@
 # Runtime and tmux Operations
 
-> **Applies to:** Agent PBX 2.3.x
-> **Last reviewed:** 2026-10-21
+> **Applies to:** Agent PBX 2.8.x
+> **Last reviewed:** 2026-12-10
 
 ## Runtime server modes
 
@@ -102,6 +102,16 @@ agent-pbx remote ssh-attach \
   --entity operator-0 \
   --read-only
 ```
+
+## Restore a retained session
+
+An authenticated, reachable managed server can report zero panes after startup.
+Select the starred identity and verify its retained Codex thread. The daemon
+assigns its live pane on resume. Use a normal restart for a ready session.
+When a provider is offline and the mapping is verified missing or foreign,
+`/resume without workerbee` opens the retained session on the dedicated server.
+Use [Workstation Services and Recovery](Workstation-Boot-and-Recovery.md) for the
+boot and later rebind sequence.
 
 ## Failure boundaries
 

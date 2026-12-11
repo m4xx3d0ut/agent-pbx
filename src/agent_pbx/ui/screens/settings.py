@@ -7,8 +7,10 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Select, Static
 
+from ..theme_registry import theme_choices
 from ..preferences import (
     ACCESSIBLE_TUI_THEME,
+    COSMEC_CRISP_TUI_THEME,
     DEFAULT_TUI_THEME,
     EMBEDDED_TERMINAL_SCROLL_MODE_CHOICES,
     JOPLIN_COPY_MODE_CHOICES,
@@ -154,12 +156,7 @@ class SettingsScreen(ModalScreen[None]):
                 )
                 yield Static("Theme", id="theme-label")
                 yield Select(
-                    [
-                        ("Cyberpunk", DEFAULT_TUI_THEME),
-                        ("Cyberpunk Accessible", ACCESSIBLE_TUI_THEME),
-                        ("Minimal", MINIMAL_TUI_THEME),
-                        (self.custom_theme_name, self.custom_theme_name),
-                    ],
+                    theme_choices(self.custom_theme_name),
                     value=self.theme_name,
                     allow_blank=False,
                     id="theme-mode",

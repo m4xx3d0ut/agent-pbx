@@ -4375,6 +4375,11 @@
             "title": "Is Conflict",
             "type": "boolean"
           },
+          "note_link": {
+            "readOnly": true,
+            "title": "Note Link",
+            "type": "string"
+          },
           "parent_id": {
             "title": "Parent Id",
             "type": "string"
@@ -4425,7 +4430,8 @@
         "required": [
           "id",
           "parent_id",
-          "title"
+          "title",
+          "note_link"
         ],
         "title": "JoplinNoteResponse",
         "type": "object"
@@ -5738,6 +5744,59 @@
         "title": "OperatorAssignmentCreate",
         "type": "object"
       },
+      "OperatorAssignmentDeliveryRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "owner_relay",
+              "human_ack",
+              "retry"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "operator_agent_id": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Operator Agent Id",
+            "type": "string"
+          },
+          "operator_fork_id": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Operator Fork Id",
+            "type": "string"
+          },
+          "original_command_id": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Original Command Id",
+            "type": "string"
+          },
+          "payload_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Payload Sha256",
+            "type": "string"
+          },
+          "recipient_agent_id": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Recipient Agent Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operator_agent_id",
+          "action",
+          "original_command_id",
+          "recipient_agent_id",
+          "operator_fork_id",
+          "payload_sha256"
+        ],
+        "title": "OperatorAssignmentDeliveryRequest",
+        "type": "object"
+      },
       "OperatorAssignmentReportRequest": {
         "properties": {
           "detail": {
@@ -6358,6 +6417,17 @@
               }
             ],
             "title": "Operator Fork Id"
+          },
+          "outstanding_delivery_retry_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outstanding Delivery Retry Id"
           },
           "prompt": {
             "title": "Prompt",
@@ -13977,6 +14047,18 @@
             "title": "Client Id",
             "type": "string"
           },
+          "expected_updated_at": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Updated At"
+          },
           "ttl_seconds": {
             "default": 30.0,
             "maximum": 300.0,
@@ -15019,7 +15101,7 @@
   },
   "info": {
     "title": "Agent PBX",
-    "version": "2.7.0"
+    "version": "2.8.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -19806,6 +19888,71 @@
           }
         ],
         "summary": "Start Operator Campaign"
+      }
+    },
+    "/v1/operator/campaigns/{campaign_id}/assignments/{assignment_id}/delivery": {
+      "post": {
+        "operationId": "act_on_operator_assignment_delivery_v1_operator_campaigns__campaign_id__assignments__assignment_id__delivery_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "campaign_id",
+            "required": true,
+            "schema": {
+              "title": "Campaign Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "assignment_id",
+            "required": true,
+            "schema": {
+              "title": "Assignment Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperatorAssignmentDeliveryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Act On Operator Assignment Delivery V1 Operator Campaigns  Campaign Id  Assignments  Assignment Id  Delivery Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Act On Operator Assignment Delivery"
       }
     },
     "/v1/operator/campaigns/{campaign_id}/assignments/{assignment_id}/report": {

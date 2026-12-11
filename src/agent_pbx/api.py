@@ -28,7 +28,7 @@ from .auth import (
 )
 from .config import OPERATOR_WORKERBEE_DEFAULT_PROFILE_ENV, ServerConfig
 from .compat import compatibility_posture
-from .codex_cli import inspect_codex_model_catalog, update_codex_cli_package
+from .codex_cli import update_codex_cli_package
 from .codex_config import load_codex_config_view, patch_codex_config
 from .codex.capabilities import CodexCapabilityProbe
 from .codex.event_bridge import CodexAppServerEventBridge
@@ -636,7 +636,6 @@ def create_app(
     register_runtime_routes(
         app,
         inspect_tmux_runtime_mapping_live=inspect_tmux_runtime_mapping_live,
-        inspect_codex_model_catalog=inspect_codex_model_catalog,
         list_runtime_panes=list_runtime_panes,
         load_codex_config_view=load_codex_config_view,
         patch_codex_config=patch_codex_config,

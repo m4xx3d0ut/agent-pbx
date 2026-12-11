@@ -376,11 +376,12 @@
   "widget_owner": "AgentPBXTUI.compose",
   "widgets": [
     "attention:Static",
+    "dm-scope-banner:Button",
     "main:Horizontal",
     "left:Vertical",
     "agents-title:Static",
     "agents:DataTable",
-    "agent-actions:Horizontal",
+    "agent-actions:HorizontalScroll",
     "start-operator:Button",
     "star-agent:Button",
     "toggle-hidden-agents:Button",
@@ -390,7 +391,7 @@
     "purge-agent:Button",
     "operators-title:Static",
     "operators:DataTable",
-    "operator-actions:Horizontal",
+    "operator-actions:HorizontalScroll",
     "operator-start:Button",
     "operator-history:Button",
     "operator-resume:Button",
@@ -619,6 +620,8 @@
     "joplin-conflict-keep:Button",
     "joplin-conflict-copy:Button",
     "joplin-conflict-overwrite:Button",
-    "joplin-hotkeys:Static"
+    "joplin-hotkeys:Static",
+    "main-hotkeys:Footer",
+    "compact-hotkeys:Static"
   ]
 }

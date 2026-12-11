@@ -147,8 +147,8 @@ def test_profiles_and_managed_skills_api(tmp_path: Path, monkeypatch) -> None:
     overlay.write_text("private overlay contents", encoding="utf-8")
     monkeypatch.setenv("AGENT_PBX_PERSONALITY_OVERLAY", str(overlay))
     monkeypatch.setattr(
-        "agent_pbx.api.inspect_codex_model_catalog",
-        lambda: (
+        "agent_pbx.managed_runtime.inspect_codex_model_catalog",
+        lambda _command: (
             model("gpt-6.2-sol", "medium", "high", "xhigh", "max", "ultra"),
             model("gpt-6.2-astra", "high", "xhigh", "max", "ultra"),
             model("gpt-6-luna", "high", "xhigh", "max"),

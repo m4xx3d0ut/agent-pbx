@@ -26,6 +26,8 @@ from .mcp_inventory import (
     MCP_TOOL_MANIFEST_STORE_KEY,
     manifest_sha256,
 )
+from .operator_assignment_delivery import AssignmentDeliveryReceipts
+from .operator_handoff_delivery import HandoffDeliveryAttempts
 from .project_spawn import PROJECT_SPAWN_TERMINAL_STATUSES, normalize_project_slug
 from .persistence import (
     AgentRepository,
@@ -1169,6 +1171,29 @@ class Store:
     def list_tmux_runtime_mappings(self) -> list[dict[str, Any]]:
         return self._runtime.list_mappings()
 
+    def bind_registered_managed_tmux_session(self, agent: dict[str, Any]) -> None:
+        """Bind the first registered thread using its persisted launch identity."""
+        metadata = agent.get("metadata")
+        if not isinstance(metadata, dict) or not agent.get("agent_id"):
+            return
+        agent_id = str(agent["agent_id"])
+        mapping = self.bind_managed_tmux_codex_session(
+            agent_id,
+            codex_session_id=str(metadata.get("codex_session_id") or ""),
+            expected_pane_id=str(metadata.get("tmux_pane_id") or ""),
+            expected_bootstrap_id=str(metadata.get("managed_bootstrap_id") or ""),
+        )
+        if mapping is not None:
+            self.append_event(
+                "managed_runtime_codex_session_bound",
+                {
+                    "agent_id": agent_id,
+                    "pane_id": mapping.get("pane_id"),
+                    "codex_session_id": mapping.get("codex_session_id"),
+                },
+                agent_id,
+            )
+
     def set_tmux_runtime_state(
         self,
         entity_id: str,
@@ -1190,17 +1215,26 @@ class Store:
         *,
         client_id: str,
         ttl_seconds: float,
+        expected_updated_at: float | None = None,
     ) -> dict[str, Any]:
         return self._runtime.acquire_writer_lease(
             entity_id,
             client_id=client_id,
             ttl_seconds=ttl_seconds,
+            expected_updated_at=expected_updated_at,
         )
 
-    def release_tmux_writer_lease(self, entity_id: str, *, client_id: str) -> dict[str, Any]:
+    def release_tmux_writer_lease(
+        self,
+        entity_id: str,
+        *,
+        client_id: str,
+        expected_updated_at: float | None = None,
+    ) -> dict[str, Any]:
         return self._runtime.release_writer_lease(
             entity_id,
             client_id=client_id,
+            expected_updated_at=expected_updated_at,
         )
 
     def delete_tmux_runtime_mapping(self, entity_id: str) -> bool:
@@ -2385,7 +2419,7 @@ class Store:
         with self.connect() as conn:
             if delete_thread:
                 conn.execute("DELETE FROM reports WHERE agent_id = ?", (agent_id,))
-                conn.execute("DELETE FROM commands WHERE agent_id = ?", (agent_id,))
+                HandoffDeliveryAttempts.purge_thread_commands(conn, agent_id)
                 conn.execute("DELETE FROM poll_events WHERE agent_id = ?", (agent_id,))
                 conn.execute("DELETE FROM joplin_logs WHERE agent_id = ?", (agent_id,))
                 conn.execute(
@@ -2717,11 +2751,24 @@ class Store:
         return self.get_agent(agent_id) if changed else None
 
     def create_report(
-        self, agent_id: str, request: ReportCreateRequest
+        self, agent_id: str, request: ReportCreateRequest, *,
+        campaign_completion: tuple[str, str | None] | None = None,
     ) -> dict[str, Any]:
         report_id = str(uuid.uuid4())
         current = now_ts()
         with self.connect() as conn:
+            if campaign_completion is not None:
+                begin_immediate(conn)
+                campaign_id, assignment_id = campaign_completion
+                blockers = self._operator_campaign_completion_blockers(conn, campaign_id, assignment_id=assignment_id)
+                if blockers:
+                    raise ValueError("outstanding durable workflow records: " + ", ".join(
+                        f"{item['kind']}:{item['id']}[{item['state']}]" for item in blockers
+                    ))
+                AssignmentDeliveryReceipts.project_terminal_report(
+                    conn, campaign_id, assignment_id, state=request.status,
+                    summary=request.summary, report_id=report_id, current=current,
+                )
             conn.execute(
                 """
                 UPDATE agents
@@ -3946,7 +3993,7 @@ class Store:
                     fork_track_id = COALESCE(?, fork_track_id),
                     updated_at = ?,
                     completed_at = ?
-                WHERE assignment_id = ?
+                WHERE assignment_id = ? AND completed_at IS NULL
                 """,
                 (
                     state,
@@ -7618,6 +7665,7 @@ class Store:
         acknowledge: bool = False,
         start: bool = False,
         complete: bool = False,
+        expected_updated_at: float | None = None,
     ) -> dict[str, Any] | None:
         handoff = self.get_operator_handoff(handoff_id)
         if handoff is None:
@@ -7676,7 +7724,7 @@ class Store:
                     started_at = ?,
                     completed_at = ?,
                     updated_at = ?
-                WHERE handoff_id = ?
+                WHERE handoff_id = ? AND updated_at = ?
                 """,
                 (
                     normalized_status,
@@ -7695,6 +7743,7 @@ class Store:
                     completed_at,
                     current,
                     handoff_id,
+                    handoff['updated_at'] if expected_updated_at is None else expected_updated_at,
                 ),
             )
             if cursor.rowcount and terminal and completed_at is not None:
@@ -7781,14 +7830,14 @@ class Store:
         cancellation: dict[str, Any],
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically withdraw one source-owned handoff before delivery."""
+        """Atomically withdraw a source-owned handoff with no terminal input."""
 
         current = now_ts()
         with self.connect() as conn:
             begin_immediate(conn)
             row = conn.execute(
                 """
-                SELECT status, metadata_json
+                SELECT status, command_id, metadata_json
                 FROM operator_handoffs
                 WHERE handoff_id = ?
                   AND logical_operator_agent_id = ?
@@ -7797,6 +7846,15 @@ class Store:
             ).fetchone()
             if row is None or str(row["status"] or "") != expected_status:
                 return None
+            pre_paste_receipt = HandoffDeliveryAttempts.withdrawal_receipt(
+                conn, handoff_id, row["command_id"],
+            )
+            if pre_paste_receipt is not None:
+                cancellation = {**cancellation, "pre_paste_command_id": pre_paste_receipt}
+                summary = (
+                    "Canceled after verified pre-paste refusal: "
+                    + str(cancellation["reason"]).replace("_", " ") + "."
+                )
             merged_metadata = json.loads(str(row["metadata_json"] or "{}"))
             if not isinstance(merged_metadata, dict):
                 merged_metadata = {}
@@ -7815,9 +7873,12 @@ class Store:
                   AND logical_operator_agent_id = ?
                   AND status = ?
                   AND status IN ('proposed', 'approved', 'pending_launch')
-                  AND command_id IS NULL
                   AND acknowledged_at IS NULL
                   AND started_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM operator_handoff_delivery_attempts a
+                      WHERE a.handoff_id = operator_handoffs.handoff_id AND a.phase = 'dispatching'
+                  )
                 """,
                 (
                     summary,
@@ -8424,7 +8485,11 @@ class Store:
     ) -> list[dict[str, str]]:
         from .operator_actions import TERMINAL_ACTION_STATES
 
-        blockers: list[dict[str, str]] = []
+        blockers: list[dict[str, str]] = [
+            {"kind": "assignment_delivery_retry", "id": row["request_id"] or str(row["event_id"]),
+             "state": "unresolved"}
+            for row in AssignmentDeliveryReceipts.outstanding_retries(conn, campaign_id, assignment_id)
+        ]
         request_rows = conn.execute(
                 """
                 SELECT request_id, assignment_id, status, validated_at, completed_at

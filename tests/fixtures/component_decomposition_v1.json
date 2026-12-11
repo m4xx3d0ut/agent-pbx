@@ -1,39 +1,39 @@
 {
   "ast_maxima": {
     "src/agent_pbx/api.py": {
-      "ast_nodes": 3948,
-      "bytes": 34380,
+      "ast_nodes": 3944,
+      "bytes": 34286,
       "classes": 1,
       "functions": 13,
       "imports": 70,
-      "lines": 893
+      "lines": 892
     },
     "src/agent_pbx/store.py": {
-      "ast_nodes": 55568,
-      "bytes": 461463,
+      "ast_nodes": 55963,
+      "bytes": 464788,
       "classes": 2,
-      "functions": 378,
-      "imports": 19,
-      "lines": 11824
+      "functions": 379,
+      "imports": 21,
+      "lines": 11889
     },
     "src/agent_pbx/tui.py": {
-      "ast_nodes": 183258,
-      "bytes": 1388601,
+      "ast_nodes": 184179,
+      "bytes": 1392714,
       "classes": 20,
-      "functions": 1241,
-      "imports": 76,
-      "lines": 34505
+      "functions": 1242,
+      "imports": 77,
+      "lines": 34509
     }
   },
   "baseline_commit": "56f46179863fed13f339ab3e55481a895b994921",
   "extracted_module_maxima": {
     "src/agent_pbx/api_routes/operator.py": {
-      "ast_nodes": 7740,
-      "bytes": 68427,
+      "ast_nodes": 7833,
+      "bytes": 69400,
       "classes": 0,
-      "functions": 85,
-      "imports": 9,
-      "lines": 1887
+      "functions": 86,
+      "imports": 10,
+      "lines": 1911
     },
     "src/agent_pbx/api_routes/workerbee.py": {
       "ast_nodes": 6235,
@@ -45,11 +45,11 @@
     },
     "src/agent_pbx/persistence/schema.py": {
       "ast_nodes": 733,
-      "bytes": 73493,
+      "bytes": 74140,
       "classes": 1,
       "functions": 8,
       "imports": 3,
-      "lines": 1678
+      "lines": 1692
     },
     "src/agent_pbx/ui/button_router.py": {
       "ast_nodes": 2877,
@@ -60,12 +60,12 @@
       "lines": 563
     },
     "src/agent_pbx/ui/command_catalog.py": {
-      "ast_nodes": 3522,
-      "bytes": 36667,
+      "ast_nodes": 3602,
+      "bytes": 37185,
       "classes": 3,
       "functions": 6,
-      "imports": 7,
-      "lines": 740
+      "imports": 8,
+      "lines": 748
     },
     "src/agent_pbx/ui/controllers/github.py": {
       "ast_nodes": 6966,
@@ -84,20 +84,20 @@
       "lines": 1305
     },
     "src/agent_pbx/ui/controllers/operator_handoffs.py": {
-      "ast_nodes": 9308,
-      "bytes": 69127,
+      "ast_nodes": 9431,
+      "bytes": 69900,
       "classes": 1,
       "functions": 50,
       "imports": 12,
-      "lines": 1742
+      "lines": 1748
     },
     "src/agent_pbx/ui/controllers/workerbee.py": {
-      "ast_nodes": 4929,
-      "bytes": 38537,
+      "ast_nodes": 4913,
+      "bytes": 38374,
       "classes": 1,
       "functions": 28,
       "imports": 10,
-      "lines": 972
+      "lines": 969
     },
     "src/agent_pbx/workerbee_application.py": {
       "ast_nodes": 1853,
@@ -204,6 +204,7 @@
       "consume_operator_delegation_lease",
       "create_operator_broker_request",
       "create_operator_campaign_successor",
+      "create_report",
       "create_workerbee_controlled_run_request",
       "decide_workerbee_controlled_run_request",
       "enqueue_joplin_sync",
@@ -572,6 +573,12 @@
       {
         "async": false,
         "decorators": [],
+        "name": "bind_registered_managed_tmux_session",
+        "signature": "self, agent: dict[str, Any]"
+      },
+      {
+        "async": false,
+        "decorators": [],
         "name": "set_tmux_runtime_state",
         "signature": "self, entity_id: str, *, state: str, metadata: dict[str, Any] | None=None, clear_writer_lease: bool=False"
       },
@@ -579,13 +586,13 @@
         "async": false,
         "decorators": [],
         "name": "acquire_tmux_writer_lease",
-        "signature": "self, entity_id: str, *, client_id: str, ttl_seconds: float"
+        "signature": "self, entity_id: str, *, client_id: str, ttl_seconds: float, expected_updated_at: float | None=None"
       },
       {
         "async": false,
         "decorators": [],
         "name": "release_tmux_writer_lease",
-        "signature": "self, entity_id: str, *, client_id: str"
+        "signature": "self, entity_id: str, *, client_id: str, expected_updated_at: float | None=None"
       },
       {
         "async": false,
@@ -837,7 +844,7 @@
         "async": false,
         "decorators": [],
         "name": "create_report",
-        "signature": "self, agent_id: str, request: ReportCreateRequest"
+        "signature": "self, agent_id: str, request: ReportCreateRequest, *, campaign_completion: tuple[str, str | None] | None=None"
       },
       {
         "async": false,
@@ -1667,7 +1674,7 @@
         "async": false,
         "decorators": [],
         "name": "update_operator_handoff",
-        "signature": "self, handoff_id: str, *, status: str | None=None, target_operator_fork_id: str | None=None, command_id: str | None=None, tmux_pane_id: str | None=None, delivery_status: str | None=None, delivery_evidence: dict[str, Any] | None=None, artifact_bundle: list[Any] | None=None, required_artifacts: list[Any] | None=None, error: str | None=None, summary: str | None=None, metadata: dict[str, Any] | None=None, acknowledge: bool=False, start: bool=False, complete: bool=False"
+        "signature": "self, handoff_id: str, *, status: str | None=None, target_operator_fork_id: str | None=None, command_id: str | None=None, tmux_pane_id: str | None=None, delivery_status: str | None=None, delivery_evidence: dict[str, Any] | None=None, artifact_bundle: list[Any] | None=None, required_artifacts: list[Any] | None=None, error: str | None=None, summary: str | None=None, metadata: dict[str, Any] | None=None, acknowledge: bool=False, start: bool=False, complete: bool=False, expected_updated_at: float | None=None"
       },
       {
         "async": false,
@@ -2706,7 +2713,7 @@
         "signature": "command: dict[str, Any]"
       }
     ],
-    "object_count": 150,
+    "object_count": 151,
     "object_names": [
       "index:idx_agent_prune_batches_created",
       "index:idx_commands_agent_created",
@@ -2822,6 +2829,7 @@
       "table:operator_fork_edges",
       "table:operator_forks",
       "table:operator_handoff_completion_deliveries",
+      "table:operator_handoff_delivery_attempts",
       "table:operator_handoffs",
       "table:operator_kb_chunks",
       "table:operator_kb_entries",
@@ -2859,7 +2867,7 @@
       "table:workerbee_workspace_policies",
       "table:workerbee_workspace_transitions"
     ],
-    "schema_sha256": "70602a39fc805c8d04d84ab74816aaee5f0bb132f6641b3d8a9b78e8750e8839",
+    "schema_sha256": "2f9cb8001c3f2189a8a6d6f79bbee5d52e7360634f04ef14e85340a8ba354cea",
     "schema_version": 46
   }
 }

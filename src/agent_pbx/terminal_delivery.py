@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import hashlib
 import json
@@ -116,6 +116,8 @@ class IdleTargetDeliveryRequest:
     source: str
     payload: Mapping[str, Any]
     expected_codex_session_id: str | None = None
+    expected_target_sha256: str | None = None
+    before_send: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +178,7 @@ class IdleTargetDeliveryResult:
     writer_client_id: str | None
     readiness_provenance: Mapping[str, Any] | None = None
     tmux_progress: Mapping[str, Any] | None = None
+    input_phase: str | None = None
 
     def public_dict(self) -> dict[str, Any]:
         result = {
@@ -194,6 +197,8 @@ class IdleTargetDeliveryResult:
         }
         if self.tmux_progress:
             result["tmux_progress"] = dict(self.tmux_progress)
+        if self.input_phase:
+            result["input_phase"] = self.input_phase
         return result
 
 
@@ -217,6 +222,15 @@ class _ClassifiedDeliveryError(RuntimeError):
         self.reason = reason
         self.readiness_provenance = dict(readiness_provenance or {})
         super().__init__(reason)
+
+
+def _has_codex_divider_footer(lines: list[str]) -> bool:
+    return bool(
+        len(lines) == 3
+        and re.fullmatch("─+", lines[0])
+        and CODEX_FOOTER_RE.match(lines[1])
+        and lines[2].casefold().startswith(("← for agents", "? for shortcuts"))
+    )
 
 
 def classify_codex_terminal_capture(captured: str) -> TerminalReadiness:
@@ -260,6 +274,8 @@ def classify_codex_terminal_capture(captured: str) -> TerminalReadiness:
         if not known_body:
             continue
         footer = bottom_band[index + 1 :]
+        if _has_codex_divider_footer(footer):
+            footer = footer[1:]
         footer_is_composer_status = all(
             " · " in item
             or item.casefold().startswith(("← for agents", "? for shortcuts"))
@@ -309,6 +325,15 @@ def codex_composer_is_empty(frame: tmux_support.TmuxPaneFrame) -> bool:
         tail.pop()
     if not tail:
         return True
+    # A literal rule in a multiline draft does not have Codex's rendered
+    # separator style. Keep the new form as strict as the styled prompt hint.
+    if _has_codex_divider_footer(tail):
+        return bool(
+            re.match(
+                r"^\s*\x1b\[38;2;128;128;128m─",
+                frame.lines[frame.cursor_y + 1],
+            )
+        )
     # A multiline draft may itself contain footer-looking text. Accept only
     # the consecutive status rows directly after the composer's blank separator.
     if tail[0] or not 2 <= len(tail) <= 3:
@@ -470,6 +495,15 @@ class IdleTargetDeliveryService:
         progress: dict[str, Any] = {}
         try:
             identity = self.resolve_managed_identity(agent)
+            if (
+                request.expected_target_sha256 is not None
+                and identity.digest() != request.expected_target_sha256
+            ):
+                raise _ClassifiedDeliveryError(
+                    IdleTargetDeliveryOutcome.STALE_MAPPING,
+                    "handoff_retry_target_changed",
+                    "managed runtime no longer matches the prior handoff target",
+                )
             if request.expected_codex_session_id and (
                 identity.codex_session_id != request.expected_codex_session_id
             ):
@@ -535,6 +569,12 @@ class IdleTargetDeliveryService:
             tmux_bin = runtime_mapping_tmux_binary(
                 self.store.get_tmux_runtime_mapping(refreshed.entity_id) or {}
             )
+            if request.before_send is not None and not request.before_send():
+                raise _ClassifiedDeliveryError(
+                    IdleTargetDeliveryOutcome.BLOCKED,
+                    "handoff_approval_no_longer_current",
+                    "handoff approval is expired or no longer current",
+                )
 
             def record_stage(stage: str) -> None:
                 if stage in {"paste_started", "submit_started"}:
@@ -549,6 +589,12 @@ class IdleTargetDeliveryService:
                     ):
                         raise tmux_support.TmuxDeliveryError(stage, "writer_or_runtime_changed")
                     self.validate_managed_pane_identity(refreshed)
+                if (
+                    stage == "paste_started"
+                    and request.before_send is not None
+                    and not request.before_send()
+                ):
+                    raise tmux_support.TmuxDeliveryError(stage, "handoff_approval_no_longer_current")
                 progress.update(
                     stage=stage,
                     paste_may_remain=True,
@@ -635,6 +681,13 @@ class IdleTargetDeliveryService:
                 writer_client_id=writer_client_id,
                 readiness_provenance=readiness_provenance,
             )
+        if request.before_send is not None:
+            if result.outcome == IdleTargetDeliveryOutcome.DELIVERED:
+                result = replace(result, input_phase="submitted")
+            elif result.outcome == IdleTargetDeliveryOutcome.AMBIGUOUS or send_attempted:
+                result = replace(result, input_phase="unknown")
+            else:
+                result = replace(result, input_phase="pre_paste")
         terminal_status = (
             "sent"
             if result.outcome == IdleTargetDeliveryOutcome.DELIVERED
@@ -662,6 +715,7 @@ class IdleTargetDeliveryService:
             writer_client_id=result.writer_client_id,
             readiness_provenance=result.readiness_provenance,
             tmux_progress=progress,
+            input_phase=result.input_phase,
         )
         self._append_audit(final_result)
         return final_result
@@ -1146,6 +1200,7 @@ class IdleTargetDeliveryService:
                     else None
                 ),
                 tmux_progress=raw.get("tmux_progress"),
+                input_phase=raw.get("input_phase"),
             )
         if str(command.get("status") or "") == "queued":
             return IdleTargetDeliveryResult(
