@@ -6882,8 +6882,7 @@ class AgentPBXTUI(App[None]):
                         text = self.format_codex_posture(self.codex_posture) if is_local_server_url(self.server) else (
                             "Codex: diagnostics available on the local console"
                         )
-                        self.codex_posture_panel = Static(text, id="codex-posture")
-                        yield self.codex_posture_panel
+                        yield Static(text, id="codex-posture")
                         yield Static("? UNKNOWN │ WB ?", id="codex-runtime-status")
                         yield Static("", id="codex-runtime-topology")
                         yield NavigationTextArea(id="detail", read_only=True)
@@ -7253,6 +7252,7 @@ class AgentPBXTUI(App[None]):
         yield Static("F8 Alerts · F10 Project · Ctrl+P Commands", id="compact-hotkeys")
 
     async def on_mount(self) -> None:
+        self.codex_posture_panel = self.query_one("#codex-posture", Static)
         if is_local_server_url(self.server):
             self.run_worker(
                 self.refresh_codex_posture(),

@@ -386,6 +386,7 @@
     "agents:DataTable",
     "agent-actions:HorizontalScroll",
     "start-operator:Button",
+    "show-plugin-agents:Button",
     "star-agent:Button",
     "toggle-hidden-agents:Button",
     "unhide-agent:Button",

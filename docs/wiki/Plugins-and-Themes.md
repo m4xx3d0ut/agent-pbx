@@ -1,6 +1,7 @@
 # Plugins and themes
 
 > **Applies to:** Agent PBX 2.9.x
+> **Last reviewed:** 2026-12-16
 
 ## Enable the local plugin host
 
