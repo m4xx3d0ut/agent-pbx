@@ -32470,6 +32470,46 @@ def codex_config_tui_payload() -> dict[str, object]:
     }
 
 
+async def test_tui_codex_posture_updates_behind_a_modal(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event
+    from textual.screen import ModalScreen
+
+    release_doctor = Event()
+    baseline = CodexCliPosture("0.174.0", "", "", "", "", 13, None, (), doctor_status="checking")
+    completed = CodexCliPosture("0.174.0", "", "0.174.0", "", "", 13, None, (), doctor_status="ready")
+
+    def inspect(*, on_initial):
+        on_initial(baseline)
+        assert release_doctor.wait(10)
+        return completed
+
+    monkeypatch.setattr("agent_pbx.tui.inspect_codex_posture", inspect)
+    client = httpx.AsyncClient(
+        base_url="http://127.0.0.1:8765",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=[] if request.url.path in {"/v1/agents", "/v1/events"} else {}),
+        ),
+    )
+    app = AgentPBXTUI(server="http://127.0.0.1:8765")
+    app.api_client = lambda: client  # type: ignore[assignment,method-assign]
+    async with client, app.run_test() as pilot:
+        panel = app.query_one("#codex-posture", Static)
+        for _ in range(20):
+            if app.codex_posture == baseline:
+                break
+            await pilot.pause(0.05)
+        assert "catalog 13 | doctor checking" in str(panel.render())
+        await app.push_screen(ModalScreen())
+        release_doctor.set()
+        for _ in range(20):
+            if app.codex_posture == completed:
+                break
+            await pilot.pause(0.05)
+        await app.pop_screen()
+        assert "latest 0.174.0" in str(panel.render())
+        assert "checking" not in str(panel.render())
+
+
 async def test_tui_loads_and_renders_codex_config(monkeypatch: pytest.MonkeyPatch) -> None:
     class Response:
         def __init__(self, payload: object) -> None:
@@ -32495,7 +32535,7 @@ async def test_tui_loads_and_renders_codex_config(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(
         "agent_pbx.tui.inspect_codex_posture",
-        lambda: CodexCliPosture("", "", "", "", "", 0, None, ()),
+        lambda **_: CodexCliPosture("", "", "", "", "", 0, None, ()),
     )
     app = AgentPBXTUI(server="http://127.0.0.1:8765", token="test")
     app.api_client = lambda: Client()  # type: ignore[assignment,method-assign]
@@ -32552,7 +32592,7 @@ async def test_tui_codex_config_save_wire_and_secret_patch(
 
     monkeypatch.setattr(
         "agent_pbx.tui.inspect_codex_posture",
-        lambda: CodexCliPosture("", "", "", "", "", 0, None, ()),
+        lambda **_: CodexCliPosture("", "", "", "", "", 0, None, ()),
     )
     app = AgentPBXTUI(server="http://127.0.0.1:8765", token="test")
     app.api_client = lambda: Client()  # type: ignore[assignment,method-assign]

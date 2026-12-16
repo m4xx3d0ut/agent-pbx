@@ -30,6 +30,9 @@ Operations**, or **Agentic StackOps**.
   reviews, alerts, approvals, and lifecycle operations.
 - **Project systems:** connect GitHub, Joplin, the project editor, managed skill
   packs, and optional WorkerBee runtime truth.
+- **Plugins and themes:** review Git catalog packages and palettes, configure
+  managed Agent seats, and control their retained lifecycle from the TUI.
+  See [Plugins and themes](docs/wiki/Plugins-and-Themes.md).
 - **Multiple control surfaces:** use the local TUI, SSH-native attachment,
   scoped remote clients, HTTP/WSS, and MCP against the same durable state.
 

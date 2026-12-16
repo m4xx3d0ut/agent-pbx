@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import re
@@ -73,6 +74,7 @@ class CodexCliPosture:
     warnings: tuple[str, ...]
     install_method: str = ""
     npm_managed: bool | None = None
+    doctor_status: str = ""
 
 
 def codex_model_config_overrides(
@@ -299,10 +301,10 @@ def inspect_codex_posture(
     *,
     timeout: float = 10.0,
     env: dict[str, str] | None = None,
+    on_initial: Callable[[CodexCliPosture], None] | None = None,
 ) -> CodexCliPosture:
     argv = _codex_command_argv(codex_command)
     shell_version = ""
-    doctor_fields: dict[str, str] = {}
     try:
         version_result = subprocess.run(
             [*argv, "--version"],
@@ -314,6 +316,10 @@ def inspect_codex_posture(
             shell_version = parse_codex_version(version_result.stdout)
     except Exception:
         shell_version = ""
+    catalog = inspect_codex_model_catalog(codex_command, timeout=timeout)
+    if on_initial is not None:
+        on_initial(_build_codex_posture(shell_version, catalog, env, {}, "checking"))
+    doctor_fields: dict[str, str] = {}
     try:
         doctor_result = subprocess.run(
             [*argv, "doctor"],
@@ -325,7 +331,16 @@ def inspect_codex_posture(
             doctor_fields = parse_codex_doctor_posture(doctor_result.stdout)
     except Exception:
         doctor_fields = {}
-    catalog = inspect_codex_model_catalog(codex_command, timeout=timeout)
+    return _build_codex_posture(shell_version, catalog, env, doctor_fields, "ready" if doctor_fields else "unavailable")
+
+
+def _build_codex_posture(
+    shell_version: str,
+    catalog: tuple[CodexModelOption, ...],
+    env: dict[str, str] | None,
+    doctor_fields: dict[str, str],
+    doctor_status: str,
+) -> CodexCliPosture:
     model, model_source = configured_codex_model(
         env=env,
         doctor_fields=doctor_fields,
@@ -353,6 +368,7 @@ def inspect_codex_posture(
         warnings=tuple(warnings),
         install_method=doctor_fields.get("install_method", ""),
         npm_managed=_bool_field(doctor_fields.get("npm_managed")),
+        doctor_status=doctor_status,
     )
 
 

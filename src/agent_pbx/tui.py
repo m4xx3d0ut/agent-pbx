@@ -4694,6 +4694,8 @@ class AgentPBXTUI(App[None]):
             CodexTranscriptBoundary,
         ] = {}
         self.codex_posture: CodexCliPosture | None = None
+        self.codex_posture_panel: Static | None = None
+        self.codex_posture_refresh = 0
         self.codex_runtime_by_agent: dict[str, dict[str, Any]] = {}
         self.model_elevation_by_agent: dict[str, dict[str, Any]] = {}
         self.model_elevation_modal_agent_ids: set[str] = set()
@@ -5038,11 +5040,29 @@ class AgentPBXTUI(App[None]):
         return self.http_client
 
     async def refresh_codex_posture(self) -> None:
-        posture = await asyncio.to_thread(inspect_codex_posture)
-        self.codex_posture = posture
-        panel = self.query_one_or_none("#codex-posture", Static)
-        if panel is not None:
-            panel.update(self.format_codex_posture(posture))
+        self.codex_posture_refresh += 1
+        refresh = self.codex_posture_refresh
+        loop = asyncio.get_running_loop()
+
+        def display(posture: CodexCliPosture) -> None:
+            if refresh != self.codex_posture_refresh:
+                return
+            self.codex_posture = posture
+            if self.codex_posture_panel is not None:
+                self.codex_posture_panel.update(self.format_codex_posture(posture))
+
+        try:
+            posture = await asyncio.to_thread(
+                inspect_codex_posture,
+                on_initial=lambda initial: loop.call_soon_threadsafe(display, initial),
+            )
+        except Exception:
+            if refresh == self.codex_posture_refresh and self.codex_posture_panel is not None:
+                self.codex_posture_panel.update("Codex: diagnostics unavailable")
+            return
+        display(posture)
+        if refresh != self.codex_posture_refresh:
+            return
         for warning in posture.warnings:
             self.notify(warning, severity="warning")
 
@@ -6706,6 +6726,8 @@ class AgentPBXTUI(App[None]):
             parts.append(f"model {posture.configured_model}{marker}{source}")
         if posture.model_catalog_count:
             parts.append(f"catalog {posture.model_catalog_count}")
+        if posture.doctor_status in {"checking", "unavailable"}:
+            parts.append(f"doctor {posture.doctor_status}")
         text = "Codex: " + " | ".join(parts)
         if posture.warnings:
             text += "\n" + "\n".join(f"Warning: {warning}" for warning in posture.warnings)
@@ -6857,7 +6879,11 @@ class AgentPBXTUI(App[None]):
                 yield Static("Agent: -", id="agent-title")
                 with TabbedContent(initial="latest-tab", id="agent-tabs"):
                     with TabPane("Latest", id="latest-tab"):
-                        yield Static("Codex: checking...", id="codex-posture")
+                        text = self.format_codex_posture(self.codex_posture) if is_local_server_url(self.server) else (
+                            "Codex: diagnostics available on the local console"
+                        )
+                        self.codex_posture_panel = Static(text, id="codex-posture")
+                        yield self.codex_posture_panel
                         yield Static("? UNKNOWN │ WB ?", id="codex-runtime-status")
                         yield Static("", id="codex-runtime-topology")
                         yield NavigationTextArea(id="detail", read_only=True)
@@ -7227,6 +7253,14 @@ class AgentPBXTUI(App[None]):
         yield Static("F8 Alerts · F10 Project · Ctrl+P Commands", id="compact-hotkeys")
 
     async def on_mount(self) -> None:
+        if is_local_server_url(self.server):
+            self.run_worker(
+                self.refresh_codex_posture(),
+                name="codex-posture",
+                group="codex-posture",
+                exclusive=True,
+                exit_on_error=False,
+            )
         if self.capture_panel_enabled:
             self.set_interval(4, self.refresh_capture_banner)
         if self.plugin_panel_enabled:
@@ -7303,14 +7337,6 @@ class AgentPBXTUI(App[None]):
         if self.scope_permissions_available() and self.remote_client_role != "observer":
             self.set_interval(5, self.schedule_scope_attention_refresh)
             self.schedule_scope_attention_refresh()
-        if is_local_server_url(self.server):
-            self.run_worker(
-                self.refresh_codex_posture(),
-                name="codex-posture",
-                group="codex-posture",
-                exclusive=True,
-                exit_on_error=False,
-            )
         self.notify_custom_slash_command_errors()
         self.restart_refresh_timers()
         self.tmux_writer_lease_timer = self.set_interval(

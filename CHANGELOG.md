@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2.9.0 - 2026-12-16
+
+- Added opt-in managed plugin seats, namespaced commands, help, scheduling and coordination views.
+- Added reviewed Git catalogs for plugin packages and theme palettes with origin and version provenance.
+- Added one bounded reply per delivered message for approved DM scopes.
+- Displayed local Codex CLI and model catalogue independently of supplementary diagnostics.
+
+
 ## v2.8.0 - 2026-12-10
 
 ### Delivery and runtime
