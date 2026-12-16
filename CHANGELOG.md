@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v2.9.1 - 2026-12-16
+
+- Fix the host-permission release test to use a `pwd` path available on both
+  Linux and macOS. This release carries the 2.9.0 runtime behavior.
+
 ## v2.9.0 - 2026-12-16
 
 - Added opt-in managed plugin seats, namespaced commands, help, scheduling and coordination views.

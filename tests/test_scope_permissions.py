@@ -242,7 +242,7 @@ def test_host_operation_requester_restriction_and_seat_revision(fixture, tmp_pat
         agent_id=seat.agent_id, project="coordinator",
         metadata={"cwd": str(tmp_path), "codex_session_id": seat.session_id},
     ))
-    executable = Path("/usr/bin/pwd").resolve()
+    executable = Path("/bin/pwd").resolve(strict=True)
     operation = HostOperation((tmp_path,), (executable,), frozenset({seat.agent_id}))
     scopes = ScopePermissions(
         store, tmp_path / "seat-scopes.sqlite", frozenset({seat.agent_id, CALLER.agent_id}),
