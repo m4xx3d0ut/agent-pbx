@@ -5203,8 +5203,9 @@ async def test_tui_managed_resume_retries_lease_on_exact_dedicated_server(
     assert 'model="gpt-5.6-terra"' in command
     assert 'model_reasoning_effort="max"' in command
     if without_workerbee:
-        assert "mcp_servers.workerbee.enabled=false" in command
-        assert "mcp_servers.workerbee=" not in command
+        assert [arg for arg in argv if arg.startswith("mcp_servers.workerbee=")] == [
+            'mcp_servers.workerbee={enabled = false, url = "http://127.0.0.1:1"}',
+        ]
         assert "workerbee_v1_manifest_deploy_local" not in command
         assert launch_env["AGENT_PBX_WORKERBEE_BACKEND"] == ""
     else:
