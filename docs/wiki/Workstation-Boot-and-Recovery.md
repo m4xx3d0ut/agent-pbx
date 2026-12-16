@@ -62,6 +62,7 @@ Type=exec
 Environment=AGENT_PBX_TMUX_BIN=/usr/bin/tmux
 Environment=AGENT_PBX_TMUX_RUNTIME_SOCKET=%t/agent-pbx/runtime-tmux.sock
 Environment=AGENT_PBX_TUI_TMUX_RUNTIME_SERVER_MODE=dedicated
+Environment=AGENT_PBX_MANAGED_TMUX_ADOPT=1
 ExecStartPre=/bin/sh -c 'for n in 1 2 3 4 5 6 7 8 9 10; do /usr/bin/tmux -S %t/agent-pbx/runtime-tmux.sock display-message -p "#{pid}" >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
 ExecStart=%h/.local/agent-pbx/bin/agent-pbx mcp serve --host 127.0.0.1 --port 8765 --state-root %h/.local/state/agent-pbx
 Restart=on-failure
@@ -119,6 +120,7 @@ set -eu
 export AGENT_PBX_TMUX_BIN=/opt/homebrew/bin/tmux
 export AGENT_PBX_TMUX_RUNTIME_SOCKET="$HOME/.apbx/run/tmux.sock"
 export AGENT_PBX_TUI_TMUX_RUNTIME_SERVER_MODE=dedicated
+export AGENT_PBX_MANAGED_TMUX_ADOPT=1
 # Set AGENT_PBX_CODEX_BIN to the installed Codex executable when needed.
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
     if "$AGENT_PBX_TMUX_BIN" -S "$AGENT_PBX_TMUX_RUNTIME_SOCKET" display-message -p '#{pid}' >/dev/null 2>&1; then
@@ -160,8 +162,10 @@ runtime before selecting it for service startup.
 
 Run the matching installed binary and check that the daemon and TUI versions
 agree. Read `/healthz` on the configured origin for the daemon version and
-check `/v1/auth/check` with the same private bearer the TUI uses. Run
-`list-sessions` against the explicit managed socket as shown above. A successful
+check `/v1/auth/check` with the same private bearer the TUI uses. With managed
+tmux adoption enabled, confirm `managed_tmux_startup.state` is `ready` in that
+health response. Compare the server and socket identity across a daemon-only
+restart. Run `list-sessions` against the explicit managed socket as shown above. A successful
 empty list is a ready server. Run `agent-pbx doctor` with the same state root
 and port to check the managed tmux executable. A missing credential, version
 mismatch, or wrong socket must be resolved before touching any retained

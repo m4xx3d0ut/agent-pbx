@@ -185,6 +185,7 @@ class ServerConfig:
     remote_terminal_snapshots_enabled: bool = False
     legacy_polling_enabled: bool = True
     agent_plugins_enabled: bool = False
+    managed_tmux_adopt_socket: Path | None = None
     debug: bool = False
     debug_smoke: bool = False
     debug_smoke_duration_seconds: float = 300.0

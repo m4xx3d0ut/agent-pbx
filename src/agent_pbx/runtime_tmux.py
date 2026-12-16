@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import stat
 import subprocess
+import time
 from typing import Any, Mapping
 
 from .tmux_binary import configured_tmux_binary
@@ -405,6 +406,60 @@ def runtime_server_id(path: Path, *, uid: int | None = None) -> str:
     owner = os.getuid() if uid is None else int(uid)
     canonical = str(path.resolve(strict=False))
     return hashlib.sha256(f"{owner}:{canonical}".encode()).hexdigest()[:24]
+
+
+def adopt_managed_runtime_server(path: Path, *, wait_seconds: float = 5.0) -> dict[str, str]:
+    """Check the existing, separately supervised server without starting tmux."""
+    if not path.is_absolute() or path.resolve(strict=False) != path:
+        raise RuntimeError("managed tmux startup refused: socket_path_invalid")
+    uid = os.getuid()
+    binary = configured_tmux_binary()
+    deadline = time.monotonic() + wait_seconds
+    observed: tuple[int, int, int, int] | None = None
+
+    def custody() -> tuple[int, int, int, int]:
+        parent, endpoint = path.parent.lstat(), path.lstat()
+        if (
+            not stat.S_ISDIR(parent.st_mode) or parent.st_uid != uid or parent.st_mode & 0o077
+            or not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != uid
+        ):
+            raise RuntimeError("managed tmux startup refused: socket_custody")
+        return parent.st_dev, parent.st_ino, endpoint.st_dev, endpoint.st_ino
+
+    while True:
+        try:
+            current = custody()
+        except FileNotFoundError:
+            if observed is not None:
+                raise RuntimeError("managed tmux startup refused: socket_drift") from None
+            failure = "socket_missing"
+        else:
+            if observed is not None and observed != current:
+                raise RuntimeError("managed tmux startup refused: socket_drift")
+            observed = current
+            try:
+                probe = subprocess.run(
+                    [binary, "-S", str(path), "list-sessions", "-F", "#{session_id}"],
+                    capture_output=True, timeout=1,
+                )
+            except FileNotFoundError:
+                raise RuntimeError("managed tmux startup refused: tmux_not_found") from None
+            except (OSError, subprocess.TimeoutExpired):
+                probe = None
+            if probe is not None and probe.returncode == 0:
+                try:
+                    identical = custody() == observed
+                except FileNotFoundError:
+                    identical = False
+                if not identical:
+                    raise RuntimeError("managed tmux startup refused: socket_drift")
+                return {"state": "ready", "server_id": runtime_server_id(path),
+                        "socket_identity": f"{current[2]}:{current[3]}"}
+            failure = "server_unresponsive"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"managed tmux startup refused: {failure}")
+        time.sleep(min(remaining, 0.05))
 
 
 def resolve_runtime_tmux_server(

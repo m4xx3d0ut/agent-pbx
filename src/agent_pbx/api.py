@@ -144,6 +144,7 @@ from .runtime_tmux import (
     list_runtime_panes,
     RuntimeServerMode,
     TmuxServerIdentity,
+    adopt_managed_runtime_server,
     assess_runtime_mapping,
     normalize_runtime_server_mode,
     process_start_ticks,
@@ -488,6 +489,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         async with AsyncExitStack() as stack:
+            if resolved_config.managed_tmux_adopt_socket is not None:
+                app.state.managed_tmux_startup = await asyncio.to_thread(
+                    adopt_managed_runtime_server, resolved_config.managed_tmux_adopt_socket,
+                )
             if capture is not None:
                 async def close_capture():
                     await asyncio.to_thread(capture.close)
@@ -704,6 +709,8 @@ def create_app(
                 polling=resolved_config.legacy_polling_enabled
             ).public_dict(),
             "codex_event_bridge": app.state.codex_event_bridge.public_status(),
+            **({"managed_tmux_startup": app.state.managed_tmux_startup}
+               if resolved_config.managed_tmux_adopt_socket is not None else {}),
         }
 
     @app.get("/v1/auth/check", dependencies=[Depends(require_token)])

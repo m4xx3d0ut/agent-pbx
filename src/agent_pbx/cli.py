@@ -1395,6 +1395,13 @@ def _serve_foreground(args: argparse.Namespace) -> int:
     from .agent_plugins.stock_runner import QUALIFICATION_ENV, StockLinuxRunner
 
     plugins_enabled = env_flag("AGENT_PBX_AGENT_PLUGINS_ENABLED")
+    adopt_socket = None
+    if env_flag("AGENT_PBX_MANAGED_TMUX_ADOPT"):
+        socket_path = os.getenv("AGENT_PBX_TMUX_RUNTIME_SOCKET", "").strip()
+        if not socket_path or not Path(socket_path).is_absolute():
+            print("error: managed tmux adoption requires an absolute AGENT_PBX_TMUX_RUNTIME_SOCKET", file=sys.stderr)
+            return 1
+        adopt_socket = Path(socket_path)
     plugin_runner = None
     runner_receipt = os.environ.get(QUALIFICATION_ENV)
     if plugins_enabled and runner_receipt:
@@ -1432,6 +1439,7 @@ def _serve_foreground(args: argparse.Namespace) -> int:
     start_mcp_daemon_log_monitor_from_env()
     config = ServerConfig(
         agent_plugins_enabled=plugins_enabled,
+        managed_tmux_adopt_socket=adopt_socket,
         host=daemon_config.host,
         port=daemon_config.port,
         db_path=daemon_config.resolved_db_path,
