@@ -338,6 +338,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_server_flags(serve_mcp)
 
+    from .agent_plugins.cli import register_parser as register_plugins_parser
+
+    register_plugins_parser(subcommands)
+
     doctor = subcommands.add_parser(
         "doctor",
         help="Inspect platform, package, runtime, integration, and security readiness.",
@@ -727,6 +731,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     load_user_env_defaults()
     args = build_parser().parse_args(argv)
+    if args.command in {"plugins", "plugin-agents"}:
+        from .agent_plugins.cli import run_cli as run_plugins_cli
+
+        return run_plugins_cli(args)
     if args.command == "demo":
         from .demo.contract import public_demo_contract
         from .demo.policy import PublicDemoPolicyError
@@ -1373,8 +1381,33 @@ def _daemon_metadata_defaults(args: argparse.Namespace) -> dict[str, object]:
     return defaults
 
 
+def _stock_plugin_scratch(database: Path) -> Path:
+    legacy = database.parent / f".{database.name}.plugin-scopes"
+    if os.path.lexists(legacy):
+        return legacy
+    state = database.parent / f"{database.name}.agent-plugins"
+    state.mkdir(mode=0o700, exist_ok=True)
+    return state / "scopes"
+
+
 def _serve_foreground(args: argparse.Namespace) -> int:
     daemon_config = _daemon_config(args)
+    from .agent_plugins.stock_runner import QUALIFICATION_ENV, StockLinuxRunner
+
+    plugins_enabled = env_flag("AGENT_PBX_AGENT_PLUGINS_ENABLED")
+    plugin_runner = None
+    runner_receipt = os.environ.get(QUALIFICATION_ENV)
+    if plugins_enabled and runner_receipt:
+        database = daemon_config.resolved_db_path
+        try:
+            plugin_runner = StockLinuxRunner(
+                _stock_plugin_scratch(database), Path(runner_receipt),
+            )
+            if plugin_runner.qualification() is None:
+                raise ValueError("qualification unavailable")
+        except (OSError, ValueError):
+            print("error: stock plugin runner qualification unavailable", file=sys.stderr)
+            return 1
     try:
         workerbee = load_daemon_managed_edge(daemon_config)
     except ValueError:
@@ -1398,6 +1431,7 @@ def _serve_foreground(args: argparse.Namespace) -> int:
         return 1
     start_mcp_daemon_log_monitor_from_env()
     config = ServerConfig(
+        agent_plugins_enabled=plugins_enabled,
         host=daemon_config.host,
         port=daemon_config.port,
         db_path=daemon_config.resolved_db_path,
@@ -1486,7 +1520,7 @@ def _serve_foreground(args: argparse.Namespace) -> int:
     log_level = daemon_config.log_level or ("debug" if daemon_config.debug else "info")
     if daemon_config.debug:
         logging.getLogger("agent_pbx").setLevel(logging.DEBUG)
-    app = create_app(config)
+    app = create_app(config, plugin_daemon_owner=True, plugin_runner=plugin_runner)
     uvicorn.run(
         app,
         host=daemon_config.host,

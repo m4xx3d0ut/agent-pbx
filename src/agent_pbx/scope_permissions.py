@@ -88,6 +88,7 @@ class ScopePermissions:
         )
         self.clock = clock
         self.host_commands = dict(host_commands or {})
+        self.seat_artifact: Callable[[str, str], str | None] | None = None
         descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             file_status = os.fstat(descriptor)
@@ -163,11 +164,19 @@ class ScopePermissions:
         cwd = agent["metadata"].get("work_root") or agent["metadata"].get("cwd")
         if not isinstance(cwd, str) or not Path(cwd).is_absolute():
             raise ValueError("requester requires a registered absolute workspace")
-        if operation in self.host_commands and (
-            agent["metadata"].get("fork_purpose") == "review"
-            or agent["metadata"].get("access_mode") in {"review", "review_readonly"}
-        ):
-            raise ValueError("Host execution is unavailable to a read-only review fork")
+        seat_artifact = None
+        if operation in self.host_commands:
+            if not self.host_commands[operation].allows(identity.agent_id):
+                raise ValueError("Host operation is unavailable to this requester")
+            if (
+                agent["metadata"].get("fork_purpose") == "review"
+                or agent["metadata"].get("access_mode") in {"review", "review_readonly"}
+            ):
+                raise ValueError("Host execution is unavailable to a read-only review fork")
+            if identity.agent_id.startswith("codex-plugin-"):
+                seat_artifact = self.seat_artifact(identity.agent_id, identity.session_id) if self.seat_artifact else None
+                if not seat_artifact:
+                    raise ValueError("Host execution requires the current active plugin seat")
         return canonical(
             {
                 "version": 1,
@@ -180,13 +189,17 @@ class ScopePermissions:
                     operation, {"provider": "unconfigured", "target": None}
                 ),
                 **({"execution_target": execution_target} if execution_target else {}),
+                **({"seat_artifact": seat_artifact} if seat_artifact else {}),
             }
         )
 
     def operation_catalog(self, identity: MessagingIdentity) -> dict[str, Any]:
         if not self.eligible(identity):
             raise ValueError("scope operations are unavailable to this session")
-        return {"operations": self.operations}
+        return {"operations": {
+            name: operation for name, operation in self.operations.items()
+            if name not in self.host_commands or self.host_commands[name].allows(identity.agent_id)
+        }}
 
     def _campaign(self, campaign: str | None, actor: str) -> bool:
         if campaign is None:
@@ -310,6 +323,8 @@ class ScopePermissions:
         invocation = None
         execution_target = None
         if operation in self.host_commands:
+            if not self.eligible(identity) or not self.host_commands[operation].allows(identity.agent_id):
+                raise ValueError("Host operation is unavailable to this requester")
             if argv is None or cwd is None:
                 raise ValueError("A host operation requires exact argv and cwd")
             invocation = self.host_commands[operation].invocation(argv, cwd)

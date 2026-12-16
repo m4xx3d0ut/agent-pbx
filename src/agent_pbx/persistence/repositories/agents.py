@@ -85,12 +85,28 @@ class AgentRepository:
         ).fetchone()
 
     @staticmethod
+    def managed_visibility(connection: sqlite3.Connection) -> list[str]:
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('plugin_purged_seats', 'plugin_managed_seats')"
+        )}
+        filters = []
+        if "plugin_purged_seats" in tables:
+            filters.append("NOT EXISTS (SELECT 1 FROM plugin_purged_seats p WHERE p.agent_id=agents.agent_id)")
+        if "plugin_managed_seats" in tables:
+            filters.append("NOT EXISTS (SELECT 1 FROM plugin_managed_seats s WHERE s.agent_id=agents.agent_id AND s.state<>'on')")
+        return filters
+
+    @staticmethod
     def list_rows(
         connection: sqlite3.Connection,
         *,
         include_hidden: bool,
     ) -> list[sqlite3.Row]:
-        where_clause = "" if include_hidden else "WHERE dismissed_at IS NULL"
+        filters = AgentRepository.managed_visibility(connection)
+        if not include_hidden:
+            filters.append("dismissed_at IS NULL")
+        where_clause = "WHERE " + " AND ".join(filters) if filters else ""
         return connection.execute(
             f"""
             {AGENT_SELECT}
@@ -101,8 +117,9 @@ class AgentRepository:
 
     def unhide(self, agent_id: str) -> bool:
         with self._connections.managed() as connection:
+            filters = ["agent_id = ?", *self.managed_visibility(connection)]
             cursor = connection.execute(
-                "UPDATE agents SET dismissed_at = NULL WHERE agent_id = ?",
+                "UPDATE agents SET dismissed_at = NULL WHERE " + " AND ".join(filters),
                 (agent_id,),
             )
             return cursor.rowcount > 0

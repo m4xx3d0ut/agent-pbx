@@ -47,7 +47,7 @@ from .persistence import (
 from .security import hash_secret, now_ts
 
 
-SCHEMA_VERSION = 46
+SCHEMA_VERSION = 47
 TOKEN_ESTIMATE_CHARS_PER_TOKEN = 4
 POLL_BASE_TOKEN_ESTIMATE = 80
 DELIVERED_COMMAND_TOKEN_ESTIMATE = 120
@@ -1809,6 +1809,8 @@ class Store:
         return agent, mapping
 
     def register_agent(self, request: AgentRegisterRequest) -> dict[str, Any]:
+        if request.agent_id.casefold().startswith("plugin-"):
+            raise ValueError("plugin identifiers are daemon-owned")
         current = now_ts()
         with self.connect() as conn:
             existing = self._agents.registration_row(conn, request.agent_id)
@@ -3655,8 +3657,10 @@ class Store:
         objective: str,
         criteria: list[str],
         assignments: list[dict[str, Any]],
+        campaign_id: str | None = None,
+        origin: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        campaign_id = str(uuid.uuid4())
+        campaign_id = campaign_id or str(uuid.uuid4())
         current = now_ts()
         with self.connect() as conn:
             conn.execute(
@@ -3718,7 +3722,7 @@ class Store:
                     campaign_id,
                     operator_agent_id,
                     f"Campaign started: {title}",
-                    json.dumps({"objective": objective, "criteria": criteria}),
+                    json.dumps({"objective": objective, "criteria": criteria, **({"origin": origin} if origin else {})}),
                     current,
                 ),
             )

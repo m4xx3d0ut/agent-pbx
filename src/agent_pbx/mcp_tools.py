@@ -4,6 +4,7 @@ import asyncio
 from contextvars import ContextVar
 import logging
 import math
+import time
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -40,6 +41,16 @@ from .operator_broker import OperatorBrokerService
 from .polling import poll_commands as poll_commands_until
 from .pull_requests import PullRequestService
 from .scope_permissions import SCOPE_TOOLS, ScopePermissions
+from .scheduler_adapter import SchedulerAdapter
+from .demo.capture_broker import CAPTURE_TOOLS, CaptureBroker
+from .agent_plugins.contracts import CONTINUATION_SESSION_TOOLS, SCHEDULER_SESSION_TOOLS
+from .agent_plugins.campaigns import PluginCampaigns
+from .agent_plugins.workspaces import PluginWorkspaces
+from .agent_plugins.note_reader import NOTE_READ_TOOL, PluginNoteReader
+from .agent_plugins.continuations import (
+    Continuations, Thread, refresh_scoped_handoff, submit_scoped_handoff,
+)
+
 from .schemas import (
     AgentRegisterRequest,
     CommandAckRequest,
@@ -49,6 +60,9 @@ from .schemas import (
 )
 from .security import constant_time_equal
 from .store import Store
+
+
+
 
 
 logger = logging.getLogger("agent_pbx.mcp")
@@ -217,23 +231,37 @@ def _host_process_authority_error(
 
 class AgentPBXMCP(FastMCP):
     scope_permissions: ScopePermissions | None = None
+    capture: CaptureBroker | None = None
+    plugin_notes: PluginNoteReader | None = None
 
     async def list_tools(self):
         tools = await super().list_tools()
         identity = messaging_identity.get()
-        message_tools = MESSAGE_TOOLS + MESSAGE_SCOPE_TOOLS
+        message_tools = MESSAGE_TOOLS + MESSAGE_SCOPE_TOOLS + SCHEDULER_SESSION_TOOLS + CONTINUATION_SESSION_TOOLS
         if identity is None:
-            restricted = message_tools + SCOPED_OPERATOR_TOOLS + SCOPE_TOOLS
+            restricted = message_tools + SCOPED_OPERATOR_TOOLS + SCOPE_TOOLS + CAPTURE_TOOLS + (NOTE_READ_TOOL,)
             return [tool for tool in tools if tool.name not in restricted]
         allowed = message_tools + (
             CALLER_TOOLS if identity.agent_type == "caller" else SCOPED_OPERATOR_TOOLS
         )
         if self.scope_permissions is not None and self.scope_permissions.eligible(identity):
             allowed += SCOPE_TOOLS
+        if self.capture and self.capture.discoverable(identity):
+            allowed += CAPTURE_TOOLS
+        if self.plugin_notes and self.plugin_notes.admitted(identity, starting=True):
+            allowed += (NOTE_READ_TOOL,)
         return [tool for tool in tools if tool.name in allowed]
 
     async def call_tool(self, name: str, arguments: dict[str, Any]):
         identity = messaging_identity.get()
+        if name == NOTE_READ_TOOL:
+            if not self.plugin_notes or not self.plugin_notes.admitted(identity):
+                raise ValueError("Joplin lookup requires an active managed Agent with approved read scopes")
+            return await super().call_tool(name, arguments)
+        if name in CAPTURE_TOOLS:
+            if not self.capture or not self.capture.eligible(identity):
+                raise ValueError("Capture requires an enrolled managed Agent.")
+            return await super().call_tool(name, arguments)
         if name in SCOPE_TOOLS:
             if not (
                 identity is not None
@@ -246,7 +274,7 @@ class AgentPBXMCP(FastMCP):
             if identity is None or identity.agent_type != "operator":
                 raise ValueError("tool requires the authenticated assigned Operator fork")
             return await super().call_tool(name, arguments)
-        message_tools = MESSAGE_TOOLS + MESSAGE_SCOPE_TOOLS
+        message_tools = MESSAGE_TOOLS + MESSAGE_SCOPE_TOOLS + SCHEDULER_SESSION_TOOLS + CONTINUATION_SESSION_TOOLS
         if identity is None:
             if name in message_tools:
                 raise ValueError("managed Agent credential required")
@@ -274,6 +302,12 @@ def build_mcp_server(
     host_process_attestor: HostProcessAttestor | None = None,
     messaging: AgentMessagingService | None = None,
     scope_permissions: ScopePermissions | None = None,
+    continuations: Continuations | None = None,
+    plugin_campaigns: PluginCampaigns | None = None,
+    plugin_workspaces: PluginWorkspaces | None = None,
+    scheduler: SchedulerAdapter | None = None,
+    capture: CaptureBroker | None = None,
+    plugin_notes: PluginNoteReader | None = None,
 ) -> FastMCP:
     mcp = AgentPBXMCP(
         "Agent PBX",
@@ -289,6 +323,20 @@ def build_mcp_server(
     operator_broker_service = OperatorBrokerService(store)
     process_attestor = host_process_attestor or HostProcessAttestor()
     mcp.scope_permissions = scope_permissions
+    mcp.capture = capture
+    mcp.plugin_notes = plugin_notes
+    if plugin_notes is not None:
+        @mcp.tool()
+        async def pbx_plugin_read_joplin_note(source_agent_id: str, title: str, offset: int = 0,
+                                              revision: str | None = None) -> dict[str, Any]:
+            """Read one exact title in an approved scope. Continue with next_offset and the returned revision."""
+            return await asyncio.to_thread(
+                plugin_notes.read, messaging_identity.get(), source_agent_id, title, offset=offset, revision=revision,
+            )
+    if capture is not None:
+        capture.register_mcp(mcp)
+    if scheduler is not None:
+        scheduler.register_mcp(mcp)
 
     if scope_permissions is not None:
         def scope_actor() -> MessagingIdentity:
@@ -398,6 +446,80 @@ def build_mcp_server(
                         else "Ask the paired Operator to propose an owner-reviewed handoff."
                     ),
                 }
+
+        if continuations is not None and messaging.scopes is not None:
+            def continuation_actor():
+                actor = messaging_identity.get()
+                if actor is None or not actor.credential_id:
+                    raise ValueError("managed Agent credential required")
+                return actor
+
+            @mcp.tool()
+            def pbx_plugin_record_check(
+                workflow_id: str, run_id: str, check_step: int, evidence_id: str,
+                fields: dict[str, Any],
+            ) -> dict[str, Any]:
+                """Record the exact scheduled check outcome for an approved plugin workflow."""
+                actor = continuation_actor()
+                return continuations.result(
+                    workflow_id, reporter=Thread(actor.agent_id, actor.session_id),
+                    run_id=run_id, check_step=check_step, evidence_id=evidence_id,
+                    fields=fields, now=int(time.time()),
+                )
+
+            @mcp.tool()
+            def pbx_plugin_dispatch_handoff(workflow_id: str) -> dict[str, Any]:
+                """Send the reviewed handoff once when its check and DM approval are satisfied."""
+                return submit_scoped_handoff(
+                    continuations, messaging, continuation_actor(), workflow_id, now=int(time.time()),
+                )
+
+            @mcp.tool()
+            def pbx_plugin_handoff_status(workflow_id: str) -> dict[str, Any]:
+                """Read your plugin workflow state and exact delivery receipt."""
+                return refresh_scoped_handoff(
+                    continuations, messaging, continuation_actor(), workflow_id, now=int(time.time()),
+                )
+
+            @mcp.tool()
+            def pbx_plugin_workspace_request(request_id: str, project_id: str, reason: str) -> dict[str, Any]:
+                """Request review of one configured project for your managed plugin seat."""
+                if plugin_workspaces is None:
+                    raise ValueError("owner-configured plugin project workspaces are unavailable")
+                return plugin_workspaces.request(request_id, project_id, reason, continuation_actor())
+
+            @mcp.tool()
+            async def pbx_plugin_workspace_open(grant_id: str) -> dict[str, Any]:
+                """Open the exact approved OSS project workspace for your managed plugin seat."""
+                if plugin_workspaces is None:
+                    raise ValueError("owner-configured plugin project workspaces are unavailable")
+                return await asyncio.to_thread(plugin_workspaces.activate, grant_id, continuation_actor())
+
+            @mcp.tool()
+            async def pbx_plugin_workspace_call(
+                grant_id: str, tool: str, arguments: dict[str, Any],
+            ) -> dict[str, Any]:
+                """Call one owner-approved WorkerBee tool under the exact plugin project grant."""
+                if plugin_workspaces is None:
+                    raise ValueError("owner-configured plugin project workspaces are unavailable")
+                return await plugin_workspaces.call(grant_id, continuation_actor(), tool, arguments)
+
+        if plugin_campaigns is not None:
+            def campaign_actor():
+                actor = messaging_identity.get()
+                if actor is None or not actor.credential_id:
+                    raise ValueError("managed Agent credential required")
+                return actor
+
+            @mcp.tool()
+            def pbx_plugin_start_campaign(workflow_id: str) -> dict[str, Any]:
+                """Start the exact owner-reviewed campaign for an acknowledged plugin handoff."""
+                return plugin_campaigns.start(workflow_id, campaign_actor(), operator_service)
+
+            @mcp.tool()
+            def pbx_plugin_campaign_status(workflow_id: str) -> dict[str, Any]:
+                """Read the campaign and assignment receipts for your plugin handoff."""
+                return plugin_campaigns.status(workflow_id, campaign_actor(), now=int(time.time()))
 
         if messaging.scopes is not None:
             scopes = messaging.scopes
@@ -2000,6 +2122,12 @@ def create_mcp_asgi_app(
     issues: IssueService | None = None,
     messaging: AgentMessagingService | None = None,
     scope_permissions: ScopePermissions | None = None,
+    continuations: Continuations | None = None,
+    plugin_campaigns: PluginCampaigns | None = None,
+    plugin_workspaces: PluginWorkspaces | None = None,
+    scheduler: SchedulerAdapter | None = None,
+    capture: CaptureBroker | None = None,
+    plugin_notes: PluginNoteReader | None = None,
 ) -> tuple[ASGIApp, FastMCP]:
     mcp = build_mcp_server(
         store,
@@ -2009,6 +2137,12 @@ def create_mcp_asgi_app(
         legacy_polling_enabled=config.legacy_polling_enabled,
         messaging=messaging,
         scope_permissions=scope_permissions,
+        continuations=continuations,
+        plugin_campaigns=plugin_campaigns,
+        plugin_workspaces=plugin_workspaces,
+        scheduler=scheduler,
+        capture=capture,
+        plugin_notes=plugin_notes,
     )
     return BearerAuthASGIMiddleware(mcp.streamable_http_app(), store, config, messaging), mcp
 

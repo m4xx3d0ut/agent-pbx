@@ -333,10 +333,11 @@ def test_managed_stop_finalizes_agent_runtime_and_fork_atomically(
     mapping, pane = register_operator_fork_runtime(store, workspace)
     panes: tuple[RuntimeTmuxPane, ...] = (pane,)
     ticks: int | None = 80
+    server_available = True
     monkeypatch.setattr("agent_pbx.lifecycle.validate_tmux_socket", lambda _path: (True, ""))
     monkeypatch.setattr(
         "agent_pbx.lifecycle.probe_runtime_panes",
-        lambda _identity: (True, "", panes),
+        lambda _identity: (server_available, "", panes),
     )
     monkeypatch.setattr("agent_pbx.lifecycle.process_start_ticks", lambda _pid: ticks)
     service = LifecycleService(store)
@@ -354,6 +355,12 @@ def test_managed_stop_finalizes_agent_runtime_and_fork_atomically(
     assert service.inspect("operator-0-fork-caller-1")["lifecycle_state"] == "stopping"
 
     panes = ()
+    with pytest.raises(ValueError, match="process identity is still alive"):
+        service.finalize_managed_runtime_stop(
+            "operator-0-fork-caller-1",
+            transaction_id=str(prepared["transaction_id"]),
+        )
+    server_available = False
     with pytest.raises(ValueError, match="process identity is still alive"):
         service.finalize_managed_runtime_stop(
             "operator-0-fork-caller-1",

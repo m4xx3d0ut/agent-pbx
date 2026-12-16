@@ -47,9 +47,14 @@ from textual.widgets import (
     TextArea,
 )
 
-from .agent_messaging import MESSAGE_TOOLS, TOKEN_ENV as MESSAGING_TOKEN_ENV
+from .agent_messaging import MESSAGE_SCOPE_TOOLS, MESSAGE_TOOLS, TOKEN_ENV as MESSAGING_TOKEN_ENV
+from .agent_plugins.contracts import CONTINUATION_SESSION_TOOLS, SCHEDULER_SESSION_TOOLS
+from .agent_plugins.note_reader import NOTE_READ_TOOL
+from .agent_plugins.seats import MANAGED_SEAT_PREFIX
 from .client import auth_headers
 from .scope_permissions import SCOPE_TOOLS, configured_scope_requesters
+from .demo.capture_broker import CAPTURE_TOOLS
+from .ui.screens.capture import CaptureScreen
 from .ui.screens.scope_permissions import ScopePermissionsScreen, ScopeReviewSession
 from .compat import THREAD_ENV, TERMINAL_CAPTURE_ENV
 from .codex_cli import (
@@ -177,6 +182,11 @@ from .terminal_delivery import (
     codex_composer_is_empty,
 )
 from .ui.screens.message_scope import MessageScopeScreen
+from .ui.screens.plugin_agents import PluginAgentsScreen, plugin_badge
+from .ui.screens.plugin_help import PluginHelpScreen
+from .ui.screens.git_catalog import GitCatalogScreen
+from .ui.screens.plugin_seats import PluginSeatsScreen
+from .ui.controllers.git_catalog import CatalogController
 from .runtime_tmux import (
     RuntimePopPlan,
     RuntimeServerMode,
@@ -4294,6 +4304,8 @@ class AgentPBXTUI(App[None]):
         for theme in ui_theme_styles.STATIC_THEMES:
             self.register_theme(theme)
         self.register_theme(self.custom_theme)
+        self._catalog_controller = CatalogController(self)
+        self.catalog_active_theme: str | None = None
         self.server = server.rstrip("/")
         self.token = token
         self.scope_review_session = ScopeReviewSession.configured()
@@ -4516,6 +4528,7 @@ class AgentPBXTUI(App[None]):
         self.agent_table_order_lock: tuple[str, ...] | None = None
         self.operator_table_order_lock: tuple[str, ...] | None = None
         self.agents: dict[str, dict[str, Any]] = {}
+        self.plugin_seats: list[dict[str, Any]] = []
         self.selected_agent_id: str | None = None
         self.agent_selection_generation = 0
         self.events: list[dict[str, Any]] = []
@@ -6781,6 +6794,22 @@ class AgentPBXTUI(App[None]):
             banner = Button("DM SCOPE", id="dm-scope-banner")
             banner.display = False
             yield banner
+        if self.plugin_panel_enabled:
+            yield Static("", id="plugin-attention", markup=False)
+        if self.capture_panel_enabled:
+            banner = Button("DEMO CAPTURE", id="demo-capture-banner")
+            banner.styles.background = "#4aa39f"
+            banner.display = False
+            yield banner
+        if self.scheduler_panel_enabled:
+            banner = Button("KRONOS", id="kronos-banner")
+            banner.styles.background = "#9c5a28"
+            banner.styles.color = "#ffffff"
+            banner.styles.width = "100%"
+            banner.styles.height = 1
+            banner.styles.border = ("none", "#9c5a28")
+            banner.display = False
+            yield banner
         with Horizontal(id="main"):
             with Vertical(id="left"):
                 yield Static("Agents (g 1-0)", id="agents-title")
@@ -6791,6 +6820,8 @@ class AgentPBXTUI(App[None]):
                 )
                 with HorizontalScroll(id="agent-actions"):
                     yield Button("Start Operator", id="start-operator")
+                    if self.plugin_panel_enabled:
+                        yield Button("Plugins", id="show-plugin-agents")
                     yield Button("Star/Unstar (p)", id="star-agent")
                     yield Button("Show Hidden (h)", id="toggle-hidden-agents")
                     yield Button("Unhide (H)", id="unhide-agent")
@@ -7196,6 +7227,10 @@ class AgentPBXTUI(App[None]):
         yield Static("F8 Alerts · F10 Project · Ctrl+P Commands", id="compact-hotkeys")
 
     async def on_mount(self) -> None:
+        if self.capture_panel_enabled:
+            self.set_interval(4, self.refresh_capture_banner)
+        if self.plugin_panel_enabled:
+            self.run_async_worker(self._catalog_controller.restore_catalog_theme, name="catalog-theme-restore", exit_on_error=False)
         if self.dm_scope_review_enabled:
             await self.refresh_message_scope_banner()
             self.set_interval(5, self.refresh_message_scope_banner)
@@ -10004,6 +10039,9 @@ class AgentPBXTUI(App[None]):
         )
 
     def palette_set_theme(self, theme_name: str) -> None:
+        if self.catalog_active_theme:
+            self.run_async_worker(lambda: self._catalog_controller.select_builtin_theme(theme_name), name="select-builtin-theme", exclusive=True)
+            return
         self.set_ui_theme(theme_name)
         self.notify(f"Theme set to {self.ui_theme}.")
 
@@ -10352,11 +10390,13 @@ class AgentPBXTUI(App[None]):
             generation = self.agent_selection_generation
             self.latest_native_input_request = (requested, generation)
             terminal = self.embedded_terminal_surface(allow_read_only=True)
+            plugin_seat = self.agents.get(requested, {}).get("plugin_seat") or {}
+            take_plugin_input = plugin_seat.get("state") == "on"
             if terminal is None:
                 terminal = self.query_one_or_none("#pbx-terminal-surface", PbxTerminalSurface)
                 if self.embedded_terminal_transition_agent_id != requested:
                     self.begin_embedded_terminal_transition(requested)
-                    if was_latest:
+                    if was_latest and not take_plugin_input:
                         self.run_async_worker(
                             lambda: self.load_tmux_capture(requested, selection_generation=generation),
                             name="tmux-capture",
@@ -10364,6 +10404,11 @@ class AgentPBXTUI(App[None]):
                         )
             if terminal is not None:
                 terminal.focus()
+                if take_plugin_input:
+                    self.run_async_worker(
+                        lambda: self.take_plugin_terminal_input(requested, generation),
+                        name="plugin-f4-input", group="plugin-f4-input", exit_on_error=False,
+                    )
             return
         if self.is_tmux_direct_enabled():
             terminal = self.query_one_or_none(
@@ -10377,6 +10422,22 @@ class AgentPBXTUI(App[None]):
             target = self.query_one_or_none("#message", TextArea)
         if target is not None:
             target.focus()
+
+    async def take_plugin_terminal_input(self, agent_id: str, generation: int) -> None:
+        if not self.agent_selection_is_current(agent_id, generation) or self.active_agent_tab != "latest-tab":
+            return
+        surface = self.embedded_terminal_surface(require_focus=True, allow_read_only=True)
+        if surface is None or surface.transitioning or self.embedded_terminal_selection_generation != generation:
+            await self.load_tmux_capture(agent_id, selection_generation=generation)
+        surface = self.embedded_terminal_surface(require_focus=True, allow_read_only=True)
+        identity = self.embedded_terminal_mapping_identity
+        if (
+            self.latest_native_input_request == (agent_id, generation)
+            and self.agent_selection_is_current(agent_id, generation)
+            and surface is not None and not surface.transitioning
+            and identity is not None
+        ):
+            await self.apply_palette_tmux_writer(agent_id, generation, identity, True)
 
     async def ensure_agent_pane_visible(self) -> bool:
         agent_id = self.selected_agent_id or self.agent_id_at_cursor()
@@ -11114,6 +11175,16 @@ class AgentPBXTUI(App[None]):
         self.apply_layout_class()
 
     async def refresh_agents(self) -> None:
+        if self.scheduler_panel_enabled:
+            self.run_async_worker(
+                self.refresh_kronos_banner, name="kronos-alert-refresh",
+                group="kronos-alert-refresh", exclusive=True, exit_on_error=False,
+            )
+        if self.plugin_panel_enabled:
+            self.run_async_worker(
+                self.refresh_plugin_alerts, name="plugin-alert-refresh", group="plugin-alert-refresh",
+                exclusive=True, exit_on_error=False,
+            )
         try:
             if self.remote_client_role == "observer":
                 response = await self.api_client().get(
@@ -11143,6 +11214,15 @@ class AgentPBXTUI(App[None]):
         self.last_agent_refresh_monotonic = time.monotonic()
         previous_last_seen = self.agent_last_seen_at.copy()
         self.agents = {str(agent["agent_id"]): agent for agent in agents}
+        if self.plugin_panel_enabled:
+            try:
+                self.plugin_seats = await self.request_plugin_ui("GET", "/v1/plugins/seats")
+            except ValueError:
+                self.plugin_seats = []
+            for seat in self.plugin_seats:
+                agent = self.agents.get(seat["agent_id"])
+                if agent is not None:
+                    agent["plugin_seat"] = seat
         tmux_state_changed = await self.reconcile_operator_tmux_targets()
         unseen_state_changed = self.update_unseen_from_agent_refresh(previous_last_seen)
         star_state_changed = self.sync_starred_from_agent_refresh()
@@ -11306,14 +11386,17 @@ class AgentPBXTUI(App[None]):
             for agent in agents
             if str(agent.get("agent_id") or "") in agents_by_id
         )
+        ordered.sort(key=lambda agent: (agent.get("plugin_seat") or {}).get("state") != "on")
         return ordered, tuple(
             str(agent.get("agent_id") or "") for agent in ordered
         )
 
     def ordered_agents(self, agent_type: str | None = None) -> list[dict[str, Any]]:
         agents = sorted(
-            self.agents.values(),
+            (agent for agent in self.agents.values()
+             if not agent.get("plugin_seat") or agent["plugin_seat"].get("state") == "on"),
             key=lambda agent: (
+                (agent.get("plugin_seat") or {}).get("state") != "on",
                 str(agent.get("agent_id") or "") not in self.starred_agent_ids,
                 -(float_value(agent.get("last_seen_at")) or 0.0),
                 str(agent.get("agent_id") or ""),
@@ -11662,6 +11745,7 @@ class AgentPBXTUI(App[None]):
             tuple(
                 (
                     str(agent["agent_id"]),
+                    (agent.get("plugin_seat") or {}).get("state"),
                     tuple(
                         str(value)
                         for value in self.agent_row_values(
@@ -11814,13 +11898,13 @@ class AgentPBXTUI(App[None]):
         table = self.query_one_or_none("#agents", DataTable)
         if table is None:
             return
-        if agent_id not in {str(agent["agent_id"]) for agent in self.caller_agents()}:
-            return
-        table.move_cursor(
-            row=table.get_row_index(agent_id),
-            animate=False,
-            scroll=True,
-        )
+        # The roster model can advance while a refresh is still rebuilding the table.
+        if agent_id in table.rows and any(agent["agent_id"] == agent_id for agent in self.caller_agents()):
+            table.move_cursor(
+                row=table.get_row_index(agent_id),
+                animate=False,
+                scroll=True,
+            )
         if focus:
             table.focus()
 
@@ -11830,13 +11914,12 @@ class AgentPBXTUI(App[None]):
         table = self.query_one_or_none("#operators", DataTable)
         if table is None:
             return
-        if agent_id not in {str(agent["agent_id"]) for agent in self.operator_table_agents()}:
-            return
-        table.move_cursor(
-            row=table.get_row_index(agent_id),
-            animate=False,
-            scroll=True,
-        )
+        if agent_id in table.rows and any(agent["agent_id"] == agent_id for agent in self.operator_table_agents()):
+            table.move_cursor(
+                row=table.get_row_index(agent_id),
+                animate=False,
+                scroll=True,
+            )
         if focus:
             table.focus()
 
@@ -12209,6 +12292,12 @@ class AgentPBXTUI(App[None]):
         columns: tuple[str, ...] | None = None,
     ) -> list[str | Text]:
         selected_columns = columns or self.rendered_agent_columns
+        seat = agent.get("plugin_seat") or {}
+        if seat.get("state") == "on" and "Agent" in selected_columns:
+            styled = list(cells)
+            index = selected_columns.index("Agent")
+            styled[index] = plugin_badge(seat["display"], str(agent["agent_id"]))
+            return styled
         if self.agent_type(agent) == OPERATOR_AGENT_TYPE and "State" in selected_columns:
             styled: list[str | Text] = list(cells)
             state = str(agent.get("workflow_state") or "idle").strip().lower()
@@ -12695,6 +12784,285 @@ class AgentPBXTUI(App[None]):
             ),
             None,
         )
+
+    @property
+    def plugin_panel_enabled(self) -> bool:
+        return (
+            env_flag("AGENT_PBX_AGENT_PLUGINS_ENABLED")
+            and is_local_server_url(self.server)
+            and self.remote_client_role != "observer"
+        )
+
+    async def request_plugin_ui(self, method: str, endpoint: str, body=None):
+        try:
+            response = await self.api_client().request(
+                method, endpoint, json=body, headers=auth_headers(self.token),
+                timeout=45 if method == "POST" and (
+                    endpoint.startswith("/v1/catalogs/") or endpoint == "/v1/plugins/seats/provision"
+                ) else 5,
+            )
+            if response.status_code == 409 or (
+                endpoint.startswith("/v1/catalogs/") and 400 <= response.status_code < 500
+            ):
+                detail = response.json().get("detail")
+                if isinstance(detail, str):
+                    raise RuntimeError(detail[:200])
+            response.raise_for_status()
+            return response.json()
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ValueError("Plugin operation unavailable or refused by the daemon.") from exc
+
+    async def refresh_plugin_alerts(self) -> None:
+        banner = self.query_one_or_none("#plugin-attention", Static)
+        if banner is None:
+            return
+        try:
+            roster = await self.request_plugin_ui("GET", "/v1/plugin-agents")
+        except ValueError:
+            banner.display = False
+            return
+        alert = next(iter(roster["alerts"]), None)
+        row = next((
+            value for value in roster["instances"]
+            if alert is not None and value["id"] == alert["instance_id"]
+        ), None)
+        banner.display = row is not None
+        if row is not None:
+            banner.update(plugin_badge(
+                row["display"], f"{alert['severity'].upper()} · {row['id']} · F8 review",
+            ))
+
+    async def open_plugin_panel(self, roster=None, alert=None, *, namespace=None, view=None) -> bool:
+        if not self.plugin_panel_enabled:
+            return False
+        if roster is None:
+            try:
+                roster = await self.request_plugin_ui("GET", "/v1/plugin-agents")
+            except ValueError as exc:
+                self.notify(str(exc), severity="warning")
+                return False
+        seat = None
+        if namespace is not None:
+            try:
+                seats = await self.request_plugin_ui("GET", "/v1/plugins/seats")
+                seat = next((row for row in seats if row["namespace"] == namespace), None)
+                if seat is None or not any(command["view"] == view for command in seat["commands"]):
+                    raise ValueError("This managed plugin view is no longer available.")
+            except ValueError as exc:
+                self.notify(str(exc), severity="warning")
+                return False
+        elif alert is not None:
+            instance = next((row for row in roster["instances"] if row["id"] == alert["instance_id"]), None)
+            if instance is not None:
+                seat = next((row for row in self.plugin_seats
+                             if row["plugin_id"] == instance["plugin_id"]
+                             and row["artifact"] == instance["active_digest"]
+                             and any(command["view"] == "inbox" for command in row["commands"])), None)
+                if seat is not None:
+                    view = "inbox"
+        await self.push_screen(
+            PluginAgentsScreen(self.request_plugin_ui, roster, alert, seat=seat, view=view),
+            callback=lambda _value: self.run_async_worker(
+                self.refresh_plugin_alerts, name="plugin-alert-refresh", group="plugin-alert-refresh",
+                exclusive=True, exit_on_error=False,
+            ),
+        )
+        return True
+
+    @property
+    def scheduler_panel_enabled(self) -> bool:
+        return self.plugin_panel_enabled and env_flag("AGENT_PBX_CRON_SCHEDULER_ENABLED")
+
+    async def refresh_kronos_banner(self) -> None:
+        banner = self.query_one_or_none("#kronos-banner", Button)
+        if banner is None:
+            return
+        try:
+            rows = (await self.request_plugin_ui("GET", "/v1/scheduler"))["alerts"]
+        except ValueError:
+            banner.display = False
+            return
+        banner.display = bool(rows)
+        if rows:
+            banner.label = f"KRONOS · {rows[0]['action'].replace('_', ' ')} · {len(rows)} pending · F8"
+
+    async def open_scheduler_panel(self, roster=None, alert=None, *, history=False) -> None:
+        from .ui.screens.scheduler import SchedulerScreen
+
+        if not self.scheduler_panel_enabled:
+            return
+        try:
+            if roster is None:
+                roster = await self.request_plugin_ui("GET", "/v1/scheduler")
+        except ValueError as exc:
+            self.notify(str(exc), severity="warning")
+            return
+        self.push_screen(
+            SchedulerScreen(self.request_plugin_ui, roster, alert, self.selected_agent_id, history=history),
+            callback=lambda _value: self.run_async_worker(
+                self.refresh_kronos_banner, name="kronos-alert-refresh",
+                group="kronos-alert-refresh", exclusive=True, exit_on_error=False,
+            ),
+        )
+
+    def palette_kronos_show(self) -> None:
+        self.run_async_worker(self.open_scheduler_panel, name="kronos", exclusive=True)
+
+    @property
+    def capture_panel_enabled(self) -> bool:
+        return self.plugin_panel_enabled and bool(os.getenv("AGENT_PBX_CAPTURE_PROFILE"))
+
+    async def refresh_capture_banner(self):
+        banner = self.query_one_or_none("#demo-capture-banner", Button)
+        if banner is None:
+            return
+        try:
+            rows = (await self.request_plugin_ui("GET", "/v1/demo-capture"))["jobs"]
+        except ValueError:
+            banner.display = False
+            return
+        pending = sum(row["state"] == "pending" for row in rows)
+        active = sum(row["state"] in ("queued", "running", "stopping") for row in rows)
+        banner.display = bool(pending or active)
+        banner.label = f"DEMO CAPTURE · {pending} awaiting review · {active} active"
+
+    async def open_capture_panel(self, selected=None):
+        try:
+            rows = (await self.request_plugin_ui("GET", "/v1/demo-capture"))["jobs"]
+            self.push_screen(CaptureScreen(self.request_plugin_ui, rows, selected))
+        except ValueError as exc:
+            self.notify(str(exc), severity="warning")
+
+    def palette_capture(self):
+        self.run_async_worker(self.open_capture_panel, name="demo-capture", exclusive=True)
+
+    open_plugin_manager = controller_method("_catalog_controller", "open_plugin_manager")
+
+    async def toggle_plugin_seat(self, namespace: str, enabled: bool) -> None:
+        base = f"/v1/plugins/seats/{quote(namespace, safe='')}"
+        seat = await self.request_plugin_ui("POST", base + "/transition", {"enabled": enabled})
+        agent_id = seat["agent_id"]
+        try:
+            if seat["state"] in {"starting", "stopping"}:
+                self.agents[agent_id] = seat["agent"] | {"plugin_seat": seat}
+                if enabled:
+                    done = await self.resume_tmux_codex_in_managed_runtime(
+                        agent_id, without_workerbee=True, plugin_seat=True,
+                    )
+                    if not done:
+                        raise ValueError("Seat start requires observation. Verify the start after inspecting the runtime.")
+                elif seat.get("runtime_present", True):
+                    stopped = await self.stop_selected_operator(
+                        agent_id=agent_id, entity_label="plugin seat", graceful=True,
+                    )
+                    if not stopped:
+                        raise ValueError("Stop is pending. Check the terminal notice, then choose Retry Off.")
+                await self.request_plugin_ui("POST", base + "/finish", {"transition_id": seat["transition_id"]})
+        finally:
+            await self.refresh_agents()
+        if enabled:
+            await self.open_plugin_help(agent_id, welcome=True)
+
+    def palette_plugins(self) -> None:
+        self.run_async_worker(self.open_plugin_manager, name="plugin-manager", exclusive=True)
+
+    def palette_plugin_runs(self) -> None:
+        self.run_async_worker(self.open_plugin_panel, name="plugin-runs", exclusive=True)
+
+    async def open_plugin_seat_status(self, namespace: str) -> None:
+        try:
+            seats = await self.request_plugin_ui("GET", "/v1/plugins/seats")
+            seat = next((row for row in seats if row["namespace"] == namespace), None)
+            if seat is None:
+                raise ValueError("This managed plugin seat is no longer enrolled.")
+        except ValueError as exc:
+            self.notify(str(exc), severity="warning")
+            return
+        self.push_screen(PluginSeatsScreen(
+            self.request_plugin_ui, self.toggle_plugin_seat, [seat], namespace=namespace,
+            roster_changed=self.refresh_agents,
+        ))
+
+    async def open_plugin_help(self, agent_id: str, *, welcome: bool = False) -> None:
+        seat = next((row for row in self.plugin_seats if row["agent_id"] == agent_id), None)
+        if seat is None or not seat.get("help"):
+            return
+        if welcome and (not seat.get("introduction_pending") or isinstance(self.screen, PluginHelpScreen)):
+            return
+        namespace = seat["namespace"]
+        commands = [
+            command for command in self.slash_command_entries()
+            if command.title.startswith(f"/{namespace} ")
+            or (namespace == "capture" and command.title == "/capture" and self.capture_panel_enabled)
+        ]
+
+        async def acknowledge() -> None:
+            try:
+                result = await self.request_plugin_ui("POST", f"/v1/plugins/seats/{quote(namespace, safe='')}/introduction", {
+                    "codex_session_id": seat["codex_session_id"], "artifact": seat["artifact"],
+                })
+            except ValueError as exc:
+                self.notify(str(exc), severity="warning")
+                return
+            for current in self.plugin_seats:
+                if (current["agent_id"], current["codex_session_id"]) == (agent_id, result["codex_session_id"]):
+                    current["introduction_pending"] = result["introduction_pending"]
+
+        parent = self.screen
+
+        def show_in_codex(chosen: bool | None) -> None:
+            if chosen:
+                if self.screen is parent and isinstance(parent, (GitCatalogScreen, PluginSeatsScreen)):
+                    parent.dismiss()
+                self.run_async_worker(lambda: self.prepare_plugin_welcome(seat, commands),
+                                      name="plugin-welcome-draft", exit_on_error=False)
+
+        await self.push_screen(
+            PluginHelpScreen(
+                seat["display"]["name"], seat["help"], commands, welcome=welcome,
+                acknowledge=acknowledge if welcome or seat.get("introduction_pending") else None,
+                offer_codex=seat["state"] == "on" and self.visible_idle_terminal and self.is_tmux_direct_enabled(agent_id),
+            ),
+            callback=show_in_codex,
+        )
+
+    async def prepare_plugin_welcome(self, seat: dict[str, Any], commands: list[SystemCommand]) -> None:
+        agent_id = seat["agent_id"]
+        if not await self.open_agent_latest(agent_id):
+            self.notify("The plugin's managed agent is unavailable.", severity="warning")
+            return
+        generation = self.agent_selection_generation
+        await self.load_tmux_capture(agent_id, selection_generation=generation)
+        terminal = self.embedded_terminal_surface(allow_read_only=True)
+        mapping = self.tmux_runtime_mapping_by_agent.get(agent_id, {})
+        current = (self.agents.get(agent_id, {}).get("plugin_seat") or {})
+        if (
+            not self.agent_selection_is_current(agent_id, generation)
+            or current.get("state") != "on"
+            or current.get("artifact") != seat["artifact"]
+            or current.get("codex_session_id") != seat["codex_session_id"]
+            or mapping.get("codex_session_id") != seat["codex_session_id"]
+            or terminal is None or terminal.transitioning or not terminal.read_only_client
+            or self.visible_idle_input is not None
+        ):
+            self.notify("Open the plugin's current pane in View before staging its welcome.", severity="warning")
+            return
+        guide = seat["help"]
+        titles = ", ".join(command.title for command in commands)
+        examples = " | ".join(example["prompt"] for example in guide["examples"])
+        prompt = " ".join((
+            f"Show me a brief welcome and command reference for {seat['display']['name']}.",
+            "Use this guide as reference. Do not run tools or start any work.",
+            f"Agent PBX commands: {titles}", f"Overview: {guide['summary']}",
+            f"Example requests: {examples}",
+        ))
+        normalized = " ".join(prompt.split()).encode("utf-8")
+        draft = normalized[: VISIBLE_IDLE_INPUT_LIMIT - 12].decode("utf-8", errors="ignore")
+        terminal.focus()
+        if self.buffer_visible_idle_input(terminal, draft, paste=True):
+            self.notify("When the welcome draft appears, review it and press Enter to send.")
 
     async def action_focus_next_alert(self) -> None:
         await self._alert_navigation_controller.action_focus_next_alert()
@@ -14148,6 +14516,8 @@ class AgentPBXTUI(App[None]):
             self.selected_agent_id,
             selection_generation=selection_generation,
         )
+        if self.plugin_panel_enabled and selection_generation == self.agent_selection_generation:
+            await self.open_plugin_help(agent_id, welcome=True)
         self.run_async_worker(
             lambda agent_id=agent_id, generation=selection_generation: (
                 self.load_codex_runtime_status(
@@ -16153,6 +16523,8 @@ class AgentPBXTUI(App[None]):
             if read_only:
                 if agent_id in self.parked_visible_idle_drafts:
                     controls = "Read-only · Paused draft writer unavailable · Check this pane"
+                elif (self.agents.get(agent_id, {}).get("plugin_seat") or {}).get("state") == "on":
+                    controls = "Read-only · F4 take input · Ctrl+P for manual control"
                 else:
                     controls = "Read-only · Type or paste to take input · Ctrl+P for manual control"
             elif self.visible_idle_terminal:
@@ -17464,8 +17836,22 @@ class AgentPBXTUI(App[None]):
         )
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "demo-capture-banner":
+            await self.open_capture_panel()
+            return
+        if event.button.id == "kronos-banner":
+            try:
+                roster = await self.request_plugin_ui("GET", "/v1/scheduler")
+            except ValueError as exc:
+                self.notify(str(exc), severity="warning")
+                return
+            await self.open_scheduler_panel(roster, next(iter(roster["alerts"]), None))
+            return
         if event.button.id == "dm-scope-banner":
             await self.open_message_scope_review()
+            return
+        if event.button.id == "show-plugin-agents" and self.plugin_panel_enabled:
+            self.palette_plugins()
             return
         await route_button_pressed(self, str(event.button.id or ""))
 
@@ -19277,9 +19663,25 @@ class AgentPBXTUI(App[None]):
         server = "agent-pbx" if caller else "agent-pbx-messages"
         token_env = AGENT_PBX_TOKEN_ENV if caller else MESSAGING_TOKEN_ENV
         tools = (*CALLER_AGENT_PBX_APPROVED_TOOLS, *MESSAGE_TOOLS) if caller else MESSAGE_TOOLS
-        if scope_requested:
+        additional_tools = ()
+        if env_flag("AGENT_PBX_AGENT_PLUGINS_ENABLED") and is_local_server_url(mcp_url):
+            if env_flag("AGENT_PBX_CRON_SCHEDULER_ENABLED"):
+                additional_tools += SCHEDULER_SESSION_TOOLS
+            if env_flag("AGENT_PBX_DM_SCOPE_REQUESTS"):
+                additional_tools += MESSAGE_SCOPE_TOOLS + CONTINUATION_SESSION_TOOLS
+        capture_requested = self.capture_panel_enabled
+        note_lookup_possible = caller and agent_id.startswith(MANAGED_SEAT_PREFIX) and self.plugin_panel_enabled
+        if scope_requested or additional_tools or capture_requested or note_lookup_possible:
+            required = (*MESSAGE_TOOLS, *additional_tools, *(SCOPE_TOOLS if scope_requested else ()))
             try:
-                await self.verify_scoped_message_catalogue(client, mcp_url, token)
+                if additional_tools or capture_requested or note_lookup_possible:
+                    available = await self.verify_scoped_message_catalogue(client, mcp_url, token, required=required)
+                    if capture_requested and available and set(CAPTURE_TOOLS) <= available:
+                        additional_tools += CAPTURE_TOOLS
+                    if note_lookup_possible and available and NOTE_READ_TOOL in available:
+                        additional_tools += (NOTE_READ_TOOL,)
+                else:
+                    await self.verify_scoped_message_catalogue(client, mcp_url, token)
             except RuntimeError as exc:
                 token_id = issued.get("token_id")
                 if isinstance(token_id, str) and token_id:
@@ -19295,7 +19697,7 @@ class AgentPBXTUI(App[None]):
                             "Temporary credential cleanup could not be verified."
                         ) from None
                 raise RuntimeError(f"Scoped MCP preflight failed for {agent_id}: {exc}") from None
-            tools = (*tools, *SCOPE_TOOLS)
+            tools = (*tools, *additional_tools, *(SCOPE_TOOLS if scope_requested else ()))
         override = codex_config_override(
             f"mcp_servers.{server}",
             {
@@ -19310,7 +19712,8 @@ class AgentPBXTUI(App[None]):
     @staticmethod
     async def verify_scoped_message_catalogue(
         client: httpx.AsyncClient, mcp_url: str, token: str,
-    ) -> None:
+        *, required: tuple[str, ...] = (*MESSAGE_TOOLS, *SCOPE_TOOLS),
+    ) -> set[str]:
         try:
             response = await client.post(
                 mcp_url.rstrip("/") + "/",
@@ -19332,9 +19735,10 @@ class AgentPBXTUI(App[None]):
             available = {tool["name"] for tool in payload["result"]["tools"]}
         except (httpx.HTTPError, KeyError, StopIteration, TypeError, ValueError):
             raise RuntimeError("the issued credential could not list managed tools") from None
-        missing = set((*MESSAGE_TOOLS, *SCOPE_TOOLS)) - available
+        missing = set(required) - available
         if missing:
             raise RuntimeError(f"the issued credential is missing {', '.join(sorted(missing))}")
+        return available
 
     async def relaunch_operator_root_codex(
         self,
@@ -20243,6 +20647,7 @@ class AgentPBXTUI(App[None]):
         *,
         model_preset: CodexModelPreset | None = None,
         without_workerbee: bool = False,
+        plugin_seat: bool = False,
     ) -> bool:
         """Resume a preserved identity on the configured managed runtime server.
 
@@ -20271,7 +20676,9 @@ class AgentPBXTUI(App[None]):
             source_mapping = await self.fetch_tmux_runtime_mapping_for_stop(agent_id)
         else:
             source_mapping = await self.fetch_tmux_runtime_mapping(agent_id)
-        if without_workerbee and (
+        if plugin_seat and source_mapping is not None:
+            return self.record_runtime_migration_failure(agent_id, "Plugin seat runtime was not vacant.")
+        if without_workerbee and not plugin_seat and (
             source_mapping is None or source_mapping.get("state") not in {"missing", "foreign"}
         ):
             return self.record_runtime_migration_failure(
@@ -20511,6 +20918,8 @@ class AgentPBXTUI(App[None]):
             )
         except RuntimeError as exc:
             return self.record_runtime_migration_failure(agent_id, str(exc))
+        if plugin_seat and message_override is None:
+            return self.record_runtime_migration_failure(agent_id, "Plugin seats require scoped Agent credentials.")
         if message_override is not None:
             if self.agent_type(agent) != OPERATOR_AGENT_TYPE:
                 overrides = [
@@ -20521,7 +20930,9 @@ class AgentPBXTUI(App[None]):
         env.update(message_env)
         if without_workerbee:
             overrides = [value for value in overrides if not value.startswith("mcp_servers.workerbee=")]
-            overrides.append(codex_config_override("mcp_servers.workerbee.enabled", False))
+            overrides.append(codex_config_override(
+                "mcp_servers.workerbee", {"enabled": False, "url": "http://127.0.0.1:1"},
+            ))
         env["PATH"] = codex_launch_path
         env["AGENT_PBX_RESUME_CODEX_SESSION_ID"] = session_id
         command = self.operator_resume_command(
@@ -20623,6 +21034,8 @@ class AgentPBXTUI(App[None]):
                     raise CodexSessionLeaseConflictError(
                         "resumed Codex pane opened the conversation lease dialog"
                     )
+                if plugin_seat:
+                    await self.wait_for_plugin_seat_prompt(pane_id, **runtime_kwargs)
                 panes = await asyncio.to_thread(tmux_support.list_panes, **runtime_kwargs)
                 pane = next((item for item in panes if item.pane_id == pane_id), None)
                 if pane is None:
@@ -29545,21 +29958,23 @@ class AgentPBXTUI(App[None]):
         self,
         *,
         agent_id: str | None = None,
-    ) -> None:
+        entity_label: str = "Operator",
+        graceful: bool = False,
+    ) -> bool:
         agent_id = agent_id or self.selected_operator_agent_id()
         if not agent_id:
-            return
+            return False
         agent = self.agents.get(agent_id) or {}
         metadata = agent.get("metadata") if isinstance(agent.get("metadata"), dict) else {}
         if metadata.get("launched_by") != "agent-pbx-tui":
             self.notify(
-                f"Refused to stop {agent_id}: it is not a TUI-managed Operator runtime.",
+                f"Refused to stop {agent_id}: it is not a TUI-managed {entity_label} runtime.",
                 severity="error",
             )
-            return
+            return False
         if agent_id in self.tmux_stop_in_progress_agent_ids:
             self.notify(f"A managed stop is already in progress for {agent_id}.")
-            return
+            return False
         self.tmux_stop_in_progress_agent_ids.add(agent_id)
         transaction_id = ""
         try:
@@ -29570,16 +29985,24 @@ class AgentPBXTUI(App[None]):
                     "mapping is available.",
                     severity="error",
                 )
-                return
-            mapping = await self.release_embedded_terminal_for_managed_stop(
-                agent_id,
-                mapping,
-            )
-            if mapping is None:
-                return
+                return False
+            if graceful:
+                # A read-only surface can be paused or stale while the catalog
+                # is open. Only a terminal writer needs a matching input target.
+                if mapping.get("writer_lease_active") or (
+                    self.embedded_terminal_agent_id == agent_id and self.visible_idle_draft_possible
+                ):
+                    self.notify("Clear or submit the draft, then return the seat to View.", severity="warning")
+                    return False
+                if self.embedded_terminal_agent_id == agent_id:
+                    await self.detach_embedded_tmux_terminal(release_lease=False)
+            else:
+                mapping = await self.release_embedded_terminal_for_managed_stop(agent_id, mapping)
+                if mapping is None:
+                    return False
             prepared = await self.prepare_managed_operator_stop(agent_id, mapping)
             if prepared is None:
-                return
+                return False
             transaction_id = str(prepared.get("transaction_id") or "").strip()
             prepared_mapping = (
                 prepared.get("mapping")
@@ -29591,7 +30014,7 @@ class AgentPBXTUI(App[None]):
                     f"Refused to stop {agent_id}: managed stop preparation was incomplete.",
                     severity="error",
                 )
-                return
+                return False
             if bool(prepared.get("requires_pane_stop")):
                 pane_id = str(prepared_mapping.get("pane_id") or "").strip()
                 lifecycle_target = await self.managed_tmux_lifecycle_target(
@@ -29605,8 +30028,29 @@ class AgentPBXTUI(App[None]):
                         "the runtime identity can be verified.",
                         severity="warning",
                     )
-                    return
-                if not await self.kill_tui_owned_operator_pane(
+                    return False
+                if graceful:
+                    try:
+                        capture = await asyncio.to_thread(
+                            tmux_support.capture_pane, lifecycle_target.pane_id, lines=0,
+                            **lifecycle_target.runtime_kwargs,
+                        )
+                        if not classify_codex_terminal_capture(capture).ready:
+                            raise ValueError("the Codex composer is no longer idle")
+                        await asyncio.to_thread(
+                            tmux_support.send_text, lifecycle_target.pane_id, "/exit",
+                            on_delivery_stage=lambda _stage: None,
+                            **lifecycle_target.runtime_kwargs,
+                        )
+                        deadline = time.monotonic() + 8
+                        while time.monotonic() < deadline and await asyncio.to_thread(
+                            tmux_support.pane_is_live, lifecycle_target.pane_id, **lifecycle_target.runtime_kwargs,
+                        ):
+                            await asyncio.sleep(0.25)
+                    except (OSError, ValueError, subprocess.SubprocessError, tmux_support.TmuxDeliveryError) as exc:
+                        self.notify(f"Plugin seat stop remains prepared: {exc}", severity="warning")
+                        return False
+                elif not await self.kill_tui_owned_operator_pane(
                     agent_id,
                     lifecycle_target=lifecycle_target,
                 ):
@@ -29615,19 +30059,21 @@ class AgentPBXTUI(App[None]):
                         "Agent or fork record was changed.",
                         severity="warning",
                     )
-                    return
+                    return False
             finalized = await self.finalize_managed_operator_stop(
                 agent_id,
                 transaction_id,
             )
             if finalized is None:
-                return
+                return False
             self.clear_operator_tmux_state(agent_id)
             self.save_settings()
+            if graceful:
+                return True
             finalized_agent = finalized.get("agent")
             if isinstance(finalized_agent, dict):
                 self.agents[agent_id] = finalized_agent
-            self.notify(f"Stopped and finalized managed Operator {agent_id}.")
+            self.notify(f"Stopped and finalized managed {entity_label} {agent_id}.")
             await self.refresh_agents()
             await self.maybe_record_ready_action_for_target(
                 agent_id,
@@ -29637,8 +30083,30 @@ class AgentPBXTUI(App[None]):
             )
             await self.refresh_events()
             await self.load_thread(agent_id)
+            return True
         finally:
             self.tmux_stop_in_progress_agent_ids.discard(agent_id)
+
+    async def wait_for_plugin_seat_prompt(self, pane_id: str, **runtime_kwargs) -> None:
+        deadline = time.monotonic() + 18
+        stable_pid = None
+        while time.monotonic() < deadline:
+            if not await asyncio.to_thread(tmux_support.pane_is_live, pane_id, **runtime_kwargs):
+                detail, _ = await self.retained_tmux_pane_failure(pane_id, **runtime_kwargs)
+                raise RuntimeError(detail)
+            before = await asyncio.to_thread(tmux_support.pane_root_pid, pane_id, **runtime_kwargs)
+            captured = await asyncio.to_thread(tmux_support.capture_pane, pane_id, lines=0, **runtime_kwargs)
+            after = await asyncio.to_thread(tmux_support.pane_root_pid, pane_id, **runtime_kwargs)
+            if self.codex_session_lease_conflict_detected(captured):
+                raise CodexSessionLeaseConflictError("resumed Codex pane opened the conversation lease dialog")
+            if before and before == after and classify_codex_terminal_capture(captured).ready:
+                if stable_pid == before:
+                    return
+                stable_pid = before
+            else:
+                stable_pid = None
+            await asyncio.sleep(0.3)
+        raise RuntimeError("The retained plugin seat did not reach an idle Codex prompt.")
 
     load_operator_campaigns = controller_method("_campaign_controller", "load_operator_campaigns")
 
@@ -33490,6 +33958,8 @@ class AgentPBXTUI(App[None]):
             self.apply_layout_class()
 
     def resolve_theme(self, theme_name: str) -> str:
+        if theme_name in self._catalog_controller.theme_names:
+            return theme_name
         return ui_theme_styles.resolve_theme_selector(theme_name, custom_name=self.custom_theme_name) or DEFAULT_TUI_THEME
 
     def save_settings(self) -> None:

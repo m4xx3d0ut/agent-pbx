@@ -16364,6 +16364,46 @@ async def test_tui_follow_up_exact_joplin_copy_force_executes_locally() -> None:
     assert message.text == ""
 
 
+@pytest.mark.parametrize("agent_type,table_id", [("caller", "agents"), ("operator", "operators")])
+async def test_roster_focus_during_refresh_waits_for_the_rendered_row(agent_type, table_id) -> None:
+    class QuietTUI(AgentPBXTUI):
+        async def on_mount(self):
+            pass
+
+    app = QuietTUI(server="http://127.0.0.1:1")
+    current = "codex-plugin-apbx" if agent_type == "caller" else "operator-new"
+    existing = "old-" + agent_type
+    async with app.run_test(size=(140, 44)) as pilot:
+        app.agents = {existing: {
+            "agent_id": existing, "agent_type": agent_type, "project": "fixture", "status": "online", "last_seen_at": 100.0,
+        }}
+        app.render_agents()
+        table = app.query_one("#" + table_id, DataTable)
+        assert existing in table.rows and current not in table.rows
+
+        # A fetch has published the new record, but the table is still showing the prior snapshot.
+        app.agents[current] = {
+            "agent_id": current, "agent_type": agent_type, "project": "fixture", "status": "online", "last_seen_at": 101.0,
+        }
+        if agent_type == "caller":
+            app.agents[current]["plugin_seat"] = {"state": "on", "display": {"badge": "APBX"}}
+        app.selected_agent_id = current
+        if agent_type == "caller":
+            await pilot.press("f1")
+        else:
+            app.action_focus_operators()
+            await pilot.pause()
+        assert app.focused is table
+
+        app.render_agents()
+        if agent_type == "caller":
+            await pilot.press("f1")
+        else:
+            app.action_focus_operators()
+            await pilot.pause()
+        assert str(table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value) == current
+
+
 async def test_tui_follow_up_joplin_action_uses_input_agent_not_cursor() -> None:
     app = AgentPBXTUI(server="http://127.0.0.1:8765")
     calls: list[tuple[str, str]] = []

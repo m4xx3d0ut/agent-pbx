@@ -162,6 +162,43 @@ async def request_writer(app, enable):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("foreign_writer,open_from_thread", [(False, False), (True, False), (False, True)])
+async def test_plugin_f4_takes_exact_writer_only_when_available(private_runtime, foreign_writer, open_from_thread):
+    app = TestTUI(server=SERVER, token=TOKEN, tmux_direct=True)
+    fixture = private_runtime
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=fixture.daemon), base_url=SERVER,
+    ) as client:
+        app.api_client = lambda: client
+        async with app.run_test(size=(144, 46)) as pilot:
+            app.agents[RECIPIENT] = fixture.store.get_agent(RECIPIENT) | {"plugin_seat": {
+                "state": "on", "display": {"name": "Fixture", "badge": "FIXTURE", "accent": "#559999"},
+            }}
+            surface = await show_target(app)
+            assert surface.read_only_client
+            assert not fixture.store.get_tmux_runtime_mapping(RECIPIENT)["writer_lease_active"]
+            assert "F4 take input" in str(app.query_one("#tmux-status", Static).renderable)
+            if foreign_writer:
+                fixture.store.acquire_tmux_writer_lease(RECIPIENT, client_id="foreign", ttl_seconds=30)
+            if open_from_thread:
+                app.activate_agent_tab("thread-tab")
+                await app.detach_embedded_tmux_terminal(release_lease=True)
+                await pilot.pause()
+            await pilot.press("f4")
+            for worker in list(app.workers):
+                if worker.name == "plugin-f4-input":
+                    await asyncio.wait_for(worker.wait(), timeout=3)
+            mapping = fixture.store.get_tmux_runtime_mapping(RECIPIENT)
+            expected_writer = "foreign" if foreign_writer else app.tmux_terminal_client_id
+            assert mapping["writer_client_id"] == expected_writer
+            assert surface.read_only_client is foreign_writer
+            assert surface.process.writes == []
+            if not foreign_writer:
+                await pilot.press("x")
+                assert surface.process.writes == [b"x"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("attempts,width,expected", [(1, 0, False), (1, 80, True), (2, 80, True)])
 async def test_native_attach_retries_layout_and_requires_nonzero_size(
     attempts, width, expected,
@@ -565,6 +602,45 @@ def watch_takeovers(app, monkeypatch):
 
     monkeypatch.setattr(app, "run_async_worker", track)
     return workers
+
+
+@pytest.mark.asyncio
+async def test_plugin_welcome_is_an_explicit_unsubmitted_native_draft(private_runtime, monkeypatch):
+    fixture = private_runtime
+    app = TestTUI(server=SERVER, token=TOKEN, tmux_direct=True)
+    workers = watch_takeovers(app, monkeypatch)
+    seat = {
+        "agent_id": RECIPIENT, "namespace": "fixture", "state": "on",
+        "artifact": "a" * 64, "codex_session_id": RECIPIENT,
+        "display": {"name": "Fixture", "badge": "FIXTURE", "accent": "#559999"},
+        "help": {"summary": "Read the fixture status.", "examples": [{"prompt": "Show status", "description": "Inspect"}]},
+    }
+    monkeypatch.setattr(app, "open_agent_latest", AsyncMock(return_value=True))
+    monkeypatch.setattr(app, "slash_command_entries", lambda: [
+        SimpleNamespace(title="/fixture status", help="Open the fixture's status"),
+    ])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=fixture.daemon), base_url=SERVER,
+    ) as client:
+        app.api_client = lambda: client
+        async with app.run_test(size=(144, 46)) as pilot:
+            app.agents[RECIPIENT] = fixture.store.get_agent(RECIPIENT) | {"plugin_seat": seat}
+            app.plugin_seats = [seat]
+            surface = await show_target(app)
+            initial = surface.process
+            await app.open_plugin_help(RECIPIENT)
+            assert not workers and not initial.writes
+            assert await pilot.click("#plugin-help-codex")
+            for _ in range(20):
+                if workers:
+                    break
+                await pilot.pause(0.05)
+            assert len(workers) == 1
+            await asyncio.wait_for(workers[0].wait(), timeout=5)
+            [draft] = surface.process.writes
+            assert draft.startswith(b"\x1b[200~") and draft.endswith(b"\x1b[201~")
+            assert b"/fixture status" in draft and b"Show status" in draft
+            assert b"\r" not in draft and b"\n" not in draft and not initial.writes
 
 
 @pytest.mark.parametrize("first", ["key", "priority-key", "paste"])

@@ -186,7 +186,7 @@ def test_store_schema_and_transaction_inventory_are_versioned() -> None:
         == _checker().collect_extracted_module_inventory()
     )
     assert contract["store_contract"] == _checker().collect_store_contract()
-    assert contract["store_contract"]["schema_version"] == 46
+    assert contract["store_contract"]["schema_version"] == 47
     assert len(contract["store_contract"]["begin_immediate_methods"]) == 36
     assert len(contract["store_contract"]["method_declarations"]) == 369
     assert contract["store_contract"]["connection"] == {
@@ -218,7 +218,7 @@ def test_tui_widget_action_tab_and_keymap_ownership_is_versioned() -> None:
     assert expected == actual
     assert expected["schema"] == "agent-pbx.tui-compatibility-contract/v1"
     assert expected["widget_owner"] == "AgentPBXTUI.compose"
-    assert len(expected["widgets"]) == 248
+    assert len(expected["widgets"]) == 251
     assert {
         "dm-scope-banner:Button",
         "agent-actions:HorizontalScroll",

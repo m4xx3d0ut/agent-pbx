@@ -64,6 +64,18 @@ from .workerbee_controlled_run import (
 from .workerbee_controlled_run_executor import WorkerBeeControlledRunExecutor
 from .workerbee_switcher import WorkerBeeSwitchService
 from .events import EventClientRegistry, EventStreamService
+from .agent_plugins.campaigns import PluginCampaigns
+from .agent_plugins.routes import register_plugin_routes
+from .agent_plugins.catalog_routes import register_catalog_routes
+from .agent_plugins.seats import PluginSeats
+from .agent_plugins.workspaces import PluginWorkspaces
+from .agent_plugins.note_reader import NOTE_SCOPES_ENV, PluginNoteReader
+from .agent_plugins.runner import IsolatedRunner
+from .agent_plugins.service import InputProvider, PluginService
+from .agent_plugins.sources import QualifiedSourceSupervisor
+from .scheduler_adapter import configured_scheduler
+from .demo.capture_broker import CaptureBroker, CaptureProfile, PLUGIN_ID as CAPTURE_PLUGIN_ID
+from .demo.capture_routes import register_capture_routes
 from .api_routes import (
     ApiServices,
     EvidenceExportService,
@@ -205,6 +217,11 @@ def create_app(
     config: ServerConfig | None = None,
     *,
     workerbee_development_adapter: WorkerBeeDevelopmentAdapter | None = None,
+    plugin_runner: IsolatedRunner | None = None,
+    plugin_inputs: dict[str, InputProvider] | None = None,
+    plugin_source_root: Path | None = None,
+    plugin_source_supervisor: QualifiedSourceSupervisor | None = None,
+    plugin_daemon_owner: bool = False,
 ) -> FastAPI:
     resolved_config = config or ServerConfig()
     edge_config = resolved_config.workerbee_managed_edge
@@ -223,6 +240,14 @@ def create_app(
     )
     store = Store(resolved_config.db_path)
     store.init()
+    plugins = PluginService(
+        resolved_config.db_path,
+        enabled=resolved_config.agent_plugins_enabled,
+        runner=plugin_runner,
+        providers=plugin_inputs,
+        source_root=plugin_source_root,
+        source_supervisor=plugin_source_supervisor,
+    )
     joplin_config = JoplinConfig(
         api_url=resolved_config.joplin_api_url,
         token=resolved_config.joplin_token,
@@ -312,14 +337,15 @@ def create_app(
             operations=operations,
             host_commands=commands,
         )
-    mcp_asgi_app, mcp_server = create_mcp_asgi_app(
-        store,
-        resolved_config,
-        joplin,
-        pull_requests=pull_requests,
-        issues=issues,
-        messaging=messaging,
-        scope_permissions=scope_permissions,
+    scheduler = (
+        configured_scheduler(store, resolved_config.db_path.parent, plugins.continuations)
+        if plugin_daemon_owner and messaging is not None and plugins.continuations is not None
+        else None
+    )
+    plugin_campaigns = (
+        PluginCampaigns(plugins.continuations, messaging)
+        if plugin_daemon_owner and plugins.continuations is not None
+        and messaging is not None and messaging.scopes is not None else None
     )
     workerbee = WorkerBeeStatusService(
         workerbee_bin=resolved_config.workerbee_bin,
@@ -407,6 +433,48 @@ def create_app(
         argument_scope=workerbee_projects.require_default_arguments if workerbee_projects else None,
         **gateway_defaults,
     )
+    seats = (
+        PluginSeats(store, plugins.repository)
+        if resolved_config.agent_plugins_enabled and plugin_daemon_owner and messaging is not None
+        else None
+    )
+    if seats is not None and scope_permissions is not None:
+        scope_permissions.seat_artifact = seats.scope_artifact
+    capture_path = os.getenv("AGENT_PBX_CAPTURE_PROFILE", "")
+    capture = None
+    if capture_path and seats is not None and not resolved_config.lan_bound:
+        def capture_artifact():
+            return next((row["digest"] for row in plugins.repository.installed_packages()
+                         if row["plugin_id"] == CAPTURE_PLUGIN_ID), None)
+        capture = CaptureBroker(resolved_config.db_path.parent, store, CaptureProfile.load(capture_path),
+                                capture_artifact, seat_admission=seats.capture_admission)
+        seats.has_capture_jobs = capture.has_open_jobs
+    plugin_workspaces = (
+        PluginWorkspaces(seats, workerbee_projects)
+        if seats is not None and workerbee_projects is not None and not resolved_config.lan_bound
+        else None
+    )
+    note_policy = os.getenv(NOTE_SCOPES_ENV, "")
+    plugin_notes = (
+        PluginNoteReader(store, joplin, seats, note_policy)
+        if note_policy and seats is not None and not resolved_config.lan_bound and joplin.config.configured
+        else None
+    )
+    mcp_asgi_app, mcp_server = create_mcp_asgi_app(
+        store,
+        resolved_config,
+        joplin,
+        pull_requests=pull_requests,
+        issues=issues,
+        messaging=messaging,
+        scope_permissions=scope_permissions,
+        continuations=plugins.continuations if plugin_daemon_owner else None,
+        plugin_campaigns=plugin_campaigns,
+        plugin_workspaces=plugin_workspaces,
+        scheduler=scheduler,
+        capture=capture,
+        plugin_notes=plugin_notes,
+    )
     workerbee_gateway_app = create_workerbee_gateway_app(workerbee_gateway)
 
     workerbee_switcher = WorkerBeeSwitchService(
@@ -420,6 +488,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         async with AsyncExitStack() as stack:
+            if capture is not None:
+                async def close_capture():
+                    await asyncio.to_thread(capture.close)
+                stack.push_async_callback(close_capture)
+            await stack.enter_async_context(plugins.lifespan(daemon_owner=plugin_daemon_owner))
             await stack.enter_async_context(workerbee_switcher.controller_lifespan())
             await stack.enter_async_context(mcp_server.session_manager.run())
             await stack.enter_async_context(workerbee_gateway_app.session_manager.run())
@@ -431,7 +504,8 @@ def create_app(
                     stack.callback(scoped.cutover.stop)
                     await stack.enter_async_context(scoped.transport.session_manager.run())
                     if scoped.cutover.posture()["admission"] == "open":
-                        await asyncio.to_thread(reconcile_workerbee_gateway_startup, store, scoped.gateway)
+                        delegated = plugin_workspaces.lease_references(scoped.scope.project_id) if plugin_workspaces else None
+                        await asyncio.to_thread(reconcile_workerbee_gateway_startup, store, scoped.gateway, delegated)
             smoke_task: asyncio.Task[None] | None = None
             joplin_sync_task: asyncio.Task[None] | None = None
             if resolved_config.debug_smoke:
@@ -457,6 +531,8 @@ def create_app(
             await app.state.codex_event_bridge.start()
             if workerbee_switcher.admission_open:
                 await app.state.workerbee_controlled_run_executor.start()
+            if scheduler is not None:
+                await stack.enter_async_context(scheduler.lifecycle())
             message_task = asyncio.create_task(messaging.run()) if messaging is not None else None
             try:
                 yield
@@ -491,6 +567,7 @@ def create_app(
     )
     app.state.config = resolved_config
     app.state.store = store
+    app.state.agent_plugins = plugins
 
     if messaging is not None:
         register_messaging_issuer(app, messaging)
@@ -650,6 +727,17 @@ def create_app(
     )
 
     register_operator_routes(app)
+    if resolved_config.agent_plugins_enabled:
+        if seats is not None:
+            messaging.seat_credentials_admitted = seats.credentials_admitted
+            app.state.plugin_seats = seats
+        register_plugin_routes(app, plugins, plugin_campaigns, seats, plugin_workspaces)
+        register_catalog_routes(app, plugins, seats, plugin_campaigns, scheduler)
+    if scheduler is not None:
+        scheduler.delivery = app.state.operator_service.idle_target_delivery
+        scheduler.register_routes(app)
+    if capture is not None:
+        register_capture_routes(app, capture)
 
     register_evidence_routes(app, app.state.api_services)
 

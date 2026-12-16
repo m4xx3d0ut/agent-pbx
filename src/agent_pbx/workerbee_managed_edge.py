@@ -42,6 +42,7 @@ OSS_EXEC_COMPLETION_BUDGET_MS = 60_000
 CAPABILITIES = "workerbee_v1_capabilities"
 PROJECT_STATUS = "workerbee_v1_project_status"
 PROOF_TTL_MS = 15_000
+PROJECT_STATUS_COMPLETION_MS = 10_000
 RECEIPT_LIMIT = 4096
 MCP_VERSION = "2025-03-26"
 MAX_RESPONSE_BYTES = 32_768
@@ -396,6 +397,9 @@ class EdgeReadRequest(EdgeRecord):
     project: ProjectName | None = None
     oss_scope: OssEffectScope | None = None
 
+    def status_deadline_ms(self) -> int:
+        return min(self.proof.expires_ms, self.proof.issued_ms + PROJECT_STATUS_COMPLETION_MS)
+
 
 class EdgeProjectStatus(EdgeRecord):
     project: ProjectName
@@ -613,6 +617,8 @@ class ManagedEdge:
         with self.upstream() as upstream:
             if upstream.observe() != proof.observation:
                 raise EdgeRefusal("managed edge observed upstream or inventory changed")
+            if request.operation == PROJECT_STATUS and self.clock() >= request.status_deadline_ms():
+                raise EdgeRefusal("managed project status cutoff expired")
             self._consume(proof, effect=False)
             read_tools = getattr(upstream, "read_tools", None)
             if not callable(read_tools):
@@ -632,6 +638,8 @@ class ManagedEdge:
             result.check_scope(request)
             if upstream.observe() != proof.observation:
                 raise EdgeRefusal("managed edge observation changed during the read")
+            if request.operation == PROJECT_STATUS and self.clock() >= request.status_deadline_ms():
+                raise EdgeRefusal("managed project status result is late")
             return result
 
     def _oss_scope_held(self, scope: OssEffectScope) -> bool:
@@ -955,6 +963,38 @@ class EdgeClient:
 
     def read(self, request: EdgeReadRequest) -> EdgeReadResult:
         self._require_proof_channel(request.proof)
+        if request.operation != PROJECT_STATUS:
+            return self._read_result(request)
+
+        sock = self.connection.sock
+        now = self.clock()
+        cutoff_ms = request.status_deadline_ms()
+        if sock is None or not request.proof.issued_ms <= now < cutoff_ms:
+            raise EdgeRefusal("managed project status cutoff expired")
+
+        previous_timeout = sock.gettimeout()
+        sock.settimeout((cutoff_ms - now) / 1000)
+
+        def expire():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        deadline = Timer(max(0, (cutoff_ms - self.clock()) / 1000), expire)
+        deadline.start()
+        try:
+            result = self._read_result(request)
+            if self.clock() >= cutoff_ms:
+                raise EdgeRefusal("managed project status result is late")
+            return result
+        finally:
+            deadline.cancel()
+            deadline.join()
+            if self.connection.sock is sock:
+                sock.settimeout(previous_timeout)
+
+    def _read_result(self, request: EdgeReadRequest) -> EdgeReadResult:
         result = EdgeReadResult.model_validate(self._tool(READ, request))
         result.check_scope(request)
         return result

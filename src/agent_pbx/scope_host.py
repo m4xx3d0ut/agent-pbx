@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import selectors
 import signal
 import subprocess
@@ -21,6 +22,10 @@ class HostOperation:
     roots: tuple[Path, ...]
     # None is an explicit owner policy allowing any native executable.
     executables: tuple[Path, ...] | None
+    requesters: frozenset[str] | None = None
+
+    def allows(self, agent_id: str) -> bool:
+        return self.requesters is None or agent_id in self.requesters
 
     def scope(self) -> dict[str, Any]:
         return {
@@ -112,7 +117,8 @@ def configured_host_operations() -> dict[str, HostOperation]:
     for name, data in document["operations"].items():
         if (
             not OPERATION_NAME.fullmatch(name) or not isinstance(data, dict)
-            or set(data) != {"working_roots", "executables"}
+            or not {"working_roots", "executables"} <= data.keys()
+            or data.keys() - {"working_roots", "executables", "requesters"}
             or not isinstance(data["working_roots"], list) or not data["working_roots"]
             or not (data["executables"] == "any" or isinstance(data["executables"], list))
         ):
@@ -124,5 +130,12 @@ def configured_host_operations() -> dict[str, HostOperation]:
             None if data["executables"] == "any"
             else tuple(sorted({canonical_path(value) for value in data["executables"]}))
         )
-        result[name] = HostOperation(roots, executables)
+        requesters = data.get("requesters")
+        if "requesters" in data and (
+            not isinstance(requesters, list) or len(requesters) > 128
+            or any(not isinstance(agent, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,120}", agent)
+                   for agent in requesters)
+        ):
+            raise ValueError("Invalid host operation requester list")
+        result[name] = HostOperation(roots, executables, None if requesters is None else frozenset(requesters))
     return result

@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent PBX plugin manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version",
+    "plugin_id",
+    "display",
+    "requested_capabilities",
+    "config_schema"
+  ],
+  "properties": {
+    "api_version": {
+      "const": "agent-pbx.agent-plugin/v1"
+    },
+    "plugin_id": {
+      "type": "string",
+      "maxLength": 100,
+      "pattern": "^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)+$"
+    },
+    "display": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "badge",
+        "accent"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "badge": {
+          "type": "string",
+          "pattern": "^[A-Z0-9]{2,10}$"
+        },
+        "accent": {
+          "type": "string",
+          "pattern": "^#[A-Fa-f0-9]{6}$"
+        }
+      }
+    },
+    "requested_capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 2,
+      "items": {
+        "enum": [
+          "pbx.project.workerbee_catalog_summary",
+          "pbx.project.opportunity_inbox"
+        ]
+      }
+    },
+    "config_schema": {
+      "type": "object"
+    },
+    "help": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary", "examples"],
+      "properties": {
+        "summary": {"type": "string", "minLength": 1, "maxLength": 600},
+        "examples": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["prompt", "description"],
+            "properties": {
+              "prompt": {"type": "string", "minLength": 1, "maxLength": 240},
+              "description": {"type": "string", "minLength": 1, "maxLength": 200}
+            }
+          }
+        }
+      }
+    },
+    "managed_agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "api_version",
+        "namespace",
+        "workspace_kind",
+        "capabilities",
+        "commands"
+      ],
+      "properties": {
+        "api_version": {
+          "const": "agent-pbx.managed-plugin-agent/v1"
+        },
+        "namespace": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-z][a-z0-9-]*$"
+        },
+        "workspace_kind": {
+          "enum": [
+            "project",
+            "owner-local"
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 4,
+          "items": {
+            "enum": [
+              "scoped_messaging",
+              "campaign_handoff",
+              "project_workspace",
+              "schedule"
+            ]
+          }
+        },
+        "commands": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "description",
+              "view"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 32,
+                "pattern": "^[a-z][a-z0-9-]*$"
+              },
+              "description": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100
+              },
+              "view": {
+                "enum": [
+                  "status",
+                  "schedule",
+                  "history",
+                  "acceptance",
+                  "inbox"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

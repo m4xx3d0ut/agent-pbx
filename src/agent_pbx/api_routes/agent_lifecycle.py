@@ -419,6 +419,10 @@ def register_agent_lifecycle_routes(
     async def register_agent(
         request: AgentRegisterRequest, store: Any = Depends(get_store)
     ) -> dict[str, object]:
+        if resolved_config.agent_plugins_enabled and request.agent_id.casefold().startswith(("plugin-", "codex-plugin-")):
+            plugin_seats = getattr(app.state, "plugin_seats", None)
+            if plugin_seats is None or not plugin_seats.may_register(request):
+                raise HTTPException(status_code=409, detail="plugin identifiers are daemon-owned")
         if request.agent_type == "caller":
             request = request.model_copy(
                 update={"metadata": enrich_codex_session_metadata(request.metadata)}
@@ -590,6 +594,13 @@ def register_agent_lifecycle_routes(
         agent = store.get_agent(agent_id)
         if agent is None:
             raise HTTPException(status_code=404, detail="agent not registered")
+        plugin_seats = getattr(app.state, "plugin_seats", None)
+        if plugin_seats is not None:
+            seat_state = plugin_seats.state_for(agent_id)
+            if seat_state is not None and (
+                not delete_thread or seat_state != "off" or store.get_tmux_runtime_mapping(agent_id) is not None
+            ):
+                raise HTTPException(status_code=409, detail="stop the managed seat before selecting Purge Agent")
         dismissed = store.dismiss_agent(agent_id, delete_thread=delete_thread)
         if dismissed is None:
             raise HTTPException(status_code=404, detail="agent not registered")

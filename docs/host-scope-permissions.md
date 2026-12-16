@@ -117,7 +117,8 @@ Use this provider only for identities the owner has admitted to host work.
   "operations": {
     "local_dev_command": {
       "working_roots": ["/path/to/approved/worktree"],
-      "executables": ["/usr/bin/git"]
+      "executables": ["/usr/bin/git"],
+      "requesters": ["codex-my-project"]
     }
   }
 }
@@ -142,3 +143,11 @@ bounded output and runtime. Keep credentials out of command arguments and
 results. Changes to WorkerBee backend selection do not change the local
 host approval ledger. Verify the session's managed request tools after any
 launch or credential change.
+
+An operation can limit access to named managed IDs with `requesters`. Omit it
+to continue using the daemon's requester list for that operation. Owners can
+enroll a managed plugin seat by adding its exact Agent ID to those lists.
+The seat must be On and have its retained thread bound. Host command grants
+for plugin seats include the active package digest. Review a fresh request
+after a plugin package changes. Public plugin installations start with host
+execution unconfigured.

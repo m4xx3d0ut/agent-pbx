@@ -110,6 +110,7 @@ class AgentMessagingService:
         self.path = path
         self.orchestrator = orchestrator
         self.audience = audience
+        self.seat_credentials_admitted = None
         self.codex_queue = codex_queue
         self.delivery = IdleTargetDeliveryService(store)
         path.touch(mode=0o600, exist_ok=True)
@@ -149,6 +150,8 @@ class AgentMessagingService:
                 yield conn
 
     def issue(self, agent_id: str, thread: str) -> dict[str, str]:
+        if self.seat_credentials_admitted is not None and not self.seat_credentials_admitted(agent_id):
+            raise ValueError("managed plugin seat is not admitted for messaging")
         agent = self.store.get_agent(agent_id)
         if not agent or not thread or thread != session_id(agent):
             raise ValueError("managed Agent session does not match the registered Codex thread")
@@ -165,7 +168,10 @@ class AgentMessagingService:
             or len(record.allowed_agent_ids) != 1
         ):
             return None
-        agent = self.store.get_agent(record.allowed_agent_ids[0])
+        agent_id = record.allowed_agent_ids[0]
+        if self.seat_credentials_admitted is not None and not self.seat_credentials_admitted(agent_id):
+            return None
+        agent = self.store.get_agent(agent_id)
         if not agent or not record.client_id or session_id(agent) != record.client_id:
             return None
         return MessagingIdentity(agent["agent_id"], record.client_id, agent["agent_type"], record.token_id)
@@ -379,7 +385,8 @@ class AgentMessagingService:
     def send(self, identity: MessagingIdentity, *, recipient_id: str, message: str,
              message_id: str, reply_to: str | None = None,
              assignment_id: str | None = None,
-             scope_request_id: str | None = None) -> dict[str, Any]:
+             scope_request_id: str | None = None,
+             expected_recipient_session: str | None = None) -> dict[str, Any]:
         message_id = message_uuid(message_id)
         reply_to = message_uuid(reply_to) if reply_to else None
         body = message.strip()
@@ -393,6 +400,8 @@ class AgentMessagingService:
             raise ValueError("sender session changed")
         if not recipient or not session_id(recipient):
             raise ValueError("recipient has no registered Codex thread")
+        if expected_recipient_session is not None and session_id(recipient) != expected_recipient_session:
+            raise ValueError("recipient session changed")
         scope_request_id = message_uuid(scope_request_id) if scope_request_id is not None else None
         if scope_request_id is None:
             self._authorize(sender, recipient, reply_to)

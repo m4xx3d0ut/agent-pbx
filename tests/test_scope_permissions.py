@@ -235,6 +235,42 @@ def test_bound_host_command_requires_owner_and_does_not_repeat(fixture, tmp_path
     assert sum(event["type"] == "exec_started" for event in scopes.review()["events"]) == 1
 
 
+def test_host_operation_requester_restriction_and_seat_revision(fixture, tmp_path):
+    _, store, _, _ = fixture
+    seat = MessagingIdentity("codex-plugin-rosie", "retained", "caller")
+    store.register_agent(AgentRegisterRequest(
+        agent_id=seat.agent_id, project="rosie",
+        metadata={"cwd": str(tmp_path), "codex_session_id": seat.session_id},
+    ))
+    executable = Path("/usr/bin/pwd").resolve()
+    operation = HostOperation((tmp_path,), (executable,), frozenset({seat.agent_id}))
+    scopes = ScopePermissions(
+        store, tmp_path / "seat-scopes.sqlite", frozenset({seat.agent_id, CALLER.agent_id}),
+        lambda _: {}, cluster_identity="", operations={"check": operation.scope()},
+        host_commands={"check": operation},
+    )
+    assert scopes.operation_catalog(CALLER)["operations"] == {}
+    with pytest.raises(ValueError, match="unavailable"):
+        scopes.request(CALLER, "check", "probe", str(uuid4()), argv=[str(executable)], cwd=str(tmp_path))
+    artifact = ["a" * 64]
+    scopes.seat_artifact = lambda agent, thread: artifact[0]
+    request = scopes.request(seat, "check", "probe", str(uuid4()), argv=[str(executable)], cwd=str(tmp_path))
+    assert request["scope"]["seat_artifact"] == artifact[0]
+    scopes.decide(request["id"], request["digest"], "once", OWNER)
+    artifact[0] = "b" * 64
+    with pytest.raises(ValueError, match="different session or workspace"):
+        scopes.execute(seat, request["id"])
+    replacement = scopes.request(
+        seat, "check", "Verify updated seat", str(uuid4()),
+        argv=[str(executable)], cwd=str(tmp_path),
+    )
+    scopes.decide(replacement["id"], replacement["digest"], "once", OWNER)
+    finished = scopes.execute(seat, replacement["id"])
+    assert finished["result"] == {"exit_code": 0, "output": str(tmp_path) + "\n"}
+    assert scopes.execute(seat, replacement["id"]) == finished
+    assert sum(event["type"] == "exec_started" for event in scopes.review()["events"]) == 1
+
+
 @pytest.mark.asyncio
 async def test_scope_read_provider_can_wait_for_the_mcp_event_loop(fixture):
     open_service, store, _, _ = fixture

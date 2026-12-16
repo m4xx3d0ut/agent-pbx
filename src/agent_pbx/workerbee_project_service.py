@@ -81,6 +81,8 @@ class WorkerBeeProjectService:
     def __init__(self, root, scope, edge_config, *, store, gateway_defaults):
         self.scope = scope
         self.store = store
+        self.delegated_binding = None
+        self.delegated_lease = None
         self.cutover = WorkerBeeProjectCutover(
             root, scope.project_id, scope.source_root
         )
@@ -92,6 +94,8 @@ class WorkerBeeProjectService:
         self.workspaces = ManagedEdgeWorkspaceService(
             self.cutover.root / "workspaces", edge=self.edge
         )
+        defaults = dict(gateway_defaults)
+        self._validate_binding_projection = defaults.pop("binding_validated", None)
         self.gateway = WorkerBeeGatewayService(
             self.cutover.root / "gateway",
             self.registry,
@@ -99,10 +103,17 @@ class WorkerBeeProjectService:
             project_id=scope.project_id,
             project_route=self.cutover.project_route,
             binding_scope=self.require_binding,
-            **gateway_defaults,
+            binding_validated=self._record_binding_validation,
+            **defaults,
         )
         self.transport = create_workerbee_gateway_app(self.gateway)
         self.gateway_prefix = f"/workerbee-project-mcp/{scope.project_id}"
+
+    def _record_binding_validation(self, lease, binding) -> None:
+        if self.delegated_lease and self.delegated_lease(self.scope.project_id, lease, binding):
+            return
+        if self._validate_binding_projection is not None:
+            self._validate_binding_projection(lease, binding)
 
     @property
     def namespace(self) -> str:
@@ -120,7 +131,11 @@ class WorkerBeeProjectService:
             raise _denied("The Agent is outside the owner-approved project checkout.")
 
     def require_binding(self, agent_id: str, binding_id: str) -> None:
-        self.require_member(agent_id)
+        if not (
+            self.delegated_binding is not None
+            and self.delegated_binding(self.scope.project_id, agent_id, binding_id)
+        ):
+            self.require_member(agent_id)
         binding = _binding(self.workspaces, binding_id)
         if (
             binding.project != self.namespace

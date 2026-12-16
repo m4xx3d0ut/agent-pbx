@@ -147,7 +147,8 @@ async def test_managed_launch_prepares_only_backend_independent_pbx_config(monke
                 raise_for_status=lambda: None,
             )
 
-    tui = SimpleNamespace(token="synthetic-controller", api_client=FakeClient)
+    tui = SimpleNamespace(token="synthetic-controller", api_client=FakeClient, capture_panel_enabled=False,
+                          dm_scope_review_enabled=False)
     target = "http://127.0.0.1:8765/mcp"
     override, env = await AgentPBXTUI.prepare_agent_message_launch(
         tui, ROOT, "caller-thread", target, caller=True,
@@ -192,6 +193,8 @@ async def test_scoped_restart_checks_the_issued_credential_catalogue(tmp_path, m
 
         tui = SimpleNamespace(
             token=token, api_client=Client,
+            capture_panel_enabled=False,
+            dm_scope_review_enabled=False,
             verify_scoped_message_catalogue=AgentPBXTUI.verify_scoped_message_catalogue,
         )
         if daemon_scope_enabled:

@@ -377,6 +377,9 @@
   "widgets": [
     "attention:Static",
     "dm-scope-banner:Button",
+    "plugin-attention:Static",
+    "demo-capture-banner:Button",
+    "kronos-banner:Button",
     "main:Horizontal",
     "left:Vertical",
     "agents-title:Static",

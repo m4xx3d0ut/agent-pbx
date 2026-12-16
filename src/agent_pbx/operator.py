@@ -3249,6 +3249,8 @@ class OperatorService:
         purpose: str,
         delivery: str = "auto",
         metadata: dict[str, Any] | None = None,
+        expected_codex_session_id: str | None = None,
+        before_send: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Deliver a bounded, audited root-Operator message to an exact caller."""
 
@@ -3309,6 +3311,8 @@ class OperatorService:
             request_id=request_id,
             source="operator_direct_caller",
             payload=payload,
+            expected_codex_session_id=expected_codex_session_id,
+            before_send=before_send,
         )
         command_payload = (
             command.get("payload") if isinstance(command.get("payload"), dict) else {}
@@ -4352,6 +4356,10 @@ class OperatorService:
         criteria: list[str],
         assignments: list[OperatorAssignmentCreate | dict[str, Any]],
         delivery: str = "auto",
+        campaign_id: str | None = None,
+        origin: dict[str, Any] | None = None,
+        expected_caller_sessions: Mapping[str, str] | None = None,
+        before_send: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         operator = self._require_operator(operator_agent_id)
         logical_operator_id = self._logical_operator_agent_id(operator)
@@ -4374,6 +4382,8 @@ class OperatorService:
             objective=objective,
             criteria=criteria,
             assignments=assignment_payloads,
+            campaign_id=campaign_id,
+            origin=origin,
         )
         for assignment in campaign["assignments"]:
             message = self._initial_assignment_message(
@@ -4392,6 +4402,10 @@ class OperatorService:
                         message=message,
                         purpose=f"Campaign assignment: {campaign['title']}",
                         delivery=delivery,
+                        expected_codex_session_id=(expected_caller_sessions or {}).get(
+                            assignment["target_agent_id"]
+                        ),
+                        before_send=before_send,
                         metadata={
                             "campaign_id": campaign["campaign_id"],
                             "assignment_id": assignment["assignment_id"],
@@ -5346,6 +5360,7 @@ class OperatorService:
         source: str,
         payload: Mapping[str, Any],
         before_send: Callable[[], bool] | None = None,
+        expected_codex_session_id: str | None = None,
     ) -> dict[str, Any]:
         entity_id = str(target.get("agent_id") or "").strip()
         result = self.idle_target_delivery.deliver(
@@ -5356,6 +5371,7 @@ class OperatorService:
                 requested_delivery=requested_delivery,
                 source=source,
                 payload=payload,
+                expected_codex_session_id=expected_codex_session_id,
                 before_send=before_send,
             )
         )

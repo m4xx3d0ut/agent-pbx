@@ -12,6 +12,7 @@ import shutil
 import ssl
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -21,11 +22,16 @@ from agent_pbx.api import create_app
 from agent_pbx.config import ServerConfig
 from agent_pbx.workerbee_managed_edge import (
     MCP_VERSION,
+    PROJECT_STATUS,
+    PROJECT_STATUS_COMPLETION_MS,
     PROJECT_TOOLS,
     PROOF_TTL_MS,
     EdgeClient,
     EdgeIdentity,
     EdgeObservation,
+    EdgeProjectStatus,
+    EdgeReadRequest,
+    EdgeReadResult,
     EdgeRefusal,
     ManagedEdge,
     RestoreRequest,
@@ -286,6 +292,48 @@ def stage(proof):
 
 def observation(owner):
     return owner.measure(owner.current, owner.handles[owner.current], owner.generation)
+
+
+def test_running_project_status_can_exceed_the_connect_timeout(edges, monkeypatch):
+    owner, _, oss, _ = edges
+    monkeypatch.setattr(DisposableUpstream, "read_tools",
+                        lambda _: EdgeReadResult(tools=[PROJECT_STATUS]), raising=False)
+
+    def status(_, project):
+        time.sleep(3.2)
+        return EdgeProjectStatus(project=project, state="running")
+
+    monkeypatch.setattr(DisposableUpstream, "project_status", status, raising=False)
+    with client(oss) as channel:
+        proof = channel.verify(observation(owner).identity)
+        request = EdgeReadRequest(proof=proof, operation=PROJECT_STATUS, project="cp2-project")
+        assert channel.read(request).status == EdgeProjectStatus(project="cp2-project", state="running")
+        assert channel.connection.sock.gettimeout() == 3
+        with pytest.raises(EdgeRefusal):
+            channel.read(request)
+
+
+def test_project_status_reply_at_cutoff_is_refused_and_cannot_be_replayed(edges, monkeypatch):
+    owner, clock, oss, _ = edges
+    monkeypatch.setattr(DisposableUpstream, "read_tools",
+                        lambda _: EdgeReadResult(tools=[PROJECT_STATUS]), raising=False)
+    calls = []
+
+    def status(_, project):
+        calls.append(project)
+        clock.value += PROJECT_STATUS_COMPLETION_MS
+        return EdgeProjectStatus(project=project, state="running")
+
+    monkeypatch.setattr(DisposableUpstream, "project_status", status, raising=False)
+    with client(oss) as channel:
+        proof = channel.verify(observation(owner).identity)
+        request = EdgeReadRequest(proof=proof, operation=PROJECT_STATUS, project="cp2-project")
+        with pytest.raises(EdgeRefusal):
+            channel.read(request)
+        assert channel.connection.sock.gettimeout() == 3
+        with pytest.raises(EdgeRefusal, match="cutoff expired"):
+            channel.read(request)
+    assert calls == ["cp2-project"]
 
 
 def test_stage_round_trip_and_exact_rollback(edges):

@@ -178,6 +178,7 @@ class WorkerBeeBindingProjectionService:
 def reconcile_workerbee_gateway_startup(
     store: Store,
     gateway: WorkerBeeGatewayService,
+    delegated_references: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Revoke active leases that no durable Agent record still references."""
 
@@ -195,7 +196,7 @@ def reconcile_workerbee_gateway_startup(
         ).strip()
         for agent in store.list_agents(include_hidden=True)
     }
-    result = reconcile(references)
+    result = reconcile(references | dict(delegated_references or {}))
     if int(result.get("revoked_count") or 0):
         store.append_event(
             "workerbee_gateway_startup_reconciled",

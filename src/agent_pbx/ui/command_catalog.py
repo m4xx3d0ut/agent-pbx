@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from textual.app import SystemCommand
@@ -42,6 +43,13 @@ class CommandDescriptor:
 
 
 REVIEWED_COMMAND_TITLES = (
+    "/plugins",
+    "/capture",
+    "/themes",
+    "/kronos show",
+    "/kronos history",
+    "/rosie acceptance",
+    "/apbx acceptance",
     '/agent inspect',
     '/agent launch',
     '/agent native adopt',
@@ -315,6 +323,32 @@ def iter_system_commands(
     terminal_modes: CodexTerminalModes,
 ) -> Iterable[SystemCommand]:
     catalog = CommandCatalog()
+    if getattr(app, "plugin_panel_enabled", False):
+        yield catalog.command("/plugins", "Browse and manage plugin repositories", app.palette_plugins)
+        yield catalog.command("/plugins runs", "Review scheduled plugin instances and runs", app.palette_plugin_runs)
+        yield catalog.command("/themes", "Browse and manage theme repositories", app._catalog_controller.palette_catalog_themes)
+        for seat in getattr(app, "plugin_seats", ()):
+            namespace = seat["namespace"]
+            if seat.get("help"):
+                yield catalog.command(f"/{namespace} help", f"Show the {seat['display']['name']} guide",
+                                      partial(app.open_plugin_help, seat["agent_id"]))
+            for command in seat["commands"]:
+                view = command["view"]
+                if view == "status":
+                    callback = partial(app.open_plugin_seat_status, namespace)
+                elif view == "acceptance":
+                    callback = partial(app._catalog_controller.open_plugin_acceptance, namespace)
+                elif view == "history" and namespace == "kronos" and app.scheduler_panel_enabled:
+                    callback = partial(app.open_scheduler_panel, history=True)
+                elif view in {"inbox", "history"}:
+                    callback = partial(app.open_plugin_panel, namespace=namespace, view=view)
+                else:
+                    continue
+                yield catalog.command(f"/{namespace} {command['name']}", command["description"], callback)
+    if getattr(app, "scheduler_panel_enabled", False):
+        yield catalog.command("/kronos show", "Review schedules and runs", app.palette_kronos_show)
+    if getattr(app, "capture_panel_enabled", False):
+        yield catalog.command("/capture", "Review demo captures and local artifact receipts", app.palette_capture)
     if getattr(app, "dm_scope_review_enabled", False):
         yield catalog.command("/dm scopes", "Review and grant direct-message scopes", app.palette_message_scope_review)
     yield catalog.command("/refresh", "Refresh agents, events, and selected agent", app.palette_refresh)

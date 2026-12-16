@@ -310,13 +310,15 @@ class LifecycleService:
             raise ValueError("managed stop transaction does not match the runtime mapping")
         runtime = self._assess_mapping(mapping)
         runtime_state = str(runtime.get("state") or "")
-        if runtime_state not in {"missing", "moved"}:
+        if runtime_state not in {"missing", "moved", "server_lost"}:
             raise ValueError(
                 str(runtime.get("message") or "managed tmux pane absence is not proven")
             )
         if not self._runtime_process_is_absent(mapping):
             raise ValueError("managed pane process identity is still alive")
         finalization_metadata = dict(metadata or {})
+        if runtime_state == "server_lost":
+            finalization_metadata["managed_server_unavailable"] = True
         if runtime_state == "moved":
             # The prepared transaction froze the exact pane/PID identity. A
             # broad repair candidate is a distinct process once that frozen

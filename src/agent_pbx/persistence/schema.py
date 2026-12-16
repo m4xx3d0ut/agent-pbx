@@ -3,6 +3,8 @@ from __future__ import annotations
 import sqlite3
 from typing import Protocol
 
+from ..agent_plugins.schema import PLUGIN_DDL
+
 
 class SchemaStore(Protocol):
     """Compatibility surface required by schema bootstrap orchestration."""
@@ -1420,6 +1422,7 @@ def initialize_schema(store: SchemaStore, *, schema_version: int) -> None:
                 ON dynamic_resource_requests(campaign_id, status, created_at DESC);
             """
         )
+        conn.executescript(PLUGIN_DDL)
         previous_schema_version = store._schema_version(conn)
         # Schema 39 introduced controlled runs in one checkpoint and the
         # runtime fingerprint was added before activation.  Keep this

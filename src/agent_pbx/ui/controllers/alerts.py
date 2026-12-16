@@ -19,7 +19,10 @@ from ..screens import (
     WorkerBeeControlledRunScreen,
 )
 from ..screens.message_scope import MessageScopeScreen
+from ..screens.plugin_agents import PluginAgentsScreen
 from ..screens.scope_permissions import ScopePermissionsScreen
+from ..screens.scheduler import SchedulerScreen
+from ..screens.capture import CaptureScreen
 from ._base import TUIController
 from .operator_handoffs import float_value
 
@@ -92,6 +95,7 @@ class AlertNavigationController(TUIController):
             alerts.extend(await self._scope_alerts(scope_screen))
         if not any(alert.key not in self._seen for alert in alerts):
             alerts.extend(await self._ordinary_alerts())
+            alerts.extend(await self._plugin_alerts())
             self._seen.intersection_update(alert.key for alert in alerts)
         remaining = [alert for alert in alerts if alert.key not in self._seen]
         if not remaining:
@@ -106,6 +110,7 @@ class AlertNavigationController(TUIController):
             dm_screen is not None
             or (screen is not None and screen in reviews)
             or (scope_screen is not None and (target is None or target.kind != "scope"))
+            or isinstance(screen, (PluginAgentsScreen, SchedulerScreen, CaptureScreen))
         ):
             await screen.dismiss()
         if target is None:
@@ -113,6 +118,41 @@ class AlertNavigationController(TUIController):
             return
         await target.open()
         self._seen.add(target.key)
+
+    async def _plugin_alerts(self) -> list[Alert]:
+        alerts = []
+        if getattr(self.host, "plugin_panel_enabled", False):
+            try:
+                roster = await self.request_plugin_ui("GET", "/v1/plugin-agents")
+            except ValueError:
+                roster = {"alerts": []}
+            alerts.extend(
+                Alert(20, alert_time(row.get("updated_at")), "plugin",
+                      f"{row['instance_id']}/{row['run_id']}/{row['key']}",
+                      partial(self.open_plugin_panel, roster, row))
+                for row in roster["alerts"]
+            )
+        if getattr(self.host, "scheduler_panel_enabled", False):
+            try:
+                roster = await self.request_plugin_ui("GET", "/v1/scheduler")
+            except ValueError:
+                roster = {"alerts": []}
+            alerts.extend(
+                Alert(20, alert_time(row["at"]), "kronos", str(row["id"]),
+                      partial(self.open_scheduler_panel, roster, row))
+                for row in roster["alerts"]
+            )
+        if getattr(self.host, "capture_panel_enabled", False):
+            try:
+                roster = await self.request_plugin_ui("GET", "/v1/demo-capture")
+            except ValueError:
+                roster = {"jobs": []}
+            alerts.extend(
+                Alert(20, alert_time(row["created_at"]), "capture", row["id"],
+                      partial(self.open_capture_panel, row["id"]))
+                for row in roster["jobs"] if row["state"] == "pending"
+            )
+        return alerts
 
     async def _dm_alerts(self, screen: MessageScopeScreen | None) -> list[Alert] | None:
         if self.remote_client_role == "observer" or not (
