@@ -5,7 +5,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 import pytest
 
-from agent_pbx.agent_messaging import AgentMessagingService, MessagingIdentity, MessageRouteError
+from agent_pbx.agent_messaging import MESSAGE_SCOPE_TOOLS, MESSAGE_TOOLS, AgentMessagingService, MessagingIdentity, MessageRouteError
 from agent_pbx.api import create_app
 from agent_pbx.config import ServerConfig
 from agent_pbx.scope_permissions import SCOPE_TOOLS
@@ -166,6 +166,33 @@ async def test_managed_launch_prepares_only_backend_independent_pbx_config(monke
         tui, ROOT, "caller-thread", target, caller=True,
     ) == (None, {})
     assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [True, False])
+async def test_managed_dm_scope_tools_do_not_require_plugin_host(monkeypatch, caller):
+    monkeypatch.setenv("AGENT_PBX_MESSAGING_ENABLED", "1")
+    monkeypatch.setenv("AGENT_PBX_DM_SCOPE_REQUESTS", "1")
+    monkeypatch.delenv("AGENT_PBX_AGENT_PLUGINS_ENABLED", raising=False)
+    monkeypatch.delenv("AGENT_PBX_SCOPE_REQUESTERS", raising=False)
+
+    class FakeClient:
+        async def post(self, path, **kwargs):
+            return SimpleNamespace(json=lambda: {"token": "fixture-token"}, raise_for_status=lambda: None)
+
+    async def verify(client, mcp_url, token, *, required):
+        assert required == (*MESSAGE_TOOLS, *MESSAGE_SCOPE_TOOLS)
+        return set(required)
+
+    controller = SimpleNamespace(
+        token="fixture-controller", api_client=FakeClient,
+        verify_scoped_message_catalogue=verify, capture_panel_enabled=False, plugin_panel_enabled=False,
+    )
+    override, _ = await AgentPBXTUI.prepare_agent_message_launch(
+        controller, "fixture-agent", "fixture-thread", "http://127.0.0.1:8765/mcp", caller=caller,
+    )
+    assert all(name in override for name in MESSAGE_SCOPE_TOOLS)
+    assert "pbx_plugin_dispatch_handoff" not in override
 
 
 @pytest.mark.asyncio

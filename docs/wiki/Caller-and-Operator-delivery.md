@@ -21,6 +21,8 @@ The named sender uses `pbx_message_scope_request` with the recipient, reason, an
 
 Pass the approved `scope_request_id` on `pbx_message_send`. A revoked grant blocks dispatch that has yet to pass its final delivery check. The recipient uses `pbx_message_acknowledge` to explicitly acknowledge an already delivered message. Existing paired messages continue to use their configured route.
 
+When approving a scope, select **Allow one reply per delivered message** to admit one return message from the original recipient. Reply with `pbx_message_send` and the delivered message ID in `reply_to`. An **Until revoked** approval gives each new delivered message its own reply. Each reply is bound to the original threads, expires after one hour or when the originating scope ceases to be valid, and does not grant another reply. Existing scopes retain their original decisions.
+
 When a pairing refusal reports a permitted peer, use that peer or the existing owner-reviewed Operator handoff. The assigned fork can read an evidence note after acknowledgment when its artifact bundle contains a `joplin_note` entry with `note_id` and the exact `revision`. Use `pbx_joplin_get_shared_note` with the handoff and note IDs. Attach the note from the proposing operator's own note scope. Updating the note requires a newly reviewed attachment revision. Keep credential and login material in the receiving user's existing private scope.
 
 A successful Joplin write returns the saved note's stable link. Sync queued and remote sync failed are separate statuses. Keep the saved link and wait for sync status before retrying a remote read or sharing to a client that depends on remote sync.

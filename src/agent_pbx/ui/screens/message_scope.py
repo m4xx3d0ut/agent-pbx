@@ -8,7 +8,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Input, Select, Static
+from textual.widgets import Button, Checkbox, DataTable, Input, Select, Static
 
 
 class MessageScopeScreenApp(Protocol):
@@ -51,6 +51,7 @@ class MessageScopeScreen(ModalScreen[None]):
             yield Static("DM SCOPE · Owner review")
             yield DataTable(id="dm-scope-rows", cursor_type="row")
             yield Static("", id="dm-scope-detail", markup=False)
+            yield Checkbox("Allow one reply per delivered message", id="dm-allow-reply")
             with Horizontal(id="dm-scope-review"):
                 yield Button("Once", id="once")
                 yield Button("Until campaign end", id="until_campaign_end")
@@ -83,17 +84,25 @@ class MessageScopeScreen(ModalScreen[None]):
                 Text(f"{row['state']} · {row['policy']}" if row["policy"] else row["state"]), key=request_id,
             )
         self.selected_id = previous if previous in self.rows else next(iter(self.rows), None)
+        if self.selected_id != previous:
+            self.query_one("#dm-allow-reply", Checkbox).value = False
         if self.selected_id is not None:
             table.move_cursor(row=list(self.rows).index(self.selected_id))
         self.render_selected()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if self.selected_id != event.row_key.value:
+            self.query_one("#dm-allow-reply", Checkbox).value = False
         self.selected_id = event.row_key.value
         self.render_selected()
 
     def render_selected(self) -> None:
         row = self.rows.get(self.selected_id or "", {})
         pending = row.get("state") == "pending"
+        reply_option = self.query_one("#dm-allow-reply", Checkbox)
+        reply_option.disabled = not pending
+        if not pending:
+            reply_option.value = bool(row.get("allow_reply"))
         approved = row.get("state") == "approved"
         for action in ("once", "until_campaign_end", "until_revoked", "deny"):
             self.query_one(f"#{action}", Button).disabled = not pending or (
@@ -137,6 +146,7 @@ class MessageScopeScreen(ModalScreen[None]):
                     "reason": reason, "campaign_id": self.query_one("#dm-campaign", Input).value.strip() or None,
                 })
                 self.selected_id = reply["request_id"]
+                self.query_one("#dm-allow-reply", Checkbox).value = False
                 self.query_one("#dm-reason", Input).value = ""
             elif action != "refresh-requests":
                 if self.selected_id is None:
@@ -146,7 +156,10 @@ class MessageScopeScreen(ModalScreen[None]):
                     reply = await self.controller.message_scope_payload("POST", f"{path}/prompt-sender")
                     self.notify(f"Sender prompt {reply['outcome']} · {reply['reason_code']}")
                 else:
-                    await self.controller.message_scope_payload("POST", f"{path}/decision", {"decision": action})
+                    payload: dict[str, Any] = {"decision": action}
+                    if action in ("once", "until_campaign_end", "until_revoked"):
+                        payload["allow_reply"] = self.query_one("#dm-allow-reply", Checkbox).value
+                    await self.controller.message_scope_payload("POST", f"{path}/decision", payload)
             await self.refresh_requests()
         except RuntimeError as error:
             self.notify(str(error), severity="warning")

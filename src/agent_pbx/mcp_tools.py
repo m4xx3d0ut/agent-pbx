@@ -441,7 +441,7 @@ def build_mcp_server(
                     "ok": False, "code": "MESSAGE_ROUTE_NOT_ALLOWED", "message": str(error),
                     "permitted_peers": error.permitted_peers,
                     "next_action": (
-                        "Use pbx_message_scope_request to ask the owner to approve the exact route."
+                        "Request the exact route with pbx_message_scope_request, or ask the owner to create it in /dm scopes."
                         if messaging.scopes is not None
                         else "Ask the paired Operator to propose an owner-reviewed handoff."
                     ),

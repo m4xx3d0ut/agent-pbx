@@ -49,8 +49,17 @@ class MessageScopes:
                     recipient TEXT NOT NULL, recipient_session TEXT NOT NULL,
                     acknowledged_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS agent_message_reply_rights (
+                    parent_id TEXT PRIMARY KEY REFERENCES agent_messages(id),
+                    expires_at REAL NOT NULL,
+                    reply_id TEXT UNIQUE REFERENCES agent_messages(id)
+                );
                 """
             )
+            begin_immediate(db)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(agent_message_scope_requests)")}
+            if "allow_reply" not in columns:
+                db.execute("ALTER TABLE agent_message_scope_requests ADD COLUMN allow_reply INTEGER NOT NULL DEFAULT 0")
 
     def participant(self, agent_id: str) -> dict[str, Any]:
         agent = self.store.get_agent(agent_id)
@@ -128,6 +137,7 @@ class MessageScopes:
         return dict(row)
 
     def _view(self, row: dict[str, Any]) -> dict[str, Any]:
+        row = {**row, "allow_reply": bool(row["allow_reply"])}
         state = row["state"]
         if state == "pending" and row["expires_at"] <= time.time():
             state = "expired"
@@ -151,7 +161,11 @@ class MessageScopes:
         with self.connect() as db:
             return self._view(self._row(db, request_id))
 
-    def review(self, request_id: str, decision: ScopeDecision, controller: str) -> dict[str, Any]:
+    def review(
+        self, request_id: str, decision: ScopeDecision, controller: str, *, allow_reply: bool = False,
+    ) -> dict[str, Any]:
+        if allow_reply and decision not in GRANT_POLICIES:
+            raise ValueError("Reply permission requires an approval decision")
         now = time.time()
         with self.connect() as db:
             begin_immediate(db)
@@ -166,6 +180,8 @@ class MessageScopes:
                     (now, controller, request_id),
                 )
             elif row["state"] in {"approved", "denied"} and row["policy"] == decision:
+                if allow_reply != bool(row["allow_reply"]):
+                    raise ValueError("Reply permission belongs to the original approval")
                 return self._view(row)
             else:
                 if row["state"] != "pending" or row["expires_at"] <= now:
@@ -178,10 +194,11 @@ class MessageScopes:
                     raise ValueError("campaign approval requires an exact campaign")
                 db.execute(
                     """
-                    UPDATE agent_message_scope_requests SET state=?, policy=?, decided_by=?, decided_at=?
+                    UPDATE agent_message_scope_requests
+                    SET state=?, policy=?, decided_by=?, decided_at=?, allow_reply=?
                     WHERE request_id=?
                     """,
-                    ("denied" if decision == "deny" else "approved", decision, controller, now, request_id),
+                    ("denied" if decision == "deny" else "approved", decision, controller, now, allow_reply, request_id),
                 )
             result = self._row(db, request_id)
         return self._view(result)
@@ -210,6 +227,38 @@ class MessageScopes:
         if grant["policy"] == "once" and grant["expires_at"] <= time.time():
             raise ValueError("one-message DM scope approval expired")
         self._check_participants(grant)
+
+    def offer_reply(self, db: Connection, parent_id: str) -> None:
+        db.execute(
+            "INSERT OR IGNORE INTO agent_message_reply_rights (parent_id, expires_at) VALUES (?, ?)",
+            (parent_id, time.time() + REVIEW_SECONDS),
+        )
+
+    def authorize_reply(self, db: Connection, parent_id: str, reply_id: str, *, claim: bool = False) -> str | None:
+        row = db.execute(
+            """
+            SELECT r.expires_at, r.reply_id, m.sender, m.sender_session, m.recipient,
+                   m.recipient_session, s.request_id
+            FROM agent_message_reply_rights r
+            JOIN agent_messages m ON m.id = r.parent_id AND m.state = 'delivered'
+            JOIN agent_message_scope_links s ON s.message_id = r.parent_id
+            WHERE r.parent_id = ?
+            """,
+            (parent_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["expires_at"] <= time.time():
+            raise ValueError("DM reply permission expired")
+        if row["reply_id"] != reply_id and (row["reply_id"] is not None or not claim):
+            raise ValueError("The original DM already has an authorized reply")
+        self.authorize(
+            db, row["request_id"], sender=row["sender"], sender_session=row["sender_session"],
+            recipient=row["recipient"], recipient_session=row["recipient_session"], message_id=parent_id,
+        )
+        if claim:
+            db.execute("UPDATE agent_message_reply_rights SET reply_id = ? WHERE parent_id = ?", (reply_id, parent_id))
+        return row["request_id"]
 
     def pending_count(self) -> int:
         with self.connect() as db:

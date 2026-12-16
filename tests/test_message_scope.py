@@ -124,6 +124,66 @@ def test_delivery_revalidates_scope_after_admission(service, monkeypatch, bounda
     assert service.status(SENDER, row["message_id"])["state"] == "blocked"
 
 
+@pytest.mark.parametrize("policy", ["once", "until_revoked"])
+def test_scoped_reply_follows_each_delivered_message_and_is_used_once(service, monkeypatch, policy):
+    scopes = service.require_message_scopes()
+    row = create_request(service)
+    scope_id = row["request_id"]
+    assert not row["allow_reply"]
+    assert scopes.review(scope_id, policy, "owner", allow_reply=True)["allow_reply"]
+    seen = []
+
+    def delivered(request):
+        assert request.before_send()
+        seen.append(request.message)
+        return SimpleNamespace(outcome=IdleTargetDeliveryOutcome.DELIVERED, reason_code="input_prompt_delivered")
+
+    monkeypatch.setattr(service.delivery, "deliver", delivered)
+    def reply(parent, message_id):
+        return service.send(RECIPIENT, recipient_id=SENDER.agent_id, message="The reply",
+                            message_id=message_id, reply_to=parent)
+
+    parents = [scope_id] if policy == "once" else [str(uuid4()), str(uuid4())]
+    for parent in parents:
+        send(service, row, parent)
+        with pytest.raises(ValueError, match="delivered message"):
+            reply(parent, str(uuid4()))
+        service.deliver_due()
+        assert "owner approved one reply" in seen[-1]
+        message_id = str(uuid4())
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            accepted = list(executor.map(lambda _: reply(parent, message_id), range(2)))
+        assert all(result["reply_grant_parent"] == parent for result in accepted)
+        with pytest.raises(ValueError, match="already has an authorized reply"):
+            reply(parent, str(uuid4()))
+        service.deliver_due()
+        assert reply(parent, message_id)["state"] == "delivered"
+        assert "owner approved one reply" not in seen[-1]
+        with pytest.raises(ValueError, match="paired relationship"):
+            service.send(SENDER, recipient_id=RECIPIENT.agent_id, message="A reply to the reply",
+                         message_id=str(uuid4()), reply_to=message_id)
+
+
+def test_revoked_scope_blocks_admitted_reply_before_delivery(service, monkeypatch):
+    scopes = service.require_message_scopes()
+    row = create_request(service)
+    parent = row["message_id"]
+    scopes.review(parent, "until_revoked", "owner", allow_reply=True)
+    monkeypatch.setattr(service.delivery, "deliver", lambda _request: SimpleNamespace(
+        outcome=IdleTargetDeliveryOutcome.DELIVERED, reason_code="input_prompt_delivered",
+    ))
+    send(service, row)
+    service.deliver_due()
+    reply_id = str(uuid4())
+    service.send(RECIPIENT, recipient_id=SENDER.agent_id, message="Pending reply",
+                 message_id=reply_id, reply_to=parent)
+    scopes.review(parent, "revoke", "owner")
+    service.deliver_due()
+    receipt = service.status(RECIPIENT, reply_id)
+    assert receipt["state"] == "blocked"
+    assert "revoked" in receipt["reason"]
+
+
 def test_review_requires_controller_and_handles_deny(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_PBX_MESSAGING_ENABLED", "1")
     monkeypatch.setenv("AGENT_PBX_DM_SCOPE_REQUESTS", "1")
@@ -184,7 +244,9 @@ async def test_review_modal_exposes_exact_pair_and_approval_choices(service):
     async def api(method, path, payload=None):
         calls.append((method, path, payload))
         if method == "POST":
-            return service.require_message_scopes().review(row["request_id"], payload["decision"], "owner")
+            return service.require_message_scopes().review(
+                row["request_id"], payload["decision"], "owner", allow_reply=payload["allow_reply"],
+            )
         return {**initial, "requests": service.require_message_scopes().list()}
 
     app = App()
@@ -194,8 +256,10 @@ async def test_review_modal_exposes_exact_pair_and_approval_choices(service):
         await pilot.pause()
         assert "source-thread → target-thread" in str(screen.query_one("#dm-scope-detail", Static).render())
         assert screen.query_one("#until_campaign_end", Button).disabled
+        await pilot.click("#dm-allow-reply")
         await pilot.click("#once")
-        assert ("POST", f"/v2/messages/scopes/{row['request_id']}/decision", {"decision": "once"}) in calls
+        assert ("POST", f"/v2/messages/scopes/{row['request_id']}/decision",
+                {"decision": "once", "allow_reply": True}) in calls
         assert not screen.query_one("#revoke", Button).disabled
 
 

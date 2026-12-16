@@ -343,10 +343,11 @@ class AgentMessagingService:
             row = conn.execute(
                 """
                 SELECT m.*, w.assignment_id, w.work_revision, s.request_id AS scope_request_id,
-                       a.acknowledged_at
+                       a.acknowledged_at, r.parent_id AS reply_grant_parent
                 FROM agent_messages m LEFT JOIN agent_message_work_items w ON w.message_id = m.id
                 LEFT JOIN agent_message_scope_links s ON s.message_id = m.id
                 LEFT JOIN agent_message_acknowledgements a ON a.message_id = m.id
+                LEFT JOIN agent_message_reply_rights r ON r.reply_id = m.id
                 WHERE m.id = ?
                 """, (message_id,)
             ).fetchone()
@@ -359,7 +360,7 @@ class AgentMessagingService:
         result["delivery_phase"] = "acknowledged" if row.get("acknowledged_at") else {
             "pending": "pending", "queued": "accepted", "delivered": "delivered",
         }.get(row["state"], row["state"])
-        for key in ("assignment_id", "scope_request_id", "acknowledged_at"):
+        for key in ("assignment_id", "scope_request_id", "acknowledged_at", "reply_grant_parent"):
             if row.get(key) is not None:
                 result[key] = row[key]
         if str(row["reason"] or "").startswith("codex_queue_"):
@@ -403,12 +404,6 @@ class AgentMessagingService:
         if expected_recipient_session is not None and session_id(recipient) != expected_recipient_session:
             raise ValueError("recipient session changed")
         scope_request_id = message_uuid(scope_request_id) if scope_request_id is not None else None
-        if scope_request_id is None:
-            self._authorize(sender, recipient, reply_to)
-        else:
-            self.require_message_scopes()
-            if reply_to is not None:
-                self._validate_reply(sender, recipient, reply_to)
         binding = (identity.agent_id, identity.session_id, recipient_id, session_id(recipient), reply_to)
         digest = hashlib.sha256(body.encode()).hexdigest()
         assignment_id = message_uuid(assignment_id) if assignment_id is not None else None
@@ -419,13 +414,48 @@ class AgentMessagingService:
         )
         existing = self._get(message_id)
         if existing is not None:
-            if tuple(existing[k] for k in binding_keys) != exact:
-                raise ValueError("message ID already belongs to a different exact request")
-            return self._public(existing)
+            if existing["reply_grant_parent"] is not None:
+                existing["scope_request_id"] = None
+                if tuple(existing[k] for k in binding_keys) == exact:
+                    return self.status(identity, message_id)
+            elif tuple(existing[k] for k in binding_keys) == exact:
+                return self._public(existing)
+            raise ValueError("message ID already belongs to a different exact request")
+        pairing_error = None
+        if scope_request_id is None:
+            try:
+                self._authorize(sender, recipient, reply_to)
+            except MessageRouteError as error:
+                if not reply_to or self.scopes is None:
+                    raise
+                pairing_error = error
+        else:
+            self.require_message_scopes()
+            if reply_to is not None:
+                self._validate_reply(sender, recipient, reply_to)
         revision = self._work_revision(assignment_id, identity.agent_id, recipient_id) if assignment_id else None
         now = time.time()
         with self._connect() as conn:
-            if scope_request_id is not None:
+            if scope_request_id is None and reply_to is not None and self.scopes is not None:
+                begin_immediate(conn)
+                settled = conn.execute(
+                    """
+                    SELECT r.parent_id FROM agent_messages m
+                    LEFT JOIN agent_message_reply_rights r ON r.reply_id = m.id
+                    WHERE m.id = ?
+                    """,
+                    (message_id,),
+                ).fetchone()
+                if settled is None or settled["parent_id"] == reply_to:
+                    scope_request_id = self.scopes.authorize_reply(conn, reply_to, message_id, claim=True)
+                elif conn.execute(
+                    "SELECT 1 FROM agent_message_reply_rights WHERE parent_id = ?", (reply_to,),
+                ).fetchone():
+                    raise ValueError("message ID already belongs to a different exact request")
+                if scope_request_id is None and pairing_error is not None:
+                    raise pairing_error
+                exact = (*binding, digest, assignment_id, scope_request_id)
+            elif scope_request_id is not None:
                 begin_immediate(conn)
                 self.require_message_scopes().authorize(
                     conn, scope_request_id, sender=binding[0], sender_session=binding[1],
@@ -469,10 +499,13 @@ class AgentMessagingService:
                     """
                     SELECT m.*, q.client_id AS codex_client_id, q.runtime_sha256 AS queue_runtime_sha256,
                            q.server_generation, q.queue_id, w.assignment_id, w.work_revision,
-                           s.request_id AS scope_request_id
+                           s.request_id AS scope_request_id, r.parent_id AS reply_grant_parent,
+                           COALESCE(g.allow_reply, 0) AS offers_reply
                     FROM agent_messages m LEFT JOIN agent_message_codex_queue q ON q.message_id = m.id
                     LEFT JOIN agent_message_work_items w ON w.message_id = m.id
                     LEFT JOIN agent_message_scope_links s ON s.message_id = m.id
+                    LEFT JOIN agent_message_scope_requests g ON g.request_id = s.request_id
+                    LEFT JOIN agent_message_reply_rights r ON r.reply_id = m.id
                     WHERE m.next_attempt <= ? AND (
                         m.state = 'pending' OR
                         (q.message_id IS NOT NULL AND m.state IN ('queued', 'ambiguous') AND m.created_at > ?)
@@ -491,12 +524,17 @@ class AgentMessagingService:
         ) != (row["sender_session"], row["recipient_session"]):
             raise ValueError("participant_thread_changed")
         if row.get("scope_request_id"):
+            scopes = self.require_message_scopes()
             with self._connect() as db:
-                self.require_message_scopes().authorize(
-                    db, row["scope_request_id"], sender=row["sender"],
-                    sender_session=row["sender_session"], recipient=row["recipient"],
-                    recipient_session=row["recipient_session"], message_id=row["id"],
-                )
+                if row.get("reply_grant_parent"):
+                    if scopes.authorize_reply(db, row["reply_grant_parent"], row["id"]) != row["scope_request_id"]:
+                        raise ValueError("DM reply permission is unavailable")
+                else:
+                    scopes.authorize(
+                        db, row["scope_request_id"], sender=row["sender"],
+                        sender_session=row["sender_session"], recipient=row["recipient"],
+                        recipient_session=row["recipient_session"], message_id=row["id"],
+                    )
             if row["reply_to"]:
                 self._validate_reply(sender, recipient, row["reply_to"])
         else:
@@ -518,10 +556,15 @@ class AgentMessagingService:
         except ValueError as exc:
             self._record(row, "blocked", str(exc))
             return
+        reply_instruction = "To reply, use pbx_message_send with reply_to set to this message ID."
+        if row.get("offers_reply") and not row.get("reply_grant_parent"):
+            reply_instruction = "The owner approved one reply to this message. Use pbx_message_send with reply_to set to this message ID."
+        elif row.get("scope_request_id"):
+            reply_instruction += " If no return route exists, request a DM scope or ask the owner to review one in /dm scopes."
         prompt = (
             f"Agent PBX message from {row['sender']}\n"
             f"Message ID: {row['id']}\n"
-            "Use pbx_message_send with reply_to set to this message ID for a reply.\n\n"
+            f"{reply_instruction}\n\n"
             "Act within your existing project and campaign authority.\n\n"
             f"{row['body']}"
         )
@@ -701,6 +744,8 @@ class AgentMessagingService:
                 (state, reason, row["body"] if state == "pending" else "",
                  time.time() + delay, row["id"], row["attempt"]),
             )
+            if updated.rowcount and state == "delivered" and row.get("offers_reply") and not row.get("reply_grant_parent"):
+                self.require_message_scopes().offer_reply(conn, row["id"])
         if updated.rowcount and (state != "pending" or not row["attempt"]):
             self.store.append_event(
                 "agent_message_delivery",

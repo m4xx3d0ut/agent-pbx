@@ -19664,11 +19664,14 @@ class AgentPBXTUI(App[None]):
         token_env = AGENT_PBX_TOKEN_ENV if caller else MESSAGING_TOKEN_ENV
         tools = (*CALLER_AGENT_PBX_APPROVED_TOOLS, *MESSAGE_TOOLS) if caller else MESSAGE_TOOLS
         additional_tools = ()
-        if env_flag("AGENT_PBX_AGENT_PLUGINS_ENABLED") and is_local_server_url(mcp_url):
+        local_mcp = is_local_server_url(mcp_url)
+        plugin_host = local_mcp and env_flag("AGENT_PBX_AGENT_PLUGINS_ENABLED")
+        dm_scopes = local_mcp and env_flag("AGENT_PBX_DM_SCOPE_REQUESTS")
+        if dm_scopes:
+            additional_tools += MESSAGE_SCOPE_TOOLS
+        if plugin_host:
             if env_flag("AGENT_PBX_CRON_SCHEDULER_ENABLED"):
                 additional_tools += SCHEDULER_SESSION_TOOLS
-            if env_flag("AGENT_PBX_DM_SCOPE_REQUESTS"):
-                additional_tools += MESSAGE_SCOPE_TOOLS + CONTINUATION_SESSION_TOOLS
         capture_requested = self.capture_panel_enabled
         note_lookup_possible = caller and agent_id.startswith(MANAGED_SEAT_PREFIX) and self.plugin_panel_enabled
         if scope_requested or additional_tools or capture_requested or note_lookup_possible:
@@ -19676,6 +19679,8 @@ class AgentPBXTUI(App[None]):
             try:
                 if additional_tools or capture_requested or note_lookup_possible:
                     available = await self.verify_scoped_message_catalogue(client, mcp_url, token, required=required)
+                    if plugin_host and dm_scopes and available:
+                        additional_tools += tuple(name for name in CONTINUATION_SESSION_TOOLS if name in available)
                     if capture_requested and available and set(CAPTURE_TOOLS) <= available:
                         additional_tools += CAPTURE_TOOLS
                     if note_lookup_possible and available and NOTE_READ_TOOL in available:

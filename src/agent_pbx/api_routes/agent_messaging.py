@@ -26,6 +26,7 @@ class MessageScopeDecisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     decision: ScopeDecision
+    allow_reply: bool = False
 
 
 def register_messaging_issuer(app: FastAPI, messaging: AgentMessagingService) -> None:
@@ -101,7 +102,7 @@ def register_message_scope_review(app: FastAPI, messaging: AgentMessagingService
     ) -> dict[str, object]:
         actor = controller_id(controller)
         try:
-            return scopes.review(message_uuid(request_id), payload.decision, actor)
+            return scopes.review(message_uuid(request_id), payload.decision, actor, allow_reply=payload.allow_reply)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
