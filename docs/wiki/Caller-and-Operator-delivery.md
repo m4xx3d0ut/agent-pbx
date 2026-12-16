@@ -1,7 +1,7 @@
 # Caller and Operator delivery
 
-> **Applies to:** Agent PBX 2.8.x
-> **Last reviewed:** 2026-12-10
+> **Applies to:** Agent PBX 2.9.x
+> **Last reviewed:** 2026-12-16
 
 ## Keep actionable work tied to its assignment
 

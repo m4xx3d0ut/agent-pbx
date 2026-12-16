@@ -237,9 +237,9 @@ def test_bound_host_command_requires_owner_and_does_not_repeat(fixture, tmp_path
 
 def test_host_operation_requester_restriction_and_seat_revision(fixture, tmp_path):
     _, store, _, _ = fixture
-    seat = MessagingIdentity("codex-plugin-rosie", "retained", "caller")
+    seat = MessagingIdentity("codex-plugin-coordinator", "retained", "caller")
     store.register_agent(AgentRegisterRequest(
-        agent_id=seat.agent_id, project="rosie",
+        agent_id=seat.agent_id, project="coordinator",
         metadata={"cwd": str(tmp_path), "codex_session_id": seat.session_id},
     ))
     executable = Path("/usr/bin/pwd").resolve()

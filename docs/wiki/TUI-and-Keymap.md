@@ -1,13 +1,17 @@
 # TUI and Keymap
 
-> **Applies to:** Agent PBX 2.8.x
-> **Last reviewed:** 2026-12-10
+> **Applies to:** Agent PBX 2.9.x
+> **Last reviewed:** 2026-12-16
 
 The v2 TUI retains the v1 left/right composition. Agents, Operators, and Events
 occupy the left side. The right side retains its top tab row, including Latest,
 Thread, Files, Editor, Codex, WorkerBee, PRs, Issues, Campaigns, KB, and Joplin
 when their capabilities are enabled. `Latest` embeds the selected runtime's
 normal tmux client and Codex renderer.
+
+When enabled, the command palette opens `/plugins` and `/themes`. Managed
+plugin Agents appear above ordinary Agents. See [Plugins and themes](Plugins-and-Themes.md)
+for catalogue controls and each seat's commands.
 
 ## Global navigation
 

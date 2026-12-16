@@ -1,7 +1,7 @@
 # Workstation services and recovery
 
-> **Applies to:** Agent PBX 2.8.x
-> **Last reviewed:** 2026-12-10
+> **Applies to:** Agent PBX 2.9.x
+> **Last reviewed:** 2026-12-16
 
 Run the Agent PBX daemon and its dedicated tmux server as separate services under
 the same workstation account. They share one private socket and a persistent

@@ -27,7 +27,7 @@ async def test_managed_seat_launch_uses_only_the_admitted_optional_note_tool(mon
                           dm_scope_review_enabled=False, plugin_panel_enabled=True,
                           verify_scoped_message_catalogue=catalogue)
     config, _ = await AgentPBXTUI.prepare_agent_message_launch(
-        tui, "codex-plugin-rosie", "retained-thread", "http://127.0.0.1:8765/mcp", caller=True,
+        tui, "codex-plugin-coordinator", "retained-thread", "http://127.0.0.1:8765/mcp", caller=True,
     )
     assert (NOTE_READ_TOOL in config) is advertised
 
@@ -49,7 +49,7 @@ async def test_named_reads_use_the_exact_managed_seat_and_approved_scope(tmp_pat
         return note
 
     def artifact(agent, thread, *, starting=False):
-        if (agent, thread) == ("codex-plugin-rosie", "retained-thread") and (
+        if (agent, thread) == ("codex-plugin-coordinator", "retained-thread") and (
             state == "on" or state == "starting" and starting
         ):
             return "installed-artifact"
@@ -59,12 +59,12 @@ async def test_named_reads_use_the_exact_managed_seat_and_approved_scope(tmp_pat
                              get_note_for_project=get, get_note_for_agent=get)
     reader = PluginNoteReader(SimpleNamespace(get_agent=scopes.get), joplin,
                               SimpleNamespace(scope_artifact=artifact),
-                              '{"codex-plugin-rosie":{"private-caller":"project:private-project",'
+                              '{"codex-plugin-coordinator":{"private-caller":"project:private-project",'
                               '"operator-0":"operator"}}')
     store = Store(tmp_path / "pbx.sqlite")
     store.init()
     mcp = build_mcp_server(store, plugin_notes=reader)
-    actor = MessagingIdentity("codex-plugin-rosie", "retained-thread", "caller", "credential")
+    actor = MessagingIdentity("codex-plugin-coordinator", "retained-thread", "caller", "credential")
     arguments = {"source_agent_id": "private-caller", "title": "ops runbook"}
 
     for wrong in (None, MessagingIdentity("other", actor.session_id, "caller", "credential"),

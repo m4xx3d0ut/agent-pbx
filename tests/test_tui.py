@@ -13690,7 +13690,7 @@ async def test_tui_send_input_keeps_caller_reference_when_fork_metadata_missing(
                 "pbx_active": True,
                 "metadata": {
                     "pbx_mode": "report",
-                    "cwd": "/home/m4xx3d0ut/git/k1s-wt/k1s-workerbee-private",
+                    "cwd": "/home/example/git/workerbee-project",
                 },
             },
         }
