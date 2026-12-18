@@ -250,6 +250,11 @@ class PluginSeats:
             ).fetchone()
         return row["transition_id"] if row else None
 
+    def coordinator_admitted(self, agent_id: str, thread: str) -> bool:
+        return self.scope_artifact(agent_id, thread) is not None and self.has_capability(
+            agent_id, thread, "campaign_handoff",
+        )
+
     def has_capability(self, agent_id: str, thread: str, capability: str) -> bool:
         with self.repository.db.managed() as db:
             row = db.execute(

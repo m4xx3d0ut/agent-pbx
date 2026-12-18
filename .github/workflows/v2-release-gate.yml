@@ -37,8 +37,10 @@ jobs:
         run: python -m compileall -q src tests
       - name: Verify public Git catalogs and version-matched references
         run: python scripts/qa_public_catalog_acceptance.py
-      - name: Verify coordinator opt-in and exact owner controls
-        run: python -m pytest -q tests/test_coordinator_tracks.py tests/test_plugin_seats.py
+      - name: Run full test suite
+        env:
+          AGENT_PBX_TEST_WORKERS: "2"
+        run: scripts/test_full.sh
       - name: Check release manifest tests
         run: python -m pytest -q tests/test_release_packaging.py
 

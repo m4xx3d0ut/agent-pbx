@@ -47,8 +47,8 @@ from textual.widgets import (
     TextArea,
 )
 
-from .agent_messaging import MESSAGE_SCOPE_TOOLS, MESSAGE_TOOLS, TOKEN_ENV as MESSAGING_TOKEN_ENV
-from .agent_plugins.contracts import CONTINUATION_SESSION_TOOLS, SCHEDULER_SESSION_TOOLS
+from .agent_messaging import MESSAGE_TOOLS, TOKEN_ENV as MESSAGING_TOKEN_ENV
+from .agent_plugins.contracts import CONTINUATION_SESSION_TOOLS
 from .agent_plugins.note_reader import NOTE_READ_TOOL
 from .agent_plugins.seats import MANAGED_SEAT_PREFIX
 from .client import auth_headers
@@ -186,7 +186,7 @@ from .ui.screens.plugin_agents import PluginAgentsScreen, plugin_badge
 from .ui.screens.plugin_help import PluginHelpScreen
 from .ui.screens.git_catalog import GitCatalogScreen
 from .ui.screens.plugin_seats import PluginSeatsScreen
-from .ui.controllers.git_catalog import CatalogController
+from .ui.controllers.git_catalog import CatalogController, catalog_session_tools
 from .runtime_tmux import (
     RuntimePopPlan,
     RuntimeServerMode,
@@ -19689,20 +19689,13 @@ class AgentPBXTUI(App[None]):
         server = "agent-pbx" if caller else "agent-pbx-messages"
         token_env = AGENT_PBX_TOKEN_ENV if caller else MESSAGING_TOKEN_ENV
         tools = (*CALLER_AGENT_PBX_APPROVED_TOOLS, *MESSAGE_TOOLS) if caller else MESSAGE_TOOLS
-        additional_tools = ()
         local_mcp = is_local_server_url(mcp_url)
         plugin_host = local_mcp and env_flag("AGENT_PBX_AGENT_PLUGINS_ENABLED")
         dm_scopes = local_mcp and env_flag("AGENT_PBX_DM_SCOPE_REQUESTS")
-        if dm_scopes:
-            additional_tools += MESSAGE_SCOPE_TOOLS
-        coordinator_id = os.getenv("AGENT_PBX_COORDINATOR_AGENT", "").strip()
-        if plugin_host and dm_scopes and coordinator_id:
-            additional_tools += ("pbx_coordinator_campaign_tracks", "pbx_coordinator_track_progress")
-            if agent_id == coordinator_id:
-                additional_tools += ("pbx_coordinator_propose_workset",)
-        if plugin_host:
-            if env_flag("AGENT_PBX_CRON_SCHEDULER_ENABLED"):
-                additional_tools += SCHEDULER_SESSION_TOOLS
+        additional_tools = catalog_session_tools(
+            agent_id, plugin_host=plugin_host, dm_scopes=dm_scopes,
+            scheduler=plugin_host and env_flag("AGENT_PBX_CRON_SCHEDULER_ENABLED"),
+        )
         capture_requested = self.capture_panel_enabled
         note_lookup_possible = caller and agent_id.startswith(MANAGED_SEAT_PREFIX) and self.plugin_panel_enabled
         if scope_requested or additional_tools or capture_requested or note_lookup_possible:

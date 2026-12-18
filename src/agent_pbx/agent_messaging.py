@@ -115,6 +115,7 @@ class AgentMessagingService:
         self.seat_credentials_admitted = None
         self.codex_queue = codex_queue
         self.standing_scopes = standing_scopes
+        self.follow_up: Callable[[], None] | None = None
         self.delivery = IdleTargetDeliveryService(store)
         path.touch(mode=0o600, exist_ok=True)
         with self._connect() as conn:
@@ -760,12 +761,12 @@ class AgentMessagingService:
                 row["recipient"],
             )
 
-    async def run(self, follow_up: Callable[[], None] | None = None) -> None:
+    async def run(self) -> None:
         while True:
             try:
                 await asyncio.to_thread(self.deliver_due)
-                if follow_up is not None:
-                    await asyncio.to_thread(follow_up)
+                if self.follow_up is not None:
+                    await asyncio.to_thread(self.follow_up)
             except Exception:
                 logger.exception("Agent PBX message delivery worker failed")
             await asyncio.sleep(2)

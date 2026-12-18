@@ -153,6 +153,9 @@ def register_plugin_routes(
         return _call(service.continuations.arm, plan, now=now())
 
     if campaigns is not None:
+        if seats is not None:
+            campaigns.coordinator_allowed = seats.coordinator_admitted
+
         @router.post("/v1/plugins/campaign-grants", include_in_schema=False)
         def arm_campaign(plan: CampaignGrant, request: Request):
             if not request.app.state.config.token:

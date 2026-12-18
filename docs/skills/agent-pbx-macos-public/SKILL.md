@@ -66,3 +66,5 @@ Verify both HEADs, clean status, expected origins, and access from the retained 
 ## Verify and rollback
 
 Check daemon, authenticated MCP, native Codex, managed tmux identity, catalogs, installed APBX package provenance, retained seat/thread and local references. Record requested permission defaults and actual admitted operations. A running seat and a discovered catalog are separate checks. If setup fails, leave evidence at the failing layer and restore the reviewed config/launcher or matched backup after quiescing the daemon if migration was involved. Verify the previous API and socket identity after rollback.
+
+For a candidate with opt-in coordinator work sets, approve a reviewed track and explicitly hand it to the retained APBX seat when automatic wake reports unverified tool readiness. The current wake check uses Linux process readback. Catalog and seat qualification on macOS is independent of that check.
