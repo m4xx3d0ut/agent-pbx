@@ -465,6 +465,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Must exactly match --run-id.",
     )
 
+    from .source_references import add_parser as add_references_parser
+
+    add_references_parser(subcommands)
+
     wiki = subcommands.add_parser(
         "wiki", help="Check, stage, or explicitly publish the project wiki."
     )
@@ -735,6 +739,14 @@ def main(argv: list[str] | None = None) -> int:
         from .agent_plugins.cli import run_cli as run_plugins_cli
 
         return run_plugins_cli(args)
+    if args.command == "references":
+        from .source_references import run as run_references
+
+        try:
+            return run_references(args)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"References unavailable: {error}", file=sys.stderr)
+            return 2
     if args.command == "demo":
         from .demo.contract import public_demo_contract
         from .demo.policy import PublicDemoPolicyError

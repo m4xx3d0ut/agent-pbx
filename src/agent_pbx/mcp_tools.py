@@ -43,6 +43,7 @@ from .pull_requests import PullRequestService
 from .scope_permissions import SCOPE_TOOLS, ScopePermissions
 from .scheduler_adapter import SchedulerAdapter
 from .demo.capture_broker import CAPTURE_TOOLS, CaptureBroker
+from .agent_plugins.coordinator_tracks import CoordinatorTracks, Progress as TrackProgress, WorkSet
 from .agent_plugins.contracts import CONTINUATION_SESSION_TOOLS, SCHEDULER_SESSION_TOOLS
 from .agent_plugins.campaigns import PluginCampaigns
 from .agent_plugins.workspaces import PluginWorkspaces
@@ -229,7 +230,12 @@ def _host_process_authority_error(
     return None
 
 
+COORDINATOR_PROPOSE = "pbx_coordinator_propose_workset"
+COORDINATOR_PARTICIPANT_TOOLS = ("pbx_coordinator_campaign_tracks", "pbx_coordinator_track_progress")
+
+
 class AgentPBXMCP(FastMCP):
+    coordinator_tracks: CoordinatorTracks | None = None
     scope_permissions: ScopePermissions | None = None
     capture: CaptureBroker | None = None
     plugin_notes: PluginNoteReader | None = None
@@ -239,11 +245,16 @@ class AgentPBXMCP(FastMCP):
         identity = messaging_identity.get()
         message_tools = MESSAGE_TOOLS + MESSAGE_SCOPE_TOOLS + SCHEDULER_SESSION_TOOLS + CONTINUATION_SESSION_TOOLS
         if identity is None:
-            restricted = message_tools + SCOPED_OPERATOR_TOOLS + SCOPE_TOOLS + CAPTURE_TOOLS + (NOTE_READ_TOOL,)
+            restricted = (message_tools + SCOPED_OPERATOR_TOOLS + SCOPE_TOOLS + CAPTURE_TOOLS
+                          + COORDINATOR_PARTICIPANT_TOOLS + (NOTE_READ_TOOL, COORDINATOR_PROPOSE))
             return [tool for tool in tools if tool.name not in restricted]
         allowed = message_tools + (
             CALLER_TOOLS if identity.agent_type == "caller" else SCOPED_OPERATOR_TOOLS
         )
+        if self.coordinator_tracks is not None:
+            allowed += COORDINATOR_PARTICIPANT_TOOLS
+            if identity.agent_id == self.coordinator_tracks.director:
+                allowed += (COORDINATOR_PROPOSE,)
         if self.scope_permissions is not None and self.scope_permissions.eligible(identity):
             allowed += SCOPE_TOOLS
         if self.capture and self.capture.discoverable(identity):
@@ -254,6 +265,13 @@ class AgentPBXMCP(FastMCP):
 
     async def call_tool(self, name: str, arguments: dict[str, Any]):
         identity = messaging_identity.get()
+        if name in COORDINATOR_PARTICIPANT_TOOLS + (COORDINATOR_PROPOSE,):
+            tracks = self.coordinator_tracks
+            if identity is None or not identity.credential_id or tracks is None:
+                raise ValueError("Use an authenticated managed coordinator or assignee seat.")
+            if name == COORDINATOR_PROPOSE and (identity.agent_id != tracks.director or not tracks.admitted()):
+                raise ValueError("This managed seat is not the enrolled coordinator.")
+            return await super().call_tool(name, arguments)
         if name == NOTE_READ_TOOL:
             if not self.plugin_notes or not self.plugin_notes.admitted(identity):
                 raise ValueError("Joplin lookup requires an active managed Agent with approved read scopes")
@@ -325,6 +343,7 @@ def build_mcp_server(
     mcp.scope_permissions = scope_permissions
     mcp.capture = capture
     mcp.plugin_notes = plugin_notes
+    mcp.coordinator_tracks = plugin_campaigns.tracks if plugin_campaigns is not None else None
     if plugin_notes is not None:
         @mcp.tool()
         async def pbx_plugin_read_joplin_note(source_agent_id: str, title: str, offset: int = 0,
@@ -520,6 +539,24 @@ def build_mcp_server(
             def pbx_plugin_campaign_status(workflow_id: str) -> dict[str, Any]:
                 """Read the campaign and assignment receipts for your plugin handoff."""
                 return plugin_campaigns.status(workflow_id, campaign_actor(), now=int(time.time()))
+
+            if plugin_campaigns.tracks is not None:
+                @mcp.tool()
+                def pbx_coordinator_propose_workset(request: WorkSet) -> dict[str, Any]:
+                    """Draft exact registered assignments and checkpoint criteria for local owner review."""
+                    return plugin_campaigns.tracks.propose(campaign_actor(), request)
+
+                @mcp.tool()
+                def pbx_coordinator_campaign_tracks(workset_id: str | None = None) -> dict[str, Any]:
+                    """Read the work sets and checkpoint receipts visible to your managed identity."""
+                    return plugin_campaigns.tracks.status(campaign_actor(), workset_id)
+
+                @mcp.tool()
+                def pbx_coordinator_track_progress(
+                    campaign_id: str, checkpoint: str, update: TrackProgress,
+                ) -> dict[str, Any]:
+                    """Record evidence for an exact assignment and checkpoint revision."""
+                    return plugin_campaigns.tracks.progress(campaign_actor(), campaign_id, checkpoint, update)
 
         if messaging.scopes is not None:
             scopes = messaging.scopes

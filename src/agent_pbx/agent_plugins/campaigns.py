@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import asdict, dataclass
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -11,6 +12,7 @@ from ..agent_messaging import AgentMessagingService, MessagingIdentity, session_
 from ..operator import OperatorService
 from ..persistence.transactions import begin_immediate
 from . import contracts
+from .coordinator_tracks import CoordinatorTracks
 from .continuations import Continuations, Thread
 
 
@@ -71,6 +73,17 @@ class PluginCampaigns:
         self.ledger = ledger
         self.messaging = messaging
         self.store = messaging.store
+        self.coordinator_allowed = lambda agent, thread: False
+        director = os.environ.get("AGENT_PBX_COORDINATOR_AGENT", "").strip()
+        self.tracks = None
+        if director:
+            if not director.startswith("codex-plugin-"):
+                raise ValueError("Configure the exact enrolled managed coordinator seat")
+            self.tracks = CoordinatorTracks(
+                self.store, director,
+                lambda: self.coordinator_allowed(director, session_id(self.store.get_agent(director) or {})),
+            )
+            self.tracks.initialize()
         with ledger.db.managed() as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS plugin_campaign_grants (

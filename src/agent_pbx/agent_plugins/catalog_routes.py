@@ -5,6 +5,9 @@ from contextlib import nullcontext
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field
 
+from ..auth import ClientPrincipal, require_global_controller
+from .coordinator_tracks import CheckpointAcceptance, TrackDecision, TrackWake
+
 from .catalogs import Catalogs, Kind
 from .routes import Payload, _call, require_local_owner
 
@@ -137,11 +140,52 @@ def register_catalog_routes(app, service, seats, campaigns, scheduler=None):
             return roster("plugin")
 
     if seats is not None and campaigns is not None:
+        if campaigns.tracks is not None:
+            path = "/plugin/seats/{namespace}/worksets"
+
+            def workset_seat(namespace: str) -> dict:
+                seat = next((row for row in seats.list() if row["namespace"] == namespace), None)
+                if (seat is None or seat["agent_id"] != campaigns.tracks.director
+                        or not campaigns.coordinator_allowed(seat["agent_id"], seat["codex_session_id"])):
+                    raise HTTPException(404, "Managed coordinator work sets unavailable for this seat.")
+                return seat
+
+            def owner_identity(principal: ClientPrincipal = Depends(require_global_controller)) -> str:
+                if principal.token_id is None:
+                    raise HTTPException(403, "Authenticated local owner required.")
+                return principal.token_id
+
+            @router.get(path, include_in_schema=False)
+            def tracked_work(namespace: str, _owner: str = Depends(owner_identity)):
+                seat = workset_seat(namespace)
+                return {"tracks": campaigns.tracks.dashboard(seat["codex_session_id"])}
+
+            @router.post(path + "/{campaign_id}/decision", include_in_schema=False)
+            def decide_work(namespace: str, campaign_id: str, request: TrackDecision,
+                            owner: str = Depends(owner_identity)):
+                seat = workset_seat(namespace)
+                return _call(campaigns.tracks.decision, seat["codex_session_id"], campaign_id, request, owner)
+
+            @router.post(path + "/{campaign_id}/{checkpoint}/accept", include_in_schema=False)
+            def accept_work(namespace: str, campaign_id: str, checkpoint: str, request: CheckpointAcceptance,
+                            owner: str = Depends(owner_identity)):
+                seat = workset_seat(namespace)
+                return _call(campaigns.tracks.accept, seat["codex_session_id"], campaign_id, checkpoint, request, owner)
+
+            @router.post(path + "/wake", include_in_schema=False)
+            def wake_work(namespace: str, request: TrackWake, owner: str = Depends(owner_identity)):
+                seat = workset_seat(namespace)
+                return _call(campaigns.tracks.wake, seat["codex_session_id"], owner, request, campaigns.messaging.delivery)
+
         @router.get("/plugin/seats/{namespace}/acceptance", include_in_schema=False)
         def acceptance(namespace: str):
             seat = next((row for row in seats.list() if row["namespace"] == namespace), None)
             if seat is None or "campaign_handoff" not in seat["capabilities"]:
                 raise HTTPException(404, "Acceptance view unavailable for this seat.")
-            return {"campaigns": campaigns.acceptance(seat["agent_id"], seat["codex_session_id"])}
+            result = {"campaigns": campaigns.acceptance(seat["agent_id"], seat["codex_session_id"])}
+            if (campaigns.tracks is not None and seat["agent_id"] == campaigns.tracks.director
+                    and campaigns.coordinator_allowed(seat["agent_id"], seat["codex_session_id"])):
+                result["tracked_work_sets"] = True
+            return result
 
     app.include_router(router)

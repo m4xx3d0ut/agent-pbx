@@ -538,7 +538,11 @@ def create_app(
                 await app.state.workerbee_controlled_run_executor.start()
             if scheduler is not None:
                 await stack.enter_async_context(scheduler.lifecycle())
-            message_task = asyncio.create_task(messaging.run()) if messaging is not None else None
+            def coordinator_wake_tick() -> None:
+                if plugin_campaigns is not None and plugin_campaigns.tracks is not None and messaging is not None:
+                    plugin_campaigns.tracks.retry_wakes(messaging.delivery)
+
+            message_task = asyncio.create_task(messaging.run(coordinator_wake_tick)) if messaging is not None else None
             try:
                 yield
             finally:
@@ -738,6 +742,12 @@ def create_app(
         if seats is not None:
             messaging.seat_credentials_admitted = seats.credentials_admitted
             app.state.plugin_seats = seats
+        if plugin_campaigns is not None and seats is not None:
+            def coordinator_allowed(agent: str, thread: str) -> bool:
+                return (seats.scope_artifact(agent, thread) is not None
+                        and seats.has_capability(agent, thread, "campaign_handoff"))
+
+            plugin_campaigns.coordinator_allowed = coordinator_allowed
         register_plugin_routes(app, plugins, plugin_campaigns, seats, plugin_workspaces)
         register_catalog_routes(app, plugins, seats, plugin_campaigns, scheduler)
     if scheduler is not None:

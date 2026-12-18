@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from uuid import UUID, uuid4
 
 from websockets.exceptions import WebSocketException
@@ -40,6 +40,7 @@ from .terminal_delivery import (
 
 TOKEN_KIND = "managed-agent-messaging"
 TOKEN_ENV = "AGENT_PBX_MESSAGING_TOKEN"
+STANDING_SCOPE_ENV = "AGENT_PBX_DM_AUTO_SCOPES"
 MESSAGE_TOOLS = ("pbx_message_send", "pbx_message_status")
 MESSAGE_SCOPE_TOOLS = (
     "pbx_message_scope_request", "pbx_message_scope_status",
@@ -105,6 +106,7 @@ class AgentMessagingService:
         codex_queue: CodexQueueDelivery | None = None,
         scope_requests: bool = False,
         scope_agents: frozenset[str] = frozenset(),
+        standing_scopes: frozenset[str] = frozenset(),
     ) -> None:
         self.store = store
         self.path = path
@@ -112,6 +114,7 @@ class AgentMessagingService:
         self.audience = audience
         self.seat_credentials_admitted = None
         self.codex_queue = codex_queue
+        self.standing_scopes = standing_scopes
         self.delivery = IdleTargetDeliveryService(store)
         path.touch(mode=0o600, exist_ok=True)
         with self._connect() as conn:
@@ -404,6 +407,10 @@ class AgentMessagingService:
         if expected_recipient_session is not None and session_id(recipient) != expected_recipient_session:
             raise ValueError("recipient session changed")
         scope_request_id = message_uuid(scope_request_id) if scope_request_id is not None else None
+        if scope_request_id is None and reply_to is None and self.scopes is not None:
+            scope_request_id = self.scopes.standing_request(
+                sender=identity.agent_id, recipient=recipient_id, configured=self.standing_scopes,
+            )
         binding = (identity.agent_id, identity.session_id, recipient_id, session_id(recipient), reply_to)
         digest = hashlib.sha256(body.encode()).hexdigest()
         assignment_id = message_uuid(assignment_id) if assignment_id is not None else None
@@ -753,10 +760,12 @@ class AgentMessagingService:
                 row["recipient"],
             )
 
-    async def run(self) -> None:
+    async def run(self, follow_up: Callable[[], None] | None = None) -> None:
         while True:
             try:
                 await asyncio.to_thread(self.deliver_due)
+                if follow_up is not None:
+                    await asyncio.to_thread(follow_up)
             except Exception:
                 logger.exception("Agent PBX message delivery worker failed")
             await asyncio.sleep(2)
@@ -774,6 +783,9 @@ def configured_messaging(
         audience=audience,
         codex_queue=codex_queue,
         scope_requests=os.environ.get("AGENT_PBX_DM_SCOPE_REQUESTS") == "1",
+        standing_scopes=frozenset(
+            message_uuid(scope.strip()) for scope in os.environ.get(STANDING_SCOPE_ENV, "").split(",") if scope.strip()
+        ),
         scope_agents=frozenset(
             agent.strip() for agent in os.environ.get("AGENT_PBX_DM_SCOPE_AGENTS", "").split(",")
             if agent.strip()

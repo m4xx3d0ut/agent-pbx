@@ -85,4 +85,16 @@ class CatalogController(TUIController):
         except ValueError as exc:
             self.notify(str(exc), severity="warning")
             return
-        self.push_screen(PluginAcceptanceScreen(namespace, result["campaigns"]))
+        async def open_tracked() -> None:
+            from ..screens.coordinator import CoordinatorScreen
+
+            work_endpoint = f"/v1/catalogs/plugin/seats/{quote(namespace, safe='')}/worksets"
+            try:
+                data = await self.request_plugin_ui("GET", work_endpoint)
+                self.push_screen(CoordinatorScreen(namespace, work_endpoint, data["tracks"], self.request_plugin_ui))
+            except (ValueError, KeyError) as exc:
+                self.notify(str(exc), severity="warning")
+
+        self.push_screen(PluginAcceptanceScreen(
+            namespace, result["campaigns"], open_tracked if result.get("tracked_work_sets") else None,
+        ))

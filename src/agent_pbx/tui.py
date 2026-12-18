@@ -19695,6 +19695,11 @@ class AgentPBXTUI(App[None]):
         dm_scopes = local_mcp and env_flag("AGENT_PBX_DM_SCOPE_REQUESTS")
         if dm_scopes:
             additional_tools += MESSAGE_SCOPE_TOOLS
+        coordinator_id = os.getenv("AGENT_PBX_COORDINATOR_AGENT", "").strip()
+        if plugin_host and dm_scopes and coordinator_id:
+            additional_tools += ("pbx_coordinator_campaign_tracks", "pbx_coordinator_track_progress")
+            if agent_id == coordinator_id:
+                additional_tools += ("pbx_coordinator_propose_workset",)
         if plugin_host:
             if env_flag("AGENT_PBX_CRON_SCHEDULER_ENABLED"):
                 additional_tools += SCHEDULER_SESSION_TOOLS

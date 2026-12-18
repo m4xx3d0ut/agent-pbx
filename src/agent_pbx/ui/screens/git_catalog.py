@@ -427,10 +427,11 @@ class PluginAcceptanceScreen(ModalScreen[None]):
     """
     BINDINGS = [("escape", "dismiss", "Close")]
 
-    def __init__(self, namespace: str, campaigns: list[dict]):
+    def __init__(self, namespace: str, campaigns: list[dict], open_tracked=None):
         super().__init__()
         self.namespace = namespace
         self.campaigns = campaigns
+        self.open_tracked = open_tracked
 
     def compose(self) -> ComposeResult:
         with Vertical():
@@ -454,8 +455,12 @@ class PluginAcceptanceScreen(ModalScreen[None]):
                         if row["delivery_command_id"]:
                             lines.append(f"Delivery command {row['delivery_command_id']}")
                         yield Static("\n".join(lines), markup=False)
+            if self.open_tracked is not None:
+                yield Button("Work sets", id="acceptance-work-sets", variant="primary")
             yield Button("Close", id="acceptance-close")
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "acceptance-close":
             self.dismiss()
+        elif event.button.id == "acceptance-work-sets" and self.open_tracked is not None:
+            await self.open_tracked()

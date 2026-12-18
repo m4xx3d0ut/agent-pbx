@@ -228,6 +228,24 @@ class MessageScopes:
             raise ValueError("one-message DM scope approval expired")
         self._check_participants(grant)
 
+    def standing_request(
+        self, *, sender: str, recipient: str, configured: frozenset[str],
+    ) -> str | None:
+        if not configured:
+            return None
+        with self.connect() as db:
+            matching = [
+                row["request_id"] for row in db.execute(
+                    """
+                    SELECT request_id FROM agent_message_scope_requests
+                    WHERE sender=? AND recipient=? AND policy='until_revoked'
+                    """, (sender, recipient),
+                ) if row["request_id"] in configured
+            ]
+        if len(matching) > 1:
+            raise ValueError("Multiple configured standing DM scopes match this exact pair")
+        return next(iter(matching), None)
+
     def offer_reply(self, db: Connection, parent_id: str) -> None:
         db.execute(
             "INSERT OR IGNORE INTO agent_message_reply_rights (parent_id, expires_at) VALUES (?, ?)",
