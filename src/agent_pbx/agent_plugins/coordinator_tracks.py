@@ -101,7 +101,8 @@ class ApprovedTrack(TrackInput):
 
 
 class TrackWake(TrackInput):
-    tracks: list[ApprovedTrack] = Field(min_length=1, max_length=100)
+    tracks: list[ApprovedTrack] = Field(default_factory=list, max_length=100)
+    resume_pending: bool = False
 
 
 class Progress(TrackInput):
@@ -145,6 +146,10 @@ CREATE TABLE IF NOT EXISTS coordinator_campaign_track_updates (
     evidence TEXT NOT NULL,
     created_at REAL NOT NULL,
     UNIQUE(campaign_id, checkpoint, revision)
+);
+CREATE TABLE IF NOT EXISTS coordinator_track_wake_intents (
+    campaign_id TEXT PRIMARY KEY REFERENCES coordinator_campaign_tracks(campaign_id),
+    review_reason TEXT
 );
 CREATE TABLE IF NOT EXISTS coordinator_track_close_wakes (
     campaign_id TEXT PRIMARY KEY REFERENCES coordinator_campaign_tracks(campaign_id),
@@ -323,11 +328,18 @@ class CoordinatorTracks:
             if receipt:
                 approval_note = receipt["approval_note"]
         wake = db.execute(
-            """SELECT delivery.request_id,delivery.state,delivery.attempt,delivery.reason,delivery.command_id
+            """SELECT delivery.request_id,delivery.thread AS target_thread,delivery.state,
+                      delivery.attempt,delivery.reason,delivery.command_id
                FROM coordinator_track_close_wakes AS wake JOIN coordinator_track_wake_delivery AS delivery USING(request_id)
                WHERE wake.campaign_id=?""", (campaign,),
         ).fetchone()
         native_closed = row["state"] == "active" and not self._native_active(db, campaign)
+        if wake is None and row["state"] == "active" and not native_closed:
+            intent = db.execute(
+                "SELECT review_reason FROM coordinator_track_wake_intents WHERE campaign_id=?", (campaign,),
+            ).fetchone()
+            if intent is not None:
+                wake = {"state": "awaiting_close", "attempt": 0, "reason": intent["review_reason"]}
         last_progress = max(row["settled_at"] or row["approved_at"] or row["created_at"],
                             *(cp["last_progress_at"] or 0 for cp in checkpoints), 0)
         return result | {
@@ -398,6 +410,7 @@ class CoordinatorTracks:
                 )
                 db.execute("""UPDATE coordinator_campaign_tracks SET state='active',approved_at=?,approved_by=?
                               WHERE campaign_id=?""", (now, owner, campaign))
+                db.execute("INSERT INTO coordinator_track_wake_intents(campaign_id) VALUES(?)", (campaign,))
             elif request.action == "cancel" and row["state"] in {"active", "proposed"}:
                 reason = contracts.text(request.reason or "", 400)
                 if row["state"] == "active":
@@ -462,10 +475,36 @@ class CoordinatorTracks:
             raise PluginConflict("The retained coordinator thread changed.")
         with self.store.connect() as db:
             begin_immediate(db)
+            if request.resume_pending:
+                for row in db.execute(
+                    """SELECT t.campaign_id,t.plan_revision
+                       FROM coordinator_track_wake_intents AS intent
+                       JOIN coordinator_campaign_tracks AS t USING(campaign_id)
+                       WHERE t.state='active' AND t.thread=? AND t.approved_by=?
+                         AND NOT EXISTS (SELECT 1 FROM coordinator_track_close_wakes AS claimed
+                                         WHERE claimed.campaign_id=t.campaign_id)
+                       ORDER BY t.approved_at,t.campaign_id LIMIT 100""",
+                    (thread, owner),
+                ):
+                    if len(candidates) == 100:
+                        break
+                    candidates.setdefault(row["campaign_id"], ApprovedTrack(**dict(row)))
             blockers: list[dict] = []
-            ready = [ref for key, ref in sorted(candidates.items())
-                     if not db.execute("SELECT 1 FROM coordinator_track_close_wakes WHERE campaign_id=?", (key,)).fetchone()
-                     and self._ready_to_wake(db, thread, owner, ref, blockers)]
+            ready = []
+            for key, ref in sorted(candidates.items()):
+                if db.execute("SELECT 1 FROM coordinator_track_close_wakes WHERE campaign_id=?", (key,)).fetchone():
+                    continue
+                previous_blockers = len(blockers)
+                if self._ready_to_wake(db, thread, owner, ref, blockers):
+                    ready.append(ref)
+                    continue
+                reason = "tool_preflight_blocked" if len(blockers) > previous_blockers else "track_not_ready"
+                db.execute(
+                    """UPDATE coordinator_track_wake_intents SET review_reason=? WHERE campaign_id=?
+                       AND EXISTS (SELECT 1 FROM coordinator_campaign_tracks AS t WHERE t.campaign_id=?
+                                   AND t.thread=? AND t.approved_by=? AND t.plan_revision=?)""",
+                    (reason, key, key, thread, owner, ref.plan_revision),
+                )
             if not ready:
                 return {"outcome": "tool_preflight_blocked" if blockers else "none_ready",
                         "tracks": [], "blockers": blockers}
@@ -505,7 +544,7 @@ class CoordinatorTracks:
             if row["expires"] <= now:
                 db.execute("""UPDATE coordinator_track_wake_delivery SET state='expired'
                               WHERE request_id=?""", (request_id,))
-                return {"outcome": "expired", "tracks": [], "blockers": blockers}
+                return {"outcome": "expired", "request_id": request_id, "tracks": [], "blockers": blockers}
             thread, owner, attempt = row["thread"], row["owner"], row["attempt"]
             refs = [
                 ApprovedTrack(campaign_id=ref["campaign_id"], plan_revision=ref["revision"])
@@ -518,7 +557,8 @@ class CoordinatorTracks:
             if not ready:
                 db.execute("""UPDATE coordinator_track_wake_delivery SET state='blocked',reason='track_changed'
                               WHERE request_id=?""", (request_id,))
-                return {"outcome": "none_ready", "tracks": [], "blockers": blockers}
+                return {"outcome": "blocked", "reason_code": "track_changed", "request_id": request_id,
+                        "tracks": [], "blockers": blockers}
             db.execute("""UPDATE coordinator_track_wake_delivery SET state='dispatching',attempt=attempt+1
                           WHERE request_id=?""", (request_id,))
 
@@ -554,7 +594,8 @@ class CoordinatorTracks:
                     """UPDATE coordinator_track_wake_delivery SET state='ambiguous',reason='dispatch_outcome_unknown'
                        WHERE request_id=? AND state='dispatching'""", (request_id,),
                 )
-            return {"outcome": "ambiguous", "tracks": tracks, "blockers": blockers}
+            return {"outcome": "ambiguous", "reason_code": "dispatch_outcome_unknown", "request_id": request_id,
+                    "tracks": tracks, "blockers": blockers}
         outcome = result.outcome.value
         retry = (outcome in {"target_not_ready", "overlay_active"}
                  or (outcome == "blocked" and result.reason_code == "writer_lease_unavailable"))
@@ -566,7 +607,7 @@ class CoordinatorTracks:
             )
         return {
             "outcome": outcome, "reason_code": result.reason_code, "retry_pending": retry,
-            "command_id": result.command_id, "tracks": tracks, "blockers": blockers,
+            "request_id": request_id, "command_id": result.command_id, "tracks": tracks, "blockers": blockers,
         }
 
     @staticmethod

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v2.10.0rc2 - 2026-12-18
+
+- Persist pending APBX continuation wake with the owner's track decision.
+- Recover saved continuation after closing a reopened Work sets review, while
+  preserving the exact owner, retained thread, and delivery safeguards.
+- Show the wake request, target thread and delivery receipt in Work sets.
+
 ## v2.10.0rc1 - 2026-12-18
 
 - Add opt-in APBX work sets with owner track approval, checkpoint evidence,

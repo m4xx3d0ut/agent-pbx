@@ -27,7 +27,7 @@ class CoordinatorScreen(ModalScreen[None]):
         self.namespace, self.endpoint, self.tracks, self.request = namespace, endpoint, tracks, request
         self.rows = []
         self.busy = False
-        self.approved = {}
+        self.close_after_decision = False
 
     def compose(self) -> ComposeResult:
         with Vertical():
@@ -45,6 +45,10 @@ class CoordinatorScreen(ModalScreen[None]):
     def on_mount(self) -> None:
         self.query_one(DataTable).add_columns("Work set", "Item", "Assignee", "State")
         self._render_tracks()
+
+    def on_unmount(self) -> None:
+        if self.app.is_running:
+            self.app.call_later(self._resume_saved_wakes)
 
     def _render_tracks(self) -> None:
         table = self.query_one(DataTable)
@@ -80,7 +84,15 @@ class CoordinatorScreen(ModalScreen[None]):
                     lines.append(f"Revision {item['revision']} · receipt {item['receipt_id']}")
                     lines.append(item["evidence"] or "")
             if wake := track.get("wake"):
-                lines.append(f"Continuation wake  {wake['state']} · {wake.get('reason') or wake['request_id']}")
+                state = wake["state"]
+                if state == "awaiting_close":
+                    lines.append("Continuation wake  Saved until a Work sets review closes.")
+                else:
+                    lines.append(f"Continuation wake  {state} · attempts {wake['attempt']}")
+                for key, label in (("request_id", "Wake request"), ("target_thread", "Retained thread"),
+                                   ("reason", "Reason"), ("command_id", "Command")):
+                    if value := wake.get(key):
+                        lines.append(f"{label}  {value}")
         self.query_one("#coordinator-preview", Static).update("\n".join(lines) or "No tracked work in this seat.")
 
     def on_data_table_row_highlighted(self, _event: DataTable.RowHighlighted) -> None:
@@ -90,7 +102,7 @@ class CoordinatorScreen(ModalScreen[None]):
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         kind = event.button.id
         if kind == "coordinator-close":
-            await self.action_close()
+            self.action_close()
             return
         if self.busy or kind not in {"coordinator-decision", "coordinator-refresh"}:
             return
@@ -115,7 +127,6 @@ class CoordinatorScreen(ModalScreen[None]):
                         track["campaign_id"], track["plan_revision"], "active",
                     ):
                         raise ValueError("Refresh to verify the exact track decision.")
-                    self.approved[track["campaign_id"]] = track["plan_revision"]
                 else:
                     body["expected_revision"] = cp["revision"]
                     key = quote(cp["key"], safe="")
@@ -131,19 +142,26 @@ class CoordinatorScreen(ModalScreen[None]):
             status.update(str(exc))
         finally:
             self.busy = False
-            self._preview()
+            if self.is_mounted:
+                if self.close_after_decision and self.is_active:
+                    self.dismiss()
+                else:
+                    self._preview()
 
-    async def action_close(self) -> None:
+    def action_close(self) -> None:
         if self.busy:
+            self.close_after_decision = True
             return
+        self.dismiss()
+
+    async def _resume_saved_wakes(self) -> None:
         try:
-            if self.approved:
-                refs = [{"campaign_id": campaign, "plan_revision": revision} for campaign, revision in self.approved.items()]
-                result = await self.request("POST", self.endpoint + "/wake", {"tracks": refs})
-                outcome = result.get("outcome", "unverified")
-                if result.get("retry_pending"):
-                    outcome = "deferred until the managed composer is ready"
+            result = await self.request("POST", self.endpoint + "/wake", {"resume_pending": True})
+            outcome = result.get("outcome", "unverified")
+            if result.get("retry_pending"):
+                outcome = "deferred until the managed composer is ready"
+            if outcome != "none_ready":
                 self.app.notify(f"Coordinator continuation  {outcome}")
         except (ValueError, RuntimeError):
-            self.app.notify("Approvals were saved. Check continuation status before sending instructions.", severity="warning")
-        self.dismiss()
+            self.app.notify("Wake review unavailable. Reopen Work sets and close it to check saved approvals.",
+                            severity="warning")
