@@ -15,6 +15,7 @@ from .repositories import (
     TerminalEditorRepository,
 )
 from .transactions import begin_immediate
+from .repositories.campaigns import insert_operator_campaign
 
 __all__ = [
     "AgentRepository",
@@ -30,4 +31,5 @@ __all__ = [
     "SQLiteConnectionFactory",
     "begin_immediate",
     "initialize_schema",
+    "insert_operator_campaign",
 ]

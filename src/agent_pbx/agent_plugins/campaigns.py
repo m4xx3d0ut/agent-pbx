@@ -84,6 +84,7 @@ class PluginCampaigns:
                 lambda: self.coordinator_allowed(director, session_id(self.store.get_agent(director) or {})),
             )
             self.tracks.initialize()
+            messaging.follow_up = self.retry_wakes
         with ledger.db.managed() as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS plugin_campaign_grants (
@@ -95,6 +96,10 @@ class PluginCampaigns:
                     revoked_at INTEGER
                 )
             """)
+
+    def retry_wakes(self) -> None:
+        if self.tracks is not None:
+            self.tracks.retry_wakes(self.messaging.delivery)
 
     @staticmethod
     def _row(db, workflow_id: str) -> dict:

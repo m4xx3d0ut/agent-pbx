@@ -1,11 +1,26 @@
 """Agent PBX TUI operations for owner-managed Git catalogs."""
 
+import os
 from urllib.parse import quote
 
+from ...agent_messaging import MESSAGE_SCOPE_TOOLS
+from ...agent_plugins.contracts import SCHEDULER_SESSION_TOOLS
 from ..preferences import DEFAULT_TUI_THEME
 from ..screens.git_catalog import GitCatalogScreen, PluginAcceptanceScreen
 from ..theme_styles import build_theme
 from ._base import TUIController
+
+
+def catalog_session_tools(agent: str, *, plugin_host: bool, dm_scopes: bool, scheduler: bool) -> tuple[str, ...]:
+    tools = MESSAGE_SCOPE_TOOLS if dm_scopes else ()
+    director = os.getenv("AGENT_PBX_COORDINATOR_AGENT", "").strip()
+    if plugin_host and dm_scopes and director:
+        tools += ("pbx_coordinator_campaign_tracks", "pbx_coordinator_track_progress")
+        if agent == director:
+            tools += ("pbx_coordinator_propose_workset",)
+    if scheduler:
+        tools += SCHEDULER_SESSION_TOOLS
+    return tools
 
 
 class CatalogController(TUIController):

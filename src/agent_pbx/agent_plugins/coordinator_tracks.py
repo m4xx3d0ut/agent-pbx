@@ -15,6 +15,7 @@ from ..agent_messaging import MessagingIdentity, session_id
 from ..codex_config import tomllib
 from ..runtime_tmux import process_start_ticks
 from ..operator import OperatorService
+from ..persistence.repositories.campaigns import insert_operator_campaign
 from ..persistence.transactions import begin_immediate
 from ..store import _operator_terminal_projection_state
 from ..terminal_delivery import IdleTargetDeliveryRequest
@@ -389,7 +390,7 @@ class CoordinatorTracks:
                 origin = {"coordinator_workset": row["workset_id"], "plan_revision": row["plan_revision"]}
                 if request.reason and request.reason.strip():
                     origin["approval_note"] = contracts.text(request.reason.strip(), 400)
-                self.store.insert_operator_campaign(
+                insert_operator_campaign(
                     db, campaign, plan["operator"] or self.director, plan["title"], plan["objective"],
                     [c for cp in plan["checkpoints"] for c in cp["criteria"]], assignments, now,
                     origin=origin,
