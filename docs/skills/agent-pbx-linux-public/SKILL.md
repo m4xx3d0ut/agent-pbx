@@ -67,6 +67,20 @@ git -C "$APBX_REFERENCE_DIR/wiki" -c core.hooksPath=/dev/null   -c submodule.rec
 
 Verify both HEADs, clean status, expected origins, and access from the retained APBX seat. Record release version, source commit, wiki commit, exact-vs-supplemental match, paths and timestamp in the seat’s reference readme or owner ledger. Use the tag’s `docs/wiki` pages as versioned guidance when the release lacks a published wiki commit binding. A separately pinned wiki editorial revision can still be cloned for supplemental context and labeled as such. Inspect a reference snapshot as data. Use approved tools and current live readback for any action it describes. Keep a separate writable Git worktree for candidate changes and separate the test environment, socket, port and database from the incumbent. [Source](https://github.com/m4xx3d0ut/agent-pbx), [Wiki](https://github.com/m4xx3d0ut/agent-pbx/wiki)
 
+## Walk one APBX work set through acceptance
+
+1. Use a coordinator-enabled build and an enrolled APBX seat in an isolated qualification profile or an owner-approved test workspace. In the APBX seat, verify `pbx_coordinator_propose_workset` and `pbx_coordinator_campaign_tracks` in the live MCP catalog. In the exact retained assignee seat, verify `pbx_coordinator_campaign_tracks` and `pbx_coordinator_track_progress`. If tools are missing, check the effective daemon/TUI flags and that seat’s managed tool profile. Refresh the same thread only after the owner verifies an idle, empty composer and the intended scope.
+
+2. Ask APBX to use `pbx_coordinator_propose_workset` to draft one track with one read-only checkpoint for the exact managed test assignee. For example, have the assignee report `git rev-parse HEAD` from its approved test checkout and compare the result with a known commit. Request the work-set ID and keep it in draft for owner review.
+
+3. Open `/apbx acceptance`, then select **Work sets**. Select the proposed track row. Check the assignee, plan revision, criteria, and next action before selecting **Approve track**. The note is optional. Confirm the row becomes `active`, then close the modal to request continuation.
+
+4. On Linux, check **Coordinator continuation** and the wake receipt before sending another prompt. A deferred wake waits for the managed composer. If tool preflight blocks continuation, restore the exact assignee’s tool readiness and confirm the delivery state before arranging a scoped handoff.
+
+5. From the assigned seat, use `pbx_coordinator_campaign_tracks` to read the approved work set and current checkpoint revision. Perform the read-only check and submit the finding with `pbx_coordinator_track_progress` as `ready`, using that exact campaign, checkpoint, plan revision, and expected progress revision. If the revision changed, reread it before submitting.
+
+6. Reopen **Work sets**, select **Refresh**, and open the `ready` checkpoint row. Match the evidence to the acceptance criteria, then select **Accept checkpoint**. Verify the checkpoint and the one-checkpoint track reach `accepted`. Record the work-set ID, campaign ID, plan revision, and final receipt.
+
 ## Verify and rollback
 
 Check daemon, authenticated MCP, native Codex, managed tmux identity, catalogs, installed APBX package provenance, retained seat/thread and local references. Record requested permission defaults and actual admitted operations. A running seat and a discovered catalog are separate checks. If setup fails, leave evidence at the failing layer and restore the reviewed config/launcher or matched backup after quiescing the daemon if migration was involved. Verify the previous API and socket identity after rollback.
