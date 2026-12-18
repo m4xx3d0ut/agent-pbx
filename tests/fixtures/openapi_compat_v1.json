@@ -15101,7 +15101,7 @@
   },
   "info": {
     "title": "Agent PBX",
-    "version": "2.9.1+coordinator.dev1"
+    "version": "2.10.0rc1"
   },
   "openapi": "3.1.0",
   "paths": {

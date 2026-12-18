@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## v2.10.0rc1 - 2026-12-18
+
+- Add opt-in APBX work sets with owner track approval, checkpoint evidence,
+  and acceptance in the managed seat's **Work sets** view.
+- Add continuation wake with readiness checks for the exact retained assignee.
+  The current automatic readiness check uses Linux process information.
+- Allow an owner to configure previously approved, direction-specific standing
+  DM scopes by request ID.
+- Add `agent-pbx references init` and `status` to initialize and verify pinned
+  public source and wiki checkouts.
+- Document Linux and macOS APBX setup and a one-checkpoint walkthrough in the
+  public workstation skills.
+
 ## v2.9.1 - 2026-12-16
 
 - Fix the host-permission release test to use a `pwd` path available on both
