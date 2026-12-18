@@ -36,6 +36,8 @@ Elevation uses the platform owner’s approved workflow when separately requeste
 | Dedicated tmux | Discover existing mode and owner | Keep its separate managed service and exact socket for a workstation that owns seats. Preserve a ready socket through daemon updates. |
 | Codex event bridge | Default-on in the 2.9.x release baseline | Verify Ready/connected in health and actual retained native Codex visibility. |
 | Source and wiki references | Owner-initialized | Pin both in the APBX seat’s local reference workspace and record the provenance. |
+| `AGENT_PBX_COORDINATOR_AGENT` | Unset. Available in coordinator candidates. | Keep unset for stock setup. To qualify work-set controls, use the exact enrolled APBX ID in both the daemon and TUI, normally `codex-plugin-apbx`. Keep messaging and scoped DM enabled, then verify the retained seat’s tools. |
+| `AGENT_PBX_DM_AUTO_SCOPES` | Unset. Available in coordinator candidates. | Keep unset for public defaults. An owner can separately configure exact approved standing DM request IDs in the daemon for each direction. |
 
 Configure the exact daemon service environment and the TUI launcher independently. Reopen the TUI after its own profile changes. The daemon and TUI must authenticate against the same loopback listener with matched local controller profiles.
 
@@ -47,6 +49,8 @@ Configure the exact daemon service environment and the TUI launcher independentl
 ## Initialize matched Git references
 
 Use the exact release tag and peeled source commit from trusted published metadata for the running daemon/TUI. Join the upstream tag with the installed artifact provenance. Check the Git release command or asset receipts if the Python package metadata omits source identity. Locally modified builds need their build or overlay receipt.
+
+Use `agent-pbx references init --help` to check whether the selected build provides the atomic initializer. If available, pass the reviewed release tag, source and wiki commits, and owner-local directory. Verify with `agent-pbx references status --directory <path>`. Supply the corresponding published wiki stage manifest when available. A separate pinned wiki without that manifest is supplemental.
 
 For a version with a reviewed wiki revision, clone and detach both refs under an owner-local directory in the APBX seat workspace. A portable manual sequence is below. Set the shell variables to the inspected absolute seat reference path, approved version tag, full peeled source commit and reviewed public wiki commit before running it. Use fresh destination directories on first setup.
 
