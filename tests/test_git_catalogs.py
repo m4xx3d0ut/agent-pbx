@@ -466,3 +466,71 @@ async def test_native_theme_catalog_uses_active_selection_and_previews(tmp_path,
             assert "again" in await screen.change("uninstall")
             await screen.change("uninstall")
             assert (await ui.request_plugin_ui("GET", "/v1/catalogs/theme"))["installed"] == []
+
+
+@pytest.mark.asyncio
+async def test_browser_store_real_catalog_install_uninstall(tmp_path, remotes, monkeypatch):
+    import httpx
+    from agent_pbx.api import create_app
+    from agent_pbx.config import ServerConfig
+
+    monkeypatch.setenv("AGENT_PBX_MESSAGING_ENABLED", "1")
+    raw = wheel_data()
+    wheel = "dist/" + WHEEL
+    source, commit, repo = remotes("store-package", {wheel: raw})
+    git(repo, "tag", "v0.1")
+    icon = b"\x89PNG\r\n\x1a\nfixture"
+    entry = {
+        "id": "test.probe", "name": "Probe", "description": "Test plugin",
+        "full_description": "Long description.\nSecond paragraph.",
+        "icon": {"file": "icon.png", "sha256": hashlib.sha256(icon).hexdigest()},
+        "host": ">=2.9.0.dev0,<3",
+        "source": {"url": source, "tag": "v0.1", "commit": commit},
+        "wheel": {"file": wheel, "sha256": hashlib.sha256(raw).hexdigest(),
+                  "executor": "e" * 64, "dependencies": "d" * 64},
+    }
+    url, index, _ = remotes("store-catalog", {"catalog.json": manifest("plugin", [entry]), "icon.png": icon})
+    app = create_app(ServerConfig(db_path=tmp_path / "store.sqlite", token="fixture", agent_plugins_enabled=True),
+                     plugin_daemon_owner=True)
+    owner = {"Authorization": "Bearer fixture"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 1)),
+                                 base_url="http://127.0.0.1") as client:
+        page = await client.get("/plugin-store/")
+        assert page.status_code == 200 and "Plugin Store" in page.text
+        assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+        assert (await client.get("/plugin-store/store.js")).status_code == 200
+        assert (await client.post("/v1/catalogs/plugin/store-session")).status_code == 401
+        assert (await client.get("/plugin-store/api/roster")).status_code == 401
+        assert (await client.post("/v1/catalogs/plugin/repositories", headers=owner, json={"url": url})).status_code == 200
+        launch = await client.post("/v1/catalogs/plugin/store-session", headers=owner)
+        assert launch.status_code == 200
+        key = launch.json()["path"].split("#")[1]
+        browser = {"X-APBX-Store-Session": key}
+        assert key != "fixture"
+        assert (await client.get("/v1/agents", headers=browser)).status_code == 401
+        assert (await client.get("/plugin-store/api/roster", headers=browser | {"Origin": "https://example.test"})).status_code == 403
+        assert (await client.get("/plugin-store/api/roster", headers=browser | {"X-Forwarded-For": "127.0.0.1"})).status_code == 403
+        roster = (await client.get("/plugin-store/api/roster", headers=browser)).json()
+        discovered = roster["repositories"][0]["entries"][0]
+        assert discovered["full_description"] == entry["full_description"]
+        assert discovered["icon_data"].startswith("data:image/png;base64,")
+        result = await client.post("/plugin-store/api/review", headers=browser, json={
+            "url": url, "commit": index, "entry_id": entry["id"],
+        })
+        assert result.status_code == 200, result.text
+        reviewed = result.json()
+        approval = {"plugin_id": entry["id"], "artifact": reviewed["artifact"], "expected": None,
+                    "reviewed_capabilities": reviewed["capabilities"],
+                    "reviewed_managed_capabilities": reviewed["managed_capabilities"]}
+        assert (await client.get("/plugin-store/api/roster", headers=browser)).json()["installed"] == []
+        result = await client.post("/plugin-store/api/install", headers=browser, json=approval)
+        assert result.status_code == 200, result.text
+        assert result.json()["installed"][0]["id"] == entry["id"]
+        tui = await client.get("/v1/catalogs/plugin", headers=owner)
+        assert tui.json()["installed"] == result.json()["installed"]
+        removal = {"plugin_id": entry["id"], "expected": reviewed["artifact"], "confirm": entry["id"]}
+        assert (await client.post("/plugin-store/api/uninstall", headers=browser,
+                                  json=removal | {"confirm": "wrong"})).status_code == 422
+        result = await client.post("/plugin-store/api/uninstall", headers=browser, json=removal)
+        assert result.status_code == 200, result.text
+        assert result.json()["installed"] == []

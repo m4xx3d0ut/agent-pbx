@@ -68,7 +68,7 @@ version = {attr = "agent_pbx.__version__"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-agent_pbx = ["skill_packs/*/SKILL.md"]
+agent_pbx = ["skill_packs/*/SKILL.md", "agent_plugins/storefront_assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

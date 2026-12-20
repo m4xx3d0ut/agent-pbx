@@ -27,7 +27,7 @@ class GitCatalogScreen(ModalScreen[None]):
     """
     BINDINGS = [("escape", "dismiss", "Close")]
 
-    def __init__(self, kind, roster, request, *, theme_action=None, seat_action=None, roster_changed=None):
+    def __init__(self, kind, roster, request, *, theme_action=None, seat_action=None, roster_changed=None, store_action=None):
         super().__init__()
         self.kind = kind
         self.roster = roster
@@ -35,6 +35,7 @@ class GitCatalogScreen(ModalScreen[None]):
         self.theme_action = theme_action
         self.seat_action = seat_action
         self.roster_changed = roster_changed
+        self.store_action = store_action
         self.url = None
         self.entry_key = None
         self.items = {}
@@ -57,6 +58,8 @@ class GitCatalogScreen(ModalScreen[None]):
                 yield Button("Add repo", id="add")
                 yield Button("Refresh repo", id="refresh")
                 yield Button("Remove repo", id="remove")
+                if self.kind == "plugin" and self.store_action is not None:
+                    yield Button("Plugin Store", id="store", variant="primary")
             yield DataTable(id="catalog-items", cursor_type="row")
             yield Static("", id="catalog-review", markup=False)
             if self.kind == "plugin":
@@ -89,6 +92,25 @@ class GitCatalogScreen(ModalScreen[None]):
         self.query_one("#catalog-origins", DataTable).add_columns("Repository", "State")
         self.query_one("#catalog-items", DataTable).add_columns("Name", "State", "Version", "Repository")
         self.refresh_rows()
+        if self.kind == "plugin":
+            self.set_interval(4, self.refresh_store_state)
+
+    async def refresh_store_state(self):
+        if self.working:
+            return
+        try:
+            roster = await self.request("GET", self.base)
+        except ValueError:
+            return
+        if not self.working and roster != self.roster:
+            self.staged = None
+            self.staged_manifest = None
+            self.confirmation = None
+            self.query_one("#catalog-review", Static).update("Catalog state updated.")
+            self.roster = roster
+            self.refresh_rows()
+            if self.roster_changed is not None:
+                await self.roster_changed()
 
     def refresh_rows(self):
         origins = self.query_one("#catalog-origins", DataTable)
@@ -264,6 +286,9 @@ class GitCatalogScreen(ModalScreen[None]):
         action = event.button.id
         if action == "close":
             self.dismiss()
+            return
+        if action == "store" and self.store_action is not None:
+            await self.store_action()
             return
         if self.working:
             return

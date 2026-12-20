@@ -6,9 +6,13 @@ Use HTTPS or an explicit SSH URL such as `ssh://git@gitea.example.test:32222/own
 
 Discovery follows the repository's Git HEAD. If the server reports that HEAD is missing, Agent PBX reads `refs/heads/main`. Plugin package downloads still require the exact reviewed source tag and commit.
 
+## Plugin Store
+
+Choose `/plugin store` from the TUI command palette to open the store in your default browser. The local browser session expires after one hour. Browse or search configured catalogs, open plugin details, and review the exact source and capabilities before installing. The store and TUI read the same installed roster. An installed package changes its action to Uninstall; turn any managed seat Off in the TUI first. The existing `/plugins` manager continues to handle repository configuration, seat setup and runtime controls.
+
 ## Plugin catalog
 
-The root `catalog.json` has schema `agent-pbx.plugin-catalog/v1` and an `entries` array. Each entry declares `id`, `name`, `description`, and a PEP 440 `host` compatibility specifier. Its `source` object contains `url`, approved `tag`, and the full `commit`. Its `wheel` object contains the repository-relative `file`, exact `sha256`, and the reviewed `executor` and `dependencies` SHA-256 pins. Commit the reviewed wheel to the source repository, create the release tag, then update the metadata catalog.
+The root `catalog.json` has schema `agent-pbx.plugin-catalog/v1` and an `entries` array. Each entry declares `id`, `name`, `description`, and a PEP 440 `host` compatibility specifier. Its `source` object contains `url`, approved `tag`, and the full `commit`. Its `wheel` object contains the repository-relative `file`, exact `sha256`, and the reviewed `executor` and `dependencies` SHA-256 pins. Commit the reviewed wheel to the source repository, create the release tag, then update the metadata catalog. Optional `full_description` provides detailed plain text (up to 4,000 characters). Optional `icon` is an object containing `file` (a repository-relative PNG, JPEG or WebP, up to 64 KiB) and `sha256`. The store verifies the icon against the catalog snapshot and uses its Cosmos Mechane mark when no plugin icon is supplied. Existing catalogs require no changes.
 
 1. Select a compatible entry and choose **Review package**. Agent PBX verifies the approved tag resolves to the declared commit, checks the wheel hash and plugin manifest, and presents the artifact and capabilities.
 2. Choose **Install** to approve that exact artifact. For a managed Agent, choose **Create seat** to prepare a private workspace and retained Codex thread. **Use existing** links a verified owner-local pair. Apbx ships an AGENT-Z3R0 persona for a fresh workspace.

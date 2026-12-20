@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from hashlib import sha256
 import json
 import os
@@ -147,13 +148,30 @@ def _entry(kind: Kind, entry: object, git: GitSnapshot) -> dict:
         keys |= {"source", "wheel", "host"}
     else:
         keys |= {"file", "sha256"}
-    out = dict(contracts.object_fields(entry, required=keys))
+    optional = {"full_description", "icon"} if kind == "plugin" else set()
+    out = dict(contracts.object_fields(entry, required=keys, optional=optional))
     if not isinstance(out["id"], str) or not IDENTIFIER.fullmatch(out["id"]):
         raise ValueError("Invalid catalog entry ID.")
     if not isinstance(out["name"], str) or not LABEL.fullmatch(out["name"]):
         raise ValueError("Invalid catalog display name.")
     contracts.text(out["description"], 240)
     if kind == "plugin":
+        if "full_description" in out:
+            description = out["full_description"]
+            if not isinstance(description, str) or len(description) > 4000:
+                raise ValueError("Invalid plugin full description.")
+            contracts.text(description.replace("\n", " "), 4000)
+        if "icon" in out:
+            icon = contracts.object_fields(out["icon"], required={"file", "sha256"})
+            filename = icon["file"]
+            suffix = PurePosixPath(filename).suffix if isinstance(filename, str) else ""
+            media = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp"}.get(suffix)
+            if media is None:
+                raise ValueError("Plugin icons must be PNG, JPEG or WebP files.")
+            raw = git.blob(blob_path(filename, suffix), 65536)
+            if content_hash(raw) != _digest(icon["sha256"]):
+                raise PluginConflict("Plugin icon does not match the catalog digest.")
+            out["icon_data"] = f"data:image/{media};base64," + base64.b64encode(raw).decode("ascii")
         source = contracts.object_fields(out["source"], required={"url", "tag", "commit"})
         repository_url(source["url"])
         if not isinstance(source["commit"], str) or not COMMIT.fullmatch(source["commit"]):
