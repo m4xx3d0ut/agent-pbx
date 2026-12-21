@@ -60,12 +60,12 @@
       "lines": 563
     },
     "src/agent_pbx/ui/command_catalog.py": {
-      "ast_nodes": 3899,
-      "bytes": 39222,
+      "ast_nodes": 3915,
+      "bytes": 39380,
       "classes": 3,
       "functions": 6,
       "imports": 9,
-      "lines": 782
+      "lines": 784
     },
     "src/agent_pbx/ui/controllers/github.py": {
       "ast_nodes": 6966,

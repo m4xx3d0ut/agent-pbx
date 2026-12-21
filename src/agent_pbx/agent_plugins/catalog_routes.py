@@ -189,3 +189,14 @@ def register_catalog_routes(app, service, seats, campaigns, scheduler=None):
             return result
 
     app.include_router(router)
+    from .storefront import register_storefront
+    from .storefront_descriptions import source_descriptions
+
+    def description(request: Install):
+        entry = _call(catalogs.entry, "plugin", request.url, request.commit, request.entry_id)
+        return source_descriptions(entry)
+
+    register_storefront(app, roster=roster, install=install, activate=activate_package,
+                        description=description,
+                        uninstall=uninstall_plugin if seats is not None else None,
+                        install_model=Install, activation_model=PackageActivation, uninstall_model=Uninstall)

@@ -1,6 +1,8 @@
 """Agent PBX TUI operations for owner-managed Git catalogs."""
 
+import asyncio
 import os
+import webbrowser
 from urllib.parse import quote
 
 from ...agent_messaging import MESSAGE_SCOPE_TOOLS
@@ -40,8 +42,24 @@ class CatalogController(TUIController):
             return
         self.push_screen(GitCatalogScreen(
             "plugin", roster, self.request_plugin_ui, seat_action=self.toggle_plugin_seat,
-            roster_changed=self.refresh_agents,
+            roster_changed=self.refresh_agents, store_action=self.open_plugin_store,
         ))
+
+    def palette_plugin_store(self) -> None:
+        self.run_async_worker(self.open_plugin_store, name="plugin-store", exclusive=True)
+
+    async def open_plugin_store(self) -> None:
+        try:
+            result = await self.request_plugin_ui("POST", "/v1/catalogs/plugin/store-session")
+            path = result["path"]
+            if not path.startswith("/plugin-store/#"):
+                raise ValueError("Invalid plugin store launch response.")
+            opened = await asyncio.to_thread(webbrowser.open, self.server.rstrip("/") + path)
+            if not opened:
+                raise ValueError("The default browser could not be opened.")
+            self.notify("Plugin Store opened in your browser.")
+        except (ValueError, KeyError, OSError) as exc:
+            self.notify(str(exc), severity="warning")
 
     def palette_catalog_themes(self) -> None:
         self.run_async_worker(self.open_theme_manager, name="theme-manager", exclusive=True)

@@ -44,6 +44,7 @@ class CommandDescriptor:
 
 REVIEWED_COMMAND_TITLES = (
     "/plugins",
+    "/plugin store",
     "/capture",
     "/themes",
     "/kronos show",
@@ -324,6 +325,7 @@ def iter_system_commands(
 ) -> Iterable[SystemCommand]:
     catalog = CommandCatalog()
     if getattr(app, "plugin_panel_enabled", False):
+        yield catalog.command("/plugin store", "Open Plugin Store in the default browser", app._catalog_controller.palette_plugin_store)
         yield catalog.command("/plugins", "Browse and manage plugin repositories", app.palette_plugins)
         yield catalog.command("/plugins runs", "Review scheduled plugin instances and runs", app.palette_plugin_runs)
         yield catalog.command("/themes", "Browse and manage theme repositories", app._catalog_controller.palette_catalog_themes)
