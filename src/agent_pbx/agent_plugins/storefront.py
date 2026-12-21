@@ -62,7 +62,7 @@ def register_storefront(app, *, roster, install, activate, uninstall, install_mo
 
     @app.get("/plugin-store/{asset}", dependencies=[Depends(local)], include_in_schema=False)
     def assets(asset: str):
-        if asset not in {"store.css", "store.js"}:
+        if asset not in {"store.css", "store.js", "cm-logo.webp"}:
             raise HTTPException(404)
         return FileResponse(ASSETS / asset, headers=HEADERS)
 

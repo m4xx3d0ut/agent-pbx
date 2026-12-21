@@ -27,7 +27,9 @@ function items() {
 }
 function icon(entry) {
   const el = node('div', undefined, 'icon');
-  const fallback = () => el.replaceChildren(node('span', 'CM'));
+  const fallback = () => {
+    const image = node('img'); image.alt = ''; image.src = 'cm-logo.webp'; el.replaceChildren(image);
+  };
   if (typeof entry.icon_data === 'string' && /^data:image\/(png|jpeg|webp);base64,/.test(entry.icon_data)) {
     const image = node('img'); image.alt = ''; image.addEventListener('error', fallback); image.src = entry.icon_data; el.append(image);
   } else fallback();
@@ -41,6 +43,10 @@ function state(item) {
   if (item.entry.compatible === false) return 'Incompatible';
   if (roster.installed.some(row => row.id === item.entry.id)) return 'Another version installed';
   return 'Available';
+}
+function stateLabel(item) {
+  const warning = !item.installed && state(item) !== 'Available';
+  return node('span', state(item), warning ? 'state warning' : 'state');
 }
 function action(item) {
   const b = button(item.installed ? 'Uninstall' : 'Install', () => perform(item), item.installed ? '' : 'primary');
@@ -58,7 +64,7 @@ function render() {
   const rows = items().filter(item => (filter !== 'installed' || item.installed) && `${name(item)} ${item.entry.description} ${item.entry.id}`.toLowerCase().includes(search));
   for (const item of rows) {
     const card = node('article', undefined, 'card'), footer = node('div', undefined, 'actions');
-    footer.append(action(item), button('Details', () => showDetail(item)), node('span', state(item), 'state'));
+    footer.append(action(item), button('Details', () => showDetail(item)), stateLabel(item));
     card.append(header(item), node('p', item.entry.description, 'description'), footer); grid.append(card);
   }
   if (!rows.length) grid.append(node('p', roster.repositories.length ? 'No matching plugins.' : 'No catalogs yet. Add a Git catalog using /plugins in Agent PBX.'));
@@ -75,7 +81,7 @@ function showDetail(item) {
   if (!item.entry.full_description && typeof guide === 'string') area.append(node('p', guide));
   if (item.repo) area.append(node('p', 'Catalog: ' + item.repo.url, 'meta'));
   if (item.installed && seat(item) && seat(item).state !== 'off') area.append(node('p', 'Turn this managed seat Off in Agent PBX before uninstalling.'));
-  const footer = node('div', undefined, 'actions'); footer.append(action(item), node('span', state(item), 'state')); area.append(footer);
+  const footer = node('div', undefined, 'actions'); footer.append(action(item), stateLabel(item)); area.append(footer);
   if (!$('detail').open) $('detail').showModal();
 }
 function confirmReview(title, details, label) {

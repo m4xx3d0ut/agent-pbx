@@ -499,6 +499,9 @@ async def test_browser_store_real_catalog_install_uninstall(tmp_path, remotes, m
         assert page.status_code == 200 and "Plugin Store" in page.text
         assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
         assert (await client.get("/plugin-store/store.js")).status_code == 200
+        logo = await client.get("/plugin-store/cm-logo.webp")
+        assert logo.status_code == 200 and logo.content.startswith(b"RIFF")
+        assert "cm-logo.webp" in page.text
         assert (await client.post("/v1/catalogs/plugin/store-session")).status_code == 401
         assert (await client.get("/plugin-store/api/roster")).status_code == 401
         assert (await client.post("/v1/catalogs/plugin/repositories", headers=owner, json={"url": url})).status_code == 200
