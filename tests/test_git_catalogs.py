@@ -477,7 +477,7 @@ async def test_browser_store_real_catalog_install_uninstall(tmp_path, remotes, m
     monkeypatch.setenv("AGENT_PBX_MESSAGING_ENABLED", "1")
     raw = wheel_data()
     wheel = "dist/" + WHEEL
-    source, commit, repo = remotes("store-package", {wheel: raw})
+    source, commit, repo = remotes("store-package", {wheel: raw, "README.md": b"# Probe\n\nA repository-specific introduction.\n\n## Install\nIgnored installation instructions.\n"})
     git(repo, "tag", "v0.1")
     icon = b"\x89PNG\r\n\x1a\nfixture"
     entry = {
@@ -517,6 +517,14 @@ async def test_browser_store_real_catalog_install_uninstall(tmp_path, remotes, m
         discovered = roster["repositories"][0]["entries"][0]
         assert discovered["full_description"] == entry["full_description"]
         assert discovered["icon_data"].startswith("data:image/png;base64,")
+        description = await client.post("/plugin-store/api/description", headers=browser, json={
+            "url": url, "commit": index, "entry_id": entry["id"],
+        })
+        assert description.status_code == 200, description.text
+        assert description.json() == {"repository_description": "", "readme_description": "A repository-specific introduction."}
+        assert (await client.post("/plugin-store/api/description", headers=browser, json={
+            "url": url, "commit": "a" * 40, "entry_id": entry["id"],
+        })).status_code == 409
         result = await client.post("/plugin-store/api/review", headers=browser, json={
             "url": url, "commit": index, "entry_id": entry["id"],
         })

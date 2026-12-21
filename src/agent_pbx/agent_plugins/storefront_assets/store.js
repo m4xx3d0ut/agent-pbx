@@ -4,6 +4,7 @@ const fragment = location.hash.slice(1);
 if (fragment) { sessionStorage.setItem('apbx-store-session', fragment); history.replaceState(null, '', location.pathname); }
 const session = sessionStorage.getItem('apbx-store-session') || '';
 let roster = {repositories: [], installed: [], seats: []}, filter = 'all', busy = false, refreshing = false, selected = null;
+const descriptions = new Map();
 const node = (tag, text, cls) => {const el = document.createElement(tag); if (text !== undefined) el.textContent = text; if (cls) el.className = cls; return el;};
 const button = (text, action, cls) => {const b = node('button', text, cls); b.type = 'button'; b.addEventListener('click', action); return b;};
 async function api(path, payload) {
@@ -73,12 +74,49 @@ function render() {
     if (current) showDetail(current); else { $('detail').close(); selected = null; }
   }
 }
+function descriptionKey(item) {
+  return item.repo ? JSON.stringify([item.repo.url, item.repo.commit_id, item.entry.id]) : null;
+}
+function repositoryDescription(item, area) {
+  const key = descriptionKey(item);
+  if (!key || item.repo.error) return;
+  const existing = descriptions.get(key);
+  if (!existing) {
+    descriptions.set(key, {loading: true});
+    api('description', {url: item.repo.url, commit: item.repo.commit_id, entry_id: item.entry.id})
+      .then(data => descriptions.set(key, data))
+      .catch(() => descriptions.set(key, {unavailable: true}))
+      .finally(() => {
+        if ($('detail').open && selected && descriptionKey(selected) === key) showDetail(selected);
+      });
+  }
+  const result = descriptions.get(key);
+  if (result.loading) {
+    area.append(node('p', 'Loading repository description…', 'meta'));
+    return;
+  }
+  if (result.readme_description) {
+    area.append(node('h3', 'From the plugin repository'));
+    for (const paragraph of result.readme_description.split(/\n\s*\n/)) {
+      const formatted = paragraph.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
+      area.append(node('p', formatted.replace(/(?<!\n)\n(?!\n)/g, ' ')));
+    }
+  }
+  if (result.repository_description) {
+    area.append(node('h3', 'Repository description'), node('p', result.repository_description));
+  }
+  if (!result.readme_description && !result.repository_description) {
+    area.append(node('p', 'Repository description is unavailable.', 'meta'));
+  }
+}
 function showDetail(item) {
   selected = item;
   const area = $('detail-content'); area.replaceChildren(header(item), node('p', item.entry.description));
   if (item.entry.full_description) area.append(node('h3', 'About this plugin'), node('p', item.entry.full_description));
   const guide = item.installed?.manifest?.help;
-  if (!item.entry.full_description && typeof guide === 'string') area.append(node('p', guide));
+  if (!item.entry.full_description && typeof guide?.summary === 'string') area.append(node('p', guide.summary));
+  repositoryDescription(item, area);
+  if (item.entry.source) area.append(node('p', 'Source: ' + item.entry.source.url + ' · ' + item.entry.source.tag, 'meta'));
   if (item.repo) area.append(node('p', 'Catalog: ' + item.repo.url, 'meta'));
   if (item.installed && seat(item) && seat(item).state !== 'off') area.append(node('p', 'Turn this managed seat Off in Agent PBX before uninstalling.'));
   const footer = node('div', undefined, 'actions'); footer.append(action(item), stateLabel(item)); area.append(footer);

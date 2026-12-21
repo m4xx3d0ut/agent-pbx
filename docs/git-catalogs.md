@@ -8,7 +8,7 @@ Discovery follows the repository's Git HEAD. If the server reports that HEAD is 
 
 ## Plugin Store
 
-Choose `/plugin store` from the TUI command palette to open the store in your default browser. The local browser session expires after one hour. Browse or search configured catalogs, open plugin details, and review the exact source and capabilities before installing. The store and TUI read the same installed roster. An installed package changes its action to Uninstall; turn any managed seat Off in the TUI first. The existing `/plugins` manager continues to handle repository configuration, seat setup and runtime controls.
+Choose `/plugin store` from the TUI command palette to open the store in your default browser. The local browser session expires after one hour. Browse or search configured catalogs, open plugin details to read the introductory README text from its exact reviewed source commit and public GitHub About description when available, and review the exact source and capabilities before installing. The store and TUI read the same installed roster. An installed package changes its action to Uninstall; turn any managed seat Off in the TUI first. The existing `/plugins` manager continues to handle repository configuration, seat setup and runtime controls.
 
 ## Plugin catalog
 

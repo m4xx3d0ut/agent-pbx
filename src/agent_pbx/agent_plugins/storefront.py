@@ -20,7 +20,7 @@ HEADERS = {
 }
 
 
-def register_storefront(app, *, roster, install, activate, uninstall, install_model, activation_model, uninstall_model):
+def register_storefront(app, *, roster, install, activate, uninstall, description, install_model, activation_model, uninstall_model):
     sessions: dict[str, float] = {}
     lock = Lock()
 
@@ -69,6 +69,10 @@ def register_storefront(app, *, roster, install, activate, uninstall, install_mo
     @app.get("/plugin-store/api/roster", dependencies=[Depends(authorize)], include_in_schema=False)
     def catalog():
         return roster("plugin")
+
+    @app.post("/plugin-store/api/description", dependencies=[Depends(authorize)], include_in_schema=False)
+    def repository_description(payload: install_model):
+        return description(payload)
 
     @app.post("/plugin-store/api/review", dependencies=[Depends(authorize)], include_in_schema=False)
     def review(payload: install_model):
